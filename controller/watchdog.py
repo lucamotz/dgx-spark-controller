@@ -11,7 +11,11 @@ starts anything itself; it only queues operations on the lifecycle worker:
   gets the full
   readiness check of every rank. Three failed probes in a row, at least 60
   seconds apart from first to last, with every node reachable, queue a
-  ``crash-report`` (:mod:`controller.crash_report`).
+  ``crash-report`` (:mod:`controller.crash_report`). Each probe first reads
+  every rank's kernel log since the operation that left it serving began: a
+  GPU fault that needs a reset is announced at once and queues the crash
+  report without waiting for failed probes, and that report schedules no
+  recovery.
 - If its profile enables ``quality_watch``, a deployment that passes readiness
   also has its serving rank's speculative decoding counters read once per
   ``window_s``. ``consecutive_windows`` counted windows in a row with a draft
@@ -58,6 +62,8 @@ from controller.crash_report import (
     WATCHDOG,
     crash_proven,
     degradation,
+    gpu_fault_message,
+    gpu_faults,
     rank_problem,
     watchdog_key,
 )
@@ -219,6 +225,9 @@ class DeploymentWatchdog:
         self._quality: dict[str, _Quality] = {}
         self._copies: dict[str, _Copies] = {}
         self._announced: set[str] = set()
+        # Owners whose GPU fault was announced, so that a repeated report
+        # does not announce it again.
+        self._gpu_alerted: set[str] = set()
         # Outcomes that finished before this process started were announced
         # by the process that saw them.
         self._started_at = utc_now()
@@ -479,6 +488,26 @@ class DeploymentWatchdog:
     ) -> bool:
         """Probe one watched deployment; return whether a report was queued."""
         spec = DeploymentSpec.from_dict(record.spec)
+        # An unreadable kernel log shows no fault, like an unreachable node.
+        faults = gpu_faults(app.transport, spec.node_ids, owner)
+        if faults:
+            with self._mutex:
+                self._suspects.pop(record.id, None)
+            if owner.id not in self._gpu_alerted:
+                self._gpu_alerted.add(owner.id)
+                self._notify(
+                    f"{app.profiles[record.profile_id].display_name} has a GPU fault",
+                    safe_text(gpu_fault_message(faults)),
+                )
+            if not self._may_report(app, owner):
+                return False
+            app.submit_report(
+                OperationAction.CRASH_REPORT,
+                record.id,
+                owner.id,
+                {"gpu_faults": faults},
+            )
+            return True
         observations = app.refresh_observations(spec.node_ids)
         problems = {
             assignment.node_id: problem

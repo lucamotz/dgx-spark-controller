@@ -274,7 +274,10 @@ the same profile revision. It acts only for profiles that set
 deployment is gone and every other rank runs nothing but the deployment's
 own process, and never while it is paused, while any lifecycle operation is
 queued or running, or while any lease is held. See
-[ADR-0008](adr/0008-watchdog-crash-recovery.md).
+[ADR-0008](adr/0008-watchdog-crash-recovery.md). It also reads each rank's
+kernel log, without root, and starts no recovery while a rank's GPU shows a
+fault that needs a reset; see
+[ADR-0010](adr/0010-gpu-fault-tripwire.md).
 
 The quality watch extends this to a deployment that still passes readiness
 but whose draft acceptance stayed below its profile's floor or whose copy

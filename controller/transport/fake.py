@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 
 from controller.operations import DeploymentSpec, NodeAssignment, utc_now
 from controller.telemetry import MemorySample, NodeTelemetry
@@ -360,11 +361,31 @@ class FakeNodeTransport:
             return None
         return tuple(f"{sample} {value}" for sample, value in node.metrics.items())
 
-    def kernel_faults(self, node_id: str, limit: int) -> LogChunk:
+    def kernel_faults(
+        self, node_id: str, limit: int, since: int | None = None
+    ) -> LogChunk:
+        """Read ``kernel_log``.
+
+        With ``since``, a line stamped with an earlier ISO time, the way
+        ``journalctl -o short-iso`` stamps it, is left out; an unstamped line
+        counts as logged now.
+        """
         node = self.node(node_id)
         if not node.reachable:
             return LogChunk(("kernel log retrieval failed: simulated SSH loss",), None)
-        return LogChunk(tuple(node.kernel_log[-limit:]), None)
+        lines = [
+            line
+            for line in node.kernel_log
+            if since is None or _logged_at(line) >= since
+        ]
+        return LogChunk(tuple(lines[-limit:]), None)
+
+
+def _logged_at(line: str) -> float:
+    try:
+        return datetime.fromisoformat(line.split(" ", 1)[0]).timestamp()
+    except ValueError:
+        return float("inf")
 
 
 def _unreachable() -> CommandResult:

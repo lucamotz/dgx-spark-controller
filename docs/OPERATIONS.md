@@ -432,7 +432,9 @@ sequenceDiagram
   participant W as Watchdog
   participant C as Lifecycle worker
   participant N as Nodes
-  W->>N: every 30 s: identity of every rank, /health and exact alias
+  W->>N: every 30 s: GPU faults in each rank's kernel log
+  W->>C: a GPU fault: crash-report at once
+  W->>N: identity of every rank, /health and exact alias
   W->>C: three failed probes over at least 60 s: crash-report
   C->>N: leases, observe again, exit codes and last log lines per rank
   C->>C: support bundle, deployment failed, decision
@@ -448,18 +450,37 @@ sequenceDiagram
    the last, confirm a crash. A probe with an unreachable node resets the
    count: a network loss is no evidence of a crash, and recovery needs every
    node.
+
+   Before that check, each probe reads every rank's kernel log of the
+   current boot since the operation that left the deployment serving began.
+   A GPU fault that needs a reset trips at once: Xid 79 (fallen off the
+   bus), 119 or 120 (GSP firmware), 154 (the driver's recovery action
+   changed to anything but None, such as `GPU Reset Required`), or a bad
+   register read, which on a GB10 came first. Application Xids such as 13,
+   31 or 43 do not count, because the GPU works again once their process
+   exits. The watchdog shows a notification (once per deployment state
+   while the controller runs) and queues a crash report with the fault as
+   the rank's problem, without waiting for failed probes. The fault stays
+   in the window until a report records it, also across a restart of the
+   controller. A kernel log that cannot be read, like an unreachable node,
+   is no evidence. While the watchdog is paused or busy, the fault waits
+   for its next probe.
 2. **Report.** A `crash-report` operation (requester `watchdog`) takes the
-   deployment's cluster and node leases and observes every rank again. If
+   deployment's cluster and node leases, observes every rank again and reads
+   each rank's kernel log the same way, from the start of the operation the
+   report follows; a rank with a GPU fault is not ready. If
    every rank is ready again it ends with `crash_not_confirmed`, records the
    deployment `ready` and stops nothing; the third such report within an
    hour ends `needs-attention` with `deployment_flapping` instead, so a
    deployment whose probes keep failing is left to the operator. An
-   unreachable node fails the report with `node_unreachable`; a failed report
-   is repeated at most every five minutes. Otherwise, before anything is
+   unreachable node fails the report with `node_unreachable`, unless its GPU
+   shows a fault, whose hung driver can time the observation out; a failed
+   report is repeated at most every five minutes. Otherwise, before anything is
    stopped, it writes
    each rank's observed state, container status and exit code, free memory,
-   swap, last 200 log lines and last 50 GPU fault lines (`NVRM: Xid` or a
-   GPU that fell off the bus) of the node's kernel log since boot, and the serving rank's `/metrics`
+   swap, last 200 log lines and last 50 GPU fault lines (`NVRM: Xid`, a
+   GPU that fell off the bus, or the first bad register read) of the node's
+   kernel log since boot, and the serving rank's `/metrics`
    samples (no histogram buckets), to the support bundle
    `<logs>/crash-reports/<operation-id>.json` (mode `0600`, secret-looking
    values redacted), journals one `rank_diagnostics` event per rank with its
@@ -471,7 +492,9 @@ sequenceDiagram
 3. **Decide.** Automatic recovery needs positive evidence of a crash: at
    least one rank where nothing of the deployment runs, serves or answers
    any more, and on every other rank only the deployment's own, identified
-   process. The report ends `needs-attention` and stops nothing when a rank
+   process. The report ends `needs-attention` and stops nothing when a
+   rank's GPU shows a fault, since no reload can succeed until the GPU is
+   reset (`gpu_fault`), when a rank
    runs a workload the controller cannot prove is the deployment's, such as
    a foreign GPU container or a container without its ownership marker
    (`deployment_unrecognized`), or when every rank still runs but readiness

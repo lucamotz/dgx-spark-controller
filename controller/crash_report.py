@@ -8,20 +8,22 @@ deployment the controller last left serving fails its readiness probes, or
 when one of its own recovery attempts ends without serving. Under the
 deployment's leases it:
 
-1. Observes every rank again. A deployment that is ready again is recorded
+1. Observes every rank again and reads its kernel log for GPU faults since
+   the operation the report follows began, like the watchdog. A rank with
+   such a fault is not ready. A deployment that is ready again is recorded
    ``ready`` and watched as before; an unreachable node fails the report, so
-   the watchdog tries again later.
+   the watchdog tries again later, unless its GPU shows a fault.
 2. Writes a support bundle with each rank's observed state, container status
    and exit code, last log lines and kernel GPU faults, and the serving
    rank's metrics, before anything is stopped.
 3. Records the deployment ``failed``, still desired ``ready``, and decides
    whether the watchdog may start a recovery attempt. That needs positive
    evidence of a crash: at least one rank where nothing runs any more, and on
-   every other rank only this deployment's own process. A foreign or
-   unrecognized workload, or an endpoint that fails while every rank still
-   runs, ends the report ``needs-attention``, as do a profile without
-   ``auto_recover``, another revision of the profile in the catalog, a
-   placement the profile no longer admits, or a spent attempt budget.
+   every other rank only this deployment's own process. A GPU fault, a
+   foreign or unrecognized workload, or an endpoint that fails while every
+   rank still runs, ends the report ``needs-attention``, as do a profile
+   without ``auto_recover``, another revision of the profile in the catalog,
+   a placement the profile no longer admits, or a spent attempt budget.
    Otherwise the report succeeds with the attempt number and the time from
    which the attempt may start.
 
@@ -38,8 +40,9 @@ A report never starts or stops a process.
 from __future__ import annotations
 
 import json
+import re
 import uuid
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -76,6 +79,16 @@ KERNEL_FAULT_LINES = 50
 # left to the operator after this many such reports within an hour.
 FLAPPING_REPORTS = 3
 _LOG_LINE_CHARS = 2_000
+# Kernel lines after which the GPU needs a reset before it can serve again:
+# Xid 79 (fallen off the bus), 119 and 120 (GSP firmware), 154 (the driver's
+# recovery action changed to anything but None, such as GPU Reset Required),
+# and the bad register reads that came before them on a GB10. Application
+# Xids such as 13, 31 or 43 do not count: the GPU works again once the
+# process that caused them exits.
+_GPU_FAULT_RE = re.compile(
+    r"NVRM: (?:Xid \([^)]*\): (79|119|120|154(?!.* to 0x0 ))\b"
+    r"|.*(bad register read|fallen off the bus))"
+)
 
 
 def watchdog_key(operation_id: str, step: str) -> str:
@@ -106,6 +119,50 @@ def rank_problem(
     if not observation.endpoint_healthy:
         return "health check did not return 200"
     return "expected model alias missing"
+
+
+def gpu_fault(lines: Sequence[str]) -> str:
+    """The GPU fault kernel log lines show, such as ``GPU fault (Xid 154)``.
+
+    Empty when they show none, as from a kernel log that could not be read.
+    """
+    kinds = dict.fromkeys(
+        f"Xid {match[1]}" if match[1] else match[2]
+        for line in lines
+        if (match := _GPU_FAULT_RE.search(line))
+    )
+    return f"GPU fault ({', '.join(kinds)})" if kinds else ""
+
+
+def gpu_faults(
+    transport: NodeTransport, node_ids: Iterable[str], after: OperationRecord
+) -> dict[str, str]:
+    """Each node's GPU fault in its kernel log since ``after`` was created.
+
+    ``after`` is the operation a deployment's current state follows. The
+    watchdog and every report read from its start, so that their windows
+    overlap and a fault stays visible until a report records it, also after
+    a restart. Only the current boot is read: a reboot resets the GPU.
+    """
+    since = int(datetime.fromisoformat(after.created_at).timestamp())
+    return {
+        node_id: fault
+        for node_id in node_ids
+        if (
+            fault := gpu_fault(
+                transport.kernel_faults(node_id, KERNEL_FAULT_LINES, since=since).lines
+            )
+        )
+    }
+
+
+def gpu_fault_message(faults: Mapping[str, str]) -> str:
+    """Name each node's GPU fault and what the watchdog does about it."""
+    return (
+        ", ".join(f"{node_id}: {fault}" for node_id, fault in faults.items())
+        + ". No reload can succeed until the GPU is reset, so the watchdog stops "
+        "nothing and starts no recovery."
+    )
 
 
 def foreign_ranks(
@@ -247,10 +304,19 @@ class CrashReporter:
             assignment.node_id: self.transport.observe(assignment.node_id)
             for assignment in spec.assignments
         }
+        after = self.journal.get_operation(str(operation.request["after_operation_id"]))
+        assert after is not None
+        # The watchdog's evidence holds even when a kernel log is unreadable now.
+        faults = {
+            **gpu_faults(self.transport, spec.node_ids, after),
+            **operation.request.get("gpu_faults", {}),
+        }
+        # A rank whose GPU needs a reset may hang its observation, and the
+        # report stops nothing on it anyway.
         unreachable = [
             node_id
             for node_id, observation in observations.items()
-            if not observation.reachable
+            if not observation.reachable and node_id not in faults
         ]
         if unreachable:
             raise OperationError(
@@ -258,8 +324,12 @@ class CrashReporter:
                 f"Nodes are unreachable: {', '.join(unreachable)}.",
                 "The watchdog reports again once every node answers.",
             )
-        if quality and not _still_degraded(
-            self._profiles[record.profile_id].quality_watch, operation.request
+        if (
+            quality
+            and not faults
+            and not _still_degraded(
+                self._profiles[record.profile_id].quality_watch, operation.request
+            )
         ):
             self._save(record, "ready", operation_id)
             return self.journal.finish(
@@ -274,9 +344,8 @@ class CrashReporter:
             assignment.node_id: problem
             for assignment in spec.assignments
             if (
-                problem := rank_problem(
-                    observations[assignment.node_id], assignment, spec
-                )
+                problem := faults.get(assignment.node_id)
+                or rank_problem(observations[assignment.node_id], assignment, spec)
             )
         }
         if not problems and not quality:
@@ -331,7 +400,7 @@ class CrashReporter:
         serving = next(item for item in spec.assignments if not item.is_worker)
         metrics = self.transport.metrics(serving.node_id, spec)
         bundle = self._write_bundle(operation, record, spec, ranks, metrics)
-        decision = self._decide(operation, record, spec, observations)
+        decision = self._decide(operation, record, spec, observations, faults)
         self._advance(
             operation_id,
             OperationPhase.COMMITTING,
@@ -435,11 +504,19 @@ class CrashReporter:
         record: DeploymentRecord,
         spec: DeploymentSpec,
         observations: Mapping[str, NodeObservation],
+        faults: Mapping[str, str],
     ) -> _Decision:
         profile = self._profiles[record.profile_id]
         policy = profile.auto_recover
         quality = operation.action is OperationAction.QUALITY_REPORT
         fault = degradation(operation.request) if quality else "stopped serving"
+        if faults:
+            return _needs_attention(
+                "gpu_fault",
+                gpu_fault_message(faults),
+                "Reset the GPU (on a DGX Spark, reboot the node), then load the "
+                "profile again.",
+            )
         foreign = foreign_ranks(record.id, observations)
         if foreign:
             return _needs_attention(

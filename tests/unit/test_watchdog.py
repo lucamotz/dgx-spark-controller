@@ -18,7 +18,7 @@ from harness import HeldExecutor, InlineExecutor, wait_until
 
 from controller.app import ControllerApplication
 from controller.config import load_nodes, load_profiles
-from controller.crash_report import rank_problem
+from controller.crash_report import gpu_fault, rank_problem
 from controller.domain import (
     AutoRecovery,
     Backend,
@@ -69,6 +69,14 @@ WATCH = QualityWatch(
 )
 RECOVERING = replace(WATCH, recover=True, hold_s=0)
 XID = "kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=7, name=VLLM::Worker"
+BAD_READ = (
+    "kernel: NVRM: Possible bad register read: addr: 0x1000, regvalue: 0xbadf5600"
+)
+GSP_TIMEOUT = "kernel: NVRM: Xid (PCI:0000:01:00): 119, pid=9, name=nvidia-smi, Timeout"
+RESET_REQUIRED = (
+    "kernel: NVRM: Xid (PCI:0000:01:00): 154, GPU recovery action changed from "
+    "0x0 (None) to 0x1 (GPU Reset Required)"
+)
 LINES = ("total = sum(x for x in (1, 2, 3))", 'print("a_b", end="")')
 # A probe every two probes of the watchdog, so each probe is judged on the next.
 COPYING = replace(
@@ -342,6 +350,102 @@ class WatchdogTests(unittest.TestCase):
 
         self.assertEqual("deployment_unhealthy", report.error_code)
         self.assertEqual([], self.operations(OperationAction.RECOVER))
+
+    def test_a_gpu_fault_is_reported_at_once_and_not_recovered(self) -> None:
+        self.build(AutoRecovery(enabled=True))
+        self.transport.node(WORKER).kernel_log.extend((BAD_READ, RESET_REQUIRED))
+        self.tick()
+        [report] = self.operations(OperationAction.CRASH_REPORT)
+        self.tick(2)
+
+        self.assertEqual("gpu_fault", report.error_code)
+        self.assertEqual(
+            ["", "GPU fault (bad register read, Xid 154)"],
+            [rank["problem"] for rank in report.result["ranks"]],
+        )
+        self.assertEqual([], self.operations(OperationAction.RECOVER))
+        self.assertEqual(
+            [
+                f"{MIMO.display_name} has a GPU fault",
+                f"{MIMO.display_name} needs attention",
+            ],
+            self.notes,
+        )
+
+    def test_a_gpu_fault_is_reported_until_a_report_records_it(self) -> None:
+        self.build(AutoRecovery(enabled=True))
+        self.transport.node(WORKER).kernel_log.append(RESET_REQUIRED)
+        self.transport.node(HEAD).reachable = False
+        self.tick()
+        self.transport.node(HEAD).reachable = True
+        with mock.patch("controller.watchdog.REPORT_RETRY_SECONDS", 0):
+            self.tick(2)
+
+        self.assertEqual(
+            [
+                (OperationState.NEEDS_ATTENTION, "gpu_fault"),
+                (OperationState.FAILED, "node_unreachable"),
+            ],
+            [
+                (report.state, report.error_code)
+                for report in self.operations(OperationAction.CRASH_REPORT)
+            ],
+        )
+        self.assertEqual(
+            [
+                f"{MIMO.display_name} has a GPU fault",
+                f"{MIMO.display_name} needs attention",
+            ],
+            self.notes,
+        )
+
+    def test_a_gpu_fault_is_recorded_while_its_rank_cannot_be_observed(self) -> None:
+        self.build(AutoRecovery(enabled=True))
+        observe = self.transport.observe
+        self.transport.observe = lambda node_id: (
+            NodeObservation(node_id, reachable=False, free_memory_bytes=0)
+            if node_id == WORKER
+            else observe(node_id)
+        )
+        self.transport.node(WORKER).kernel_log.append(RESET_REQUIRED)
+        self.tick()
+
+        [report] = self.operations(OperationAction.CRASH_REPORT)
+        self.assertEqual("gpu_fault", report.error_code)
+
+    def test_a_gpu_fault_from_before_the_load_does_not_count(self) -> None:
+        self.build(AutoRecovery(enabled=True))
+        self.transport.node(HEAD).kernel_log.append(
+            f"2020-01-01T00:00:00+00:00 {RESET_REQUIRED}"
+        )
+        report = self.crash()
+
+        self.assertEqual(
+            "crash_recovery_scheduled", self.journal.events(report.id)[-1].code
+        )
+
+    def test_a_recovery_that_meets_a_gpu_fault_is_not_retried(self) -> None:
+        self.build(AutoRecovery(enabled=True, backoff_s=0))
+        self.crash()
+        self.transport.node(HEAD).fail_start = True
+        self.transport.node(HEAD).kernel_log.append(GSP_TIMEOUT)
+        self.tick(3)
+
+        self.assertEqual(
+            "gpu_fault", self.operations(OperationAction.CRASH_REPORT)[0].error_code
+        )
+        self.assertEqual(1, len(self.operations(OperationAction.RECOVER)))
+
+    def test_only_faults_that_need_a_gpu_reset_count(self) -> None:
+        recovered = (
+            "kernel: NVRM: Xid (PCI:0000:01:00): 154, GPU recovery action changed "
+            "from 0x1 (GPU Reset Required) to 0x0 (None)"
+        )
+        self.assertEqual("", gpu_fault([XID, recovered]))
+        self.assertEqual(
+            "GPU fault (bad register read, Xid 119, Xid 154)",
+            gpu_fault([BAD_READ, XID, GSP_TIMEOUT, RESET_REQUIRED, GSP_TIMEOUT]),
+        )
 
     def test_crash_is_recovered_with_recover_and_load_of_the_profile(self) -> None:
         self.build(AutoRecovery(enabled=True))

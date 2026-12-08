@@ -268,6 +268,7 @@ def _scenarios() -> dict[str, Callable[[RecordingExecutor], object]]:
             _transport(ex, _cluster_recipe()).metrics("spark-1", _cluster_spec()),
             _transport(ex).metrics("spark-1", _unit_spec()),
             _transport(ex).kernel_faults("spark-1", 900),
+            _transport(ex).kernel_faults("spark-1", 50, since=1_765_180_800),
             _transport(ex, _cluster_recipe()).copy_probe(
                 "spark-1",
                 _cluster_spec(),
