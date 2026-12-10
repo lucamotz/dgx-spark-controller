@@ -1,6 +1,7 @@
 # ADR-0008: a watchdog recovers crashed deployments through the lifecycle
 
-- Status: accepted; amended by [ADR-0009](0009-output-quality-watch.md)
+- Status: accepted; amended by [ADR-0009](0009-output-quality-watch.md) and
+  [ADR-0010](0010-gpu-fault-tripwire.md)
 - Date: 2026-11-06
 
 ## Context

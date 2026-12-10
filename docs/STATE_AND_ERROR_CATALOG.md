@@ -155,6 +155,7 @@ codes; `needs-attention` ones are its `error.code`. It can also fail with
 | `deployment_flapping` | `needs-attention` | the third report within an hour that found every rank ready; the deployment stays recorded `ready` but is no longer watched |
 | `crash_report_superseded` | `cancelled` | another operation changed the deployment before the report ran |
 | `crash_recovery_scheduled` | `succeeded` | an automatic recovery may start at `result.auto_recovery.not_before` |
+| `gpu_fault` | `needs-attention` | a rank's GPU needs a reset: the watchdog or the report found a GPU fault in its kernel log of this boot since the operation the report follows began; nothing is stopped and no recovery starts |
 | `deployment_unrecognized` | `needs-attention` | a rank runs a workload the controller cannot prove is the deployment's; nothing is stopped |
 | `deployment_unhealthy` | `needs-attention` | every rank still runs but readiness fails; nothing is stopped |
 | `deployment_crashed` | `needs-attention` | the profile does not enable `auto_recover` |
@@ -178,6 +179,7 @@ Crash report events: `refreshing_nodes`, `collecting_diagnostics`,
 `rank_diagnostics` (one per rank) and `recording_crash`; a quality report
 records `recording_degradation` instead of `recording_crash`. A rank's
 `result.ranks[].problem` is empty when it is ready, or one of
+`GPU fault (<kinds>)` (such as `GPU fault (bad register read, Xid 154)`),
 `node unreachable`, `container <status> with exit code <n>`,
 `runtime identity or ownership does not match`, `process or container gone`,
 `unit <state>`, `health check did not return 200` or

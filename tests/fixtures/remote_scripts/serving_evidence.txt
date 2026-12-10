@@ -19,9 +19,20 @@ if [ -z "$(journalctl -k -b -n 1 -q --no-pager 2>/dev/null)" ]; then
   exit 0
 fi
 journalctl -k -b -q --no-pager --no-hostname -o short-iso 2>/dev/null \
-  | grep -E 'NVRM: Xid|fallen off the bus' | tail -n 500 \
+  | grep -E 'NVRM: (Xid|.*fallen off the bus|.*bad register read)' \
+  | awk '!/bad register read/ || !seen++' | tail -n 500 \
   | cut -c1-2000 || true
-### call 4: node=spark-1 timeout=330 check=False
+### call 4: node=spark-1 timeout=30 check=False
+set -u
+if [ -z "$(journalctl -k -b -n 1 -q --no-pager 2>/dev/null)" ]; then
+  echo 'no kernel log of this boot is readable for the node user'
+  exit 0
+fi
+journalctl -k -b --since=@1765180800 -q --no-pager --no-hostname -o short-iso 2>/dev/null \
+  | grep -E 'NVRM: (Xid|.*fallen off the bus|.*bad register read)' \
+  | awk '!/bad register read/ || !seen++' | tail -n 50 \
+  | cut -c1-2000 || true
+### call 5: node=spark-1 timeout=330 check=False
 set -u
 body_file=$(mktemp)
 cleanup() {

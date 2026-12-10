@@ -1317,7 +1317,9 @@ printf '%s\\n' "$METRICS_BODY"
 _JOURNALCTL_STUB = """case " $* " in
   *" -n 1 "*) if [ "$JOURNAL_READABLE" = 1 ]; then echo 'kernel: Linux'; fi ;;
   *) printf '%s\\n' 'kernel: NVRM: loading NVIDIA UNIX Open Kernel Module' \\
+    'kernel: NVRM: Possible bad register read: addr: 0x1000, regvalue: 0xbadf5600' \\
     'kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=7, name=VLLM::Worker' \\
+    'kernel: NVRM: Possible bad register read: addr: 0x1004, regvalue: 0xbadf5600' \\
     'kernel: NVRM: GPU 0000:01:00.0: GPU has fallen off the bus.' ;;
 esac
 """
@@ -1359,6 +1361,8 @@ class ServingEvidenceTests(unittest.TestCase):
             (
                 "1",
                 (
+                    "kernel: NVRM: Possible bad register read: addr: 0x1000, "
+                    "regvalue: 0xbadf5600",
                     "kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=7, name=VLLM::Worker",
                     "kernel: NVRM: GPU 0000:01:00.0: GPU has fallen off the bus.",
                 ),

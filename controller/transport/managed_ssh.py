@@ -433,12 +433,16 @@ class ManagedSSHTransport:
             return None
         return tuple(result.stdout.splitlines()) if result.ok else None
 
-    def kernel_faults(self, node_id: str, limit: int) -> LogChunk:
+    def kernel_faults(
+        self, node_id: str, limit: int, since: int | None = None
+    ) -> LogChunk:
         self._node(node_id)
         try:
             result = self._executor.run_script(
                 node_id,
-                _kernel_faults_script(max(1, min(int(limit), 500))),
+                _kernel_faults_script(
+                    max(1, min(int(limit), 500)), None if since is None else int(since)
+                ),
                 timeout_seconds=30,
                 check=False,
             )
@@ -571,13 +575,16 @@ printf '%s\\n' "$body" | grep -E '^(vllm:|process_start_time_seconds )' \\
 """
 
 
-def _kernel_faults_script(limit: int) -> str:
+def _kernel_faults_script(limit: int, since: int | None) -> str:
+    window = "" if since is None else f" --since=@{since}"
+    # A GPU whose registers stop answering logs a bad read every second.
     return f"""set -u
 if [ -z "$(journalctl -k -b -n 1 -q --no-pager 2>/dev/null)" ]; then
   echo 'no kernel log of this boot is readable for the node user'
   exit 0
 fi
-journalctl -k -b -q --no-pager --no-hostname -o short-iso 2>/dev/null \\
-  | grep -E 'NVRM: Xid|fallen off the bus' | tail -n {limit} \\
+journalctl -k -b{window} -q --no-pager --no-hostname -o short-iso 2>/dev/null \\
+  | grep -E 'NVRM: (Xid|.*fallen off the bus|.*bad register read)' \\
+  | awk '!/bad register read/ || !seen++' | tail -n {limit} \\
   | cut -c1-{REMOTE_LINE_CHARS} || true
 """

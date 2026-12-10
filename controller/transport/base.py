@@ -461,10 +461,14 @@ class NodeTransport(Protocol):
         returned no metrics.
         """
 
-    def kernel_faults(self, node_id: str, limit: int) -> LogChunk:
+    def kernel_faults(
+        self, node_id: str, limit: int, since: int | None = None
+    ) -> LogChunk:
         """Return the last GPU fault lines (Xid, GPU lost) of a node's kernel log.
 
         Only the current boot is read, through the journal, which members of
-        ``adm`` or ``systemd-journal`` can read without root. An unreadable
-        journal yields one line that says so.
+        ``adm`` or ``systemd-journal`` can read without root, and with
+        ``since`` (seconds since the epoch) only lines logged from then on.
+        Of repeated bad register reads only the first is returned. An
+        unreadable journal yields one line that says so.
         """
