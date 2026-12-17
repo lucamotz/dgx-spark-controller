@@ -23,7 +23,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Install pre-commit
         run: python -m pip install pre-commit
       - name: Run pre-commit
@@ -46,7 +46,6 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-          allow-prereleases: true
       - name: Install test dependencies
         run: python -m pip install -r requirements/test.txt
       - name: Run tests
@@ -93,7 +92,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.12"
+          python-version: "3.14"
       - name: Build
         run: |
           python -m pip install build
