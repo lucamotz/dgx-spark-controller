@@ -72,12 +72,12 @@ render() {
 }
 
 print_gtk_packages() {
+  # pywebview pins PyGObject 3.50, which builds against girepository-1.0.
   cat <<'EOF'
 The GTK window backend builds PyGObject and needs system packages. Install
 them with your package manager, for example:
-  Debian/Ubuntu: sudo apt install libgirepository-2.0-dev libcairo2-dev pkg-config python3-dev gir1.2-webkit2-4.1
+  Debian/Ubuntu: sudo apt install libgirepository1.0-dev libcairo2-dev pkg-config python3-dev gir1.2-webkit2-4.1
   Fedora:        sudo dnf install gobject-introspection-devel cairo-gobject-devel pkgconf-pkg-config python3-devel webkit2gtk4.1
-(Ubuntu 22.04 and older ship libgirepository1.0-dev instead.)
 EOF
 }
 
@@ -110,12 +110,16 @@ quoted_app_exec="$(quote_path "$app_exec")"
 quoted_service_exec="$(quote_path "$service_exec")"
 
 if [[ ! -x "$python" ]]; then
+  [[ ! -e "$venv" && ! -L "$venv" ]] || die "$venv exists without a working Python; remove it and re-run"
   echo "Creating $venv"
   if command -v uv >/dev/null 2>&1; then
     uv venv --python 3.12 "$venv"
   else
-    command -v python3 >/dev/null 2>&1 || die "python3 (3.12 or newer) is required"
-    python3 -m venv "$venv"
+    python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null ||
+      die "python3 is missing or older than 3.12; install uv or a newer Python"
+    # pip comes from ensurepip below, so a missing python3-venv cannot leave a
+    # half-built venv.
+    python3 -m venv --without-pip "$venv"
   fi
   : >"$venv_marker"
 fi
@@ -133,7 +137,8 @@ if command -v uv >/dev/null 2>&1; then
   uv pip install --python "$python" -e "$spec" || install_ok=0
 else
   if ! "$python" -m pip --version >/dev/null 2>&1; then
-    "$python" -m ensurepip --upgrade >/dev/null
+    "$python" -m ensurepip --upgrade >/dev/null ||
+      die "could not install pip into $venv; on Debian and Ubuntu, install python3-venv and re-run"
   fi
   "$python" -m pip install -e "$spec" || install_ok=0
 fi
