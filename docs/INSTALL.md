@@ -18,10 +18,12 @@ Closing the app never unloads a remote model. See [What closing the app does](#w
 ```bash
 git clone https://github.com/lucamotz/dgx-spark-controller.git
 cd dgx-spark-controller
-uv venv --python 3.12 .venv            # or: python3 -m venv .venv
+uv venv --python 3.12 .venv            # or, with Python 3.12+: python3 -m venv .venv
 uv pip install --python .venv/bin/python -e .   # or: .venv/bin/python -m pip install -e .
 .venv/bin/dgx-spark-controller-app
 ```
+
+Without uv, use `.venv/bin/python -m pip install` wherever this page says `uv pip install --python .venv/bin/python`.
 
 Without the optional window extra the launcher opens your default browser and keeps running in the terminal; press Ctrl-C to stop the local service. `python -m controller.launcher` is equivalent to `dgx-spark-controller-app`, and `python -m controller` runs the service alone.
 
