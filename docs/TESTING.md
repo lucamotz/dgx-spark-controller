@@ -98,7 +98,7 @@ Fake mode never becomes a live qualification; do not switch it to
 
 ## Continuous integration
 
-`.github/workflows/ci.yml` runs on every push and pull request:
+`.github/workflows/ci.yml` runs on every pull request, every push to `main`, and on demand:
 
 | Job | Runs |
 | --- | --- |
