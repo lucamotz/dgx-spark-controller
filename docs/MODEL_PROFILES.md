@@ -59,8 +59,8 @@ builds the profile from the draft and the facts the nodes reported:
   `~/.local/share/dgx-spark-controller/recipes/<profile-id>/`, pinned to the
   SHA-256 of the packaged templates; `recipe.env` as the environment file;
   `required_environment` with every profile-wide value (image, image ID,
-  model directory, alias, port, tensor-parallel size, master address and
-  port, and the settings); one `node_environment` overlay per node
+  model directory, alias, port, parallelism, tensor-parallel size, master
+  address and port, and the settings); one `node_environment` overlay per node
   (`NODE_RANK`, `VLLM_HOST_IP`, `MODEL_ROOT`); container name
   `dgxc-<profile-id>`; `image_digest` set to the digest-pinned image; and an
   `expected_recipe_commit` derived from the script hashes and environments.

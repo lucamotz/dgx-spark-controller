@@ -45,6 +45,7 @@ from controller.recipes.render import (
     environment_text,
     is_generated_profile_id,
     model_dir_for,
+    prepare_environment,
     profile_id_for,
     rank_addresses,
     render_recipe,
@@ -112,6 +113,16 @@ def make_draft(**changes) -> RecipeDraft:
     return replace(draft, **changes)
 
 
+def expert_draft(node_ids: tuple[str, ...] = ("spark-a", "spark-b")) -> RecipeDraft:
+    draft = make_draft()
+    return replace(
+        draft,
+        model=replace(draft.model, routed_experts=384),
+        placement=RecipePlacement(node_ids=node_ids, head_node_id=node_ids[0]),
+        settings=RecipeSettings(parallelism="expert"),
+    )
+
+
 def facts(node_id: str) -> NodeFacts:
     return NodeFacts(
         node_id=node_id,
@@ -132,6 +143,8 @@ class RecipeSpecTests(unittest.TestCase):
             settings_from_mapping({"gpu_memory_utilization": 0.99})
         with self.assertRaises(RecipeError):
             settings_from_mapping({"tool_call_parser": "hermes; rm -rf /"})
+        with self.assertRaises(RecipeError):
+            settings_from_mapping({"parallelism": "pipeline"})
         self.assertEqual(
             0.9,
             settings_from_mapping(
@@ -151,11 +164,46 @@ class RecipeSpecTests(unittest.TestCase):
         self.assertEqual("remote_code_required", raised.exception.code)
         make_draft(model=model, settings=RecipeSettings(trust_remote_code=True))
 
+    def test_placement_must_split_the_model_evenly(self) -> None:
+        six = tuple(f"spark-{index}" for index in range(6))
+        tensor = make_draft()
+
+        def tensor_on_six(heads: int, kv_heads: int) -> RecipeDraft:
+            model = replace(tensor.model, attention_heads=heads, kv_heads=kv_heads)
+            return replace(
+                tensor,
+                model=model,
+                placement=RecipePlacement(node_ids=six, head_node_id=six[0]),
+            )
+
+        for case, code, build in (
+            ("uneven experts", "invalid_placement", lambda: expert_draft(six[:5])),
+            ("one expert rank", "invalid_placement", lambda: expert_draft(six[:1])),
+            (
+                "dense model",
+                "invalid_setting",
+                lambda: replace(expert_draft(), model=tensor.model),
+            ),
+            ("uneven heads", "invalid_placement", lambda: tensor_on_six(64, 64)),
+            ("uneven KV heads", "invalid_placement", lambda: tensor_on_six(96, 8)),
+        ):
+            with self.subTest(case), self.assertRaises(RecipeError) as raised:
+                build()
+            self.assertEqual(code, raised.exception.code)
+        self.assertEqual(6, expert_draft(six).node_count)
+        self.assertEqual(6, tensor_on_six(96, 3).node_count)
+
     def test_draft_round_trips_through_json(self) -> None:
-        draft = make_draft()
+        draft = expert_draft()
         self.assertEqual(
             draft, RecipeDraft.from_dict(json.loads(json.dumps(draft.to_dict())))
         )
+        # A draft saved before parallelism existed loads as tensor-parallel.
+        legacy = make_draft().to_dict()
+        del legacy["settings"]["parallelism"]
+        for key in ("routed_experts", "attention_heads", "kv_heads"):
+            del legacy["model"][key]
+        self.assertEqual(make_draft(), RecipeDraft.from_dict(legacy))
 
 
 class RecipeRenderTests(unittest.TestCase):
@@ -187,6 +235,43 @@ class RecipeRenderTests(unittest.TestCase):
         self.assertEqual(
             ("Reply with OK.", 16, 120),
             (canary.prompt, canary.max_tokens, canary.timeout_s),
+        )
+
+    def test_expert_parallel_runs_one_data_parallel_rank_per_node(self) -> None:
+        draft = expert_draft()
+        rendered = render_recipe(
+            draft, NODES, {node: facts(node) for node in NODES}, prepare_id="00aa11bb22"
+        )
+        profile = rendered.profile()
+        environment = rendered.base_environment
+        self.assertEqual(
+            ("expert", "1", "2"),
+            (
+                environment["PARALLELISM"],
+                environment["TENSOR_PARALLEL_SIZE"],
+                environment["NNODES"],
+            ),
+        )
+        self.assertIn("expert-parallel-2", profile.runtime.required_features)
+        fragments = profile.readiness.process.required_command_fragments
+        for flag, value in (
+            ("--tensor-parallel-size", "1"),
+            ("--data-parallel-size", "2"),
+            ("--data-parallel-size-local", "1"),
+            ("--data-parallel-address", "198.51.100.1"),
+            ("--all2all-backend", "allgather_reducescatter"),
+        ):
+            self.assertEqual(value, fragments[fragments.index(flag) + 1])
+        self.assertIn("--enable-expert-parallel", fragments)
+        prepare = prepare_environment(
+            draft,
+            prepare_id="00aa11bb22",
+            model_root="/home/spark/models",
+            status_file="/tmp/status",
+            expected_files="/tmp/expected",
+        )
+        self.assertEqual(
+            ("0", "1"), (prepare["CHECK_MULTINODE"], prepare["CHECK_EXPERT_PARALLEL"])
         )
 
     def test_every_prepare_registers_a_distinct_profile(self) -> None:
@@ -271,6 +356,12 @@ class StartScriptContractTests(unittest.TestCase):
             '  run) printf "%s\\n" "$@" > "$DOCKER_LOG" ;;\n'
             "esac\n",
         )
+        _stub_bin(
+            self.root,
+            "ip",
+            "echo '3: enp1s0f0np0    inet 198.51.100.1/24 brd 198.51.100.255'\n"
+            "echo '4: enp1s0f1np1    inet 198.51.100.2/24 brd 198.51.100.255'\n",
+        )
 
     def tearDown(self) -> None:
         self.directory.cleanup()
@@ -316,6 +407,50 @@ class StartScriptContractTests(unittest.TestCase):
             "io.github.dgx-spark-controller.deployment=" + values["DEPLOYMENT_LABEL"],
             argv,
         )
+
+    def test_every_multi_node_rank_matches_the_rendered_identity(self) -> None:
+        tensor_tail = ["--master-addr", "198.51.100.1", "--master-port", "29501"]
+        expert_tail = ["--all2all-backend", "allgather_reducescatter"]
+        for draft, node_id, tail, foreign in (
+            (make_draft(), "spark-a", tensor_tail, "--enable-expert-parallel"),
+            (
+                make_draft(),
+                "spark-b",
+                [*tensor_tail, "--headless"],
+                "--enable-expert-parallel",
+            ),
+            (expert_draft(), "spark-a", expert_tail, "--nnodes"),
+            (
+                expert_draft(),
+                "spark-b",
+                [*expert_tail, "--data-parallel-start-rank", "1", "--headless"],
+                "--nnodes",
+            ),
+        ):
+            rendered = render_recipe(
+                draft,
+                NODES,
+                {node: facts(node) for node in NODES},
+                prepare_id="00aa11bb22",
+            )
+            values = {
+                **rendered.base_environment,
+                **rendered.node_environment[node_id],
+                "MODEL_ROOT": str(self.root / "models"),
+            }
+            with self.subTest(draft.settings.parallelism, node_id=node_id):
+                result = self._run(values)
+                self.assertEqual(0, result.returncode, result.stderr)
+                argv = (self.root / "docker.log").read_text().splitlines()
+                command = argv[argv.index(values["VLLM_IMAGE"]) + 1 :]
+                self.assertTrue(
+                    command_has_exact_tokens(
+                        json.dumps(command),
+                        rendered.profile().readiness.process.required_command_fragments,
+                    )
+                )
+                self.assertEqual(tail, command[-len(tail) :])
+                self.assertNotIn(foreign, command)
 
     def test_values_are_parsed_as_data_never_executed(self) -> None:
         values, _profile = self._single_node_values()
@@ -378,6 +513,8 @@ class PrepareScriptContractTests(unittest.TestCase):
         *,
         nnodes: str = "1",
         check_multinode: str = "0",
+        all2all: str = "1",
+        check_expert_parallel: str = "0",
         df_output: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], str]:
         """Run prepare.sh against a stub docker; return its result and status."""
@@ -391,7 +528,8 @@ class PrepareScriptContractTests(unittest.TestCase):
             "  pull) exit 0 ;;\n"
             f"  image) echo {IMAGE_ID} ;;\n"
             '  run) if [[ "$*" == *"importlib.metadata"* ]]; then '
-            f"printf 'VERSION=0.31.0\\nNNODES={nnodes}\\nCLI=1\\n'; else "
+            f"printf 'VERSION=0.31.0\\nNNODES={nnodes}\\nALL2ALL={all2all}\\n"
+            "CLI=1\\n'; else "
             f"mkdir -p {target}; printf x > {target}/model.safetensors; "
             f"echo '{{}}' > {target}/config.json; fi ;;\n"
             "esac\n",
@@ -407,6 +545,7 @@ class PrepareScriptContractTests(unittest.TestCase):
             f"MODEL_ROOT={root / 'models'}\nMODEL_DIR=Org--M-01234567\n"
             f"STATUS_FILE={status}\nEXPECTED_FILES={expected}\n"
             f"REQUIRED_FREE_BYTES=1\nCHECK_MULTINODE={check_multinode}\n"
+            f"CHECK_EXPERT_PARALLEL={check_expert_parallel}\n"
         )
         result = _run_template(root, "prepare.sh", bin_dir, PREPARE_ENV=str(env_file))
         return result, *parse_status(status.read_text())
@@ -443,6 +582,19 @@ class PrepareScriptContractTests(unittest.TestCase):
             ):
                 _result, values, state = self._prepare(
                     Path(directory), nnodes=nnodes, check_multinode=check_multinode
+                )
+                self.assertEqual(expected, state, values.get("MESSAGE"))
+
+    def test_expert_parallel_prepare_needs_a_release_with_all2all_backend(
+        self,
+    ) -> None:
+        for all2all, expected in (("1", "succeeded"), ("0", "failed")):
+            with (
+                self.subTest(all2all=all2all),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                _result, values, state = self._prepare(
+                    Path(directory), all2all=all2all, check_expert_parallel="1"
                 )
                 self.assertEqual(expected, state, values.get("MESSAGE"))
 
@@ -827,6 +979,7 @@ class RecipeServiceTests(unittest.TestCase):
         self.assertEqual(
             "b968826d9c46dd6066d109eabc6255188de91218", draft["model"]["revision"]
         )
+        self.assertEqual(32, draft["model"]["attention_heads"])
         operation = self.service.submit_prepare(
             draft["draft_id"], idempotency_key="prepare-1"
         )

@@ -33,6 +33,7 @@ const SETTING_TOGGLES = [
   ["trust_remote_code", "Trust remote code (review the repository first)"],
 ];
 const KV_DTYPES = ["auto", "fp8", "fp8_e4m3", "fp8_e5m2"];
+const PARALLELISM_MODES = ["tensor", "expert"];
 const CUDA_VARIANTS = ["default", "cu129"];
 
 const builder = {
@@ -287,6 +288,8 @@ function renderInspection() {
     ["Quantization", model.quantization || "none reported"],
     ["Parameters", model.parameter_count ? `${(model.parameter_count / 1e9).toFixed(1)} B` : "unknown"],
     ["Max context", model.max_position_embeddings || "unknown"],
+    ["Attention heads", model.attention_heads ? `${model.attention_heads} (${model.kv_heads || model.attention_heads} KV)` : "unknown"],
+    ["Routed experts", model.routed_experts || "none reported"],
     ["Architecture", (model.architectures || []).join(", ") || "unknown"],
     ["License", model.license || "not stated"],
   ];
@@ -323,7 +326,7 @@ function renderForm() {
         <label class="field-group"><span class="field-label">Recipe name</span>
           <input class="select-input" data-recipe-field="display_name" value="${escapeHTML(form.display_name)}" /></label>
       </div>
-      <div class="field-group"><span class="field-label">Nodes (tensor parallel across selected Sparks)</span>
+      <div class="field-group"><span class="field-label">Nodes (one rank per selected Spark)</span>
         <div class="target-list">${nodes.map((node) => `
           <label class="target-option"><input type="checkbox" data-recipe-node="${escapeHTML(node.id)}" ${form.node_ids.includes(node.id) ? "checked" : ""} />
             <span class="target-copy"><span class="target-name">${escapeHTML(node.name)}</span><span class="target-detail">${escapeHTML(node.id)}</span></span></label>`).join("")}</div>
@@ -336,6 +339,9 @@ function renderForm() {
           <span class="field-help">${escapeHTML(help)}</span></label>`).join("")}
         <label class="field-group"><span class="field-label">KV cache dtype</span>
           <select class="select-input" data-recipe-setting="kv_cache_dtype">${plainOptions(KV_DTYPES, settings.kv_cache_dtype)}</select></label>
+        <label class="field-group"><span class="field-label">Parallelism</span>
+          <select class="select-input" data-recipe-setting="parallelism">${plainOptions(PARALLELISM_MODES, settings.parallelism)}</select>
+          <span class="field-help">Expert: one data-parallel rank per node for mixture-of-experts models.</span></label>
         <label class="field-group"><span class="field-label">Tool-call parser</span>
           <input class="select-input" data-recipe-setting="tool_call_parser" value="${escapeHTML(settings.tool_call_parser || "")}" placeholder="optional, e.g. hermes" /></label>
         <label class="field-group"><span class="field-label">Reasoning parser</span>

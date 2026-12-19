@@ -43,6 +43,7 @@ MAX_LINK_LENGTH = 2048
 MAX_FILE_BYTES = 2**50
 MAX_PARAMETER_COUNT = 10**15
 MAX_CONTEXT_LENGTH = 2**30
+MAX_CONFIG_COUNT = 2**16
 MAX_NODE_COUNT = 64
 
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
@@ -122,6 +123,8 @@ class HFModelInfo:
     ``requires_remote_code`` is true when ``config.json`` or the Hub's
     embedded config declares ``auto_map``, i.e. the repository ships custom
     modelling code that vLLM would need ``--trust-remote-code`` for.
+    ``routed_experts``, ``attention_heads`` and ``kv_heads`` come from the
+    text model's ``config.json`` and bound how many ranks can share the model.
     """
 
     repo_id: str
@@ -145,6 +148,9 @@ class HFModelInfo:
     file_count: int
     warnings: tuple[str, ...]
     requires_remote_code: bool = False
+    routed_experts: int | None = None
+    attention_heads: int | None = None
+    kv_heads: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
@@ -170,6 +176,9 @@ class HFModelInfo:
             "file_count": self.file_count,
             "warnings": list(self.warnings),
             "requires_remote_code": self.requires_remote_code,
+            "routed_experts": self.routed_experts,
+            "attention_heads": self.attention_heads,
+            "kv_heads": self.kv_heads,
         }
 
 
@@ -610,6 +619,25 @@ def _context_length(
     return None
 
 
+def _text_count(
+    config: Mapping[str, Any], keys: tuple[str, ...], malformed: list[str]
+) -> int | None:
+    """The first of ``keys`` set in the text model's config, as vLLM reads it."""
+    text_config = config.get("text_config")
+    source, prefix = (
+        (text_config, "text_config.") if isinstance(text_config, dict) else (config, "")
+    )
+    for key in keys:
+        value = source.get(key)
+        if value is None or value == 0:
+            continue
+        count = _bounded_int(value, MAX_CONFIG_COUNT)
+        if count is not None:
+            return count
+        malformed.append(prefix + key)
+    return None
+
+
 def _dtype(config: Mapping[str, Any], malformed: list[str]) -> str | None:
     sources: list[Mapping[str, Any]] = [config]
     text_config = config.get("text_config")
@@ -866,6 +894,23 @@ def fetch_model_info(
     torch_dtype = _dtype(config, malformed)
     quantization = _quantization(configs, malformed)
     parameter_count = _parameter_count(data, malformed)
+    routed_experts = _text_count(
+        config,
+        ("num_experts", "moe_num_experts", "n_routed_experts", "num_local_experts"),
+        malformed,
+    )
+    attention_heads = _text_count(config, ("num_attention_heads",), malformed)
+    kv_heads = _text_count(
+        config,
+        (
+            "n_head_kv",
+            "num_kv_heads",
+            "num_key_value_heads",
+            "multi_query_group_num",
+            "num_attention_groups",
+        ),
+        malformed,
+    )
     if malformed:
         fields = ", ".join(sorted(set(malformed))[:8])
         warnings.append(f"Ignored malformed metadata field(s): {fields}.")
@@ -891,6 +936,9 @@ def fetch_model_info(
         file_count=len(files),
         warnings=tuple(warnings),
         requires_remote_code=requires_remote_code,
+        routed_experts=routed_experts,
+        attention_heads=attention_heads,
+        kv_heads=kv_heads,
     )
 
 

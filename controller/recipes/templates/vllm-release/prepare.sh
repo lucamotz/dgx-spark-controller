@@ -15,6 +15,7 @@ allowed_key() {
   case "$1" in
     PREPARE_ID|VLLM_IMAGE|HF_REPO|HF_REVISION|MODEL_ROOT|MODEL_DIR) return 0 ;;
     STATUS_FILE|EXPECTED_FILES|REQUIRED_FREE_BYTES|CHECK_MULTINODE) return 0 ;;
+    CHECK_EXPERT_PARALLEL) return 0 ;;
   esac
   return 1
 }
@@ -60,8 +61,10 @@ facts=$(docker run --rm --network none --memory 1g --entrypoint "" "$VLLM_IMAGE"
   python3 -I -c 'import importlib.metadata as m, os
 d = m.distribution("vllm")
 src = next((f for f in d.files or () if str(f).endswith("vllm/engine/arg_utils.py")), None)
+args = src.read_text() if src is not None else ""
 print("VERSION=" + d.version)
-print("NNODES=" + ("1" if src is not None and "nnodes" in src.read_text() else "0"))
+print("NNODES=" + ("1" if "nnodes" in args else "0"))
+print("ALL2ALL=" + ("1" if "all2all_backend" in args else "0"))
 print("CLI=" + ("1" if os.access("/usr/local/bin/vllm", os.X_OK) else "0"))' 2>/dev/null) \
   || fail "runtime image has no readable vLLM installation"
 version=$(printf '%s\n' "$facts" | sed -n 's/^VERSION=//p' | tr -cd 'A-Za-z0-9._+-')
@@ -70,6 +73,9 @@ printf '%s\n' "$facts" | grep -qx 'CLI=1' || fail "runtime image has no vllm exe
 report "VLLM_VERSION=$version"
 if [ "$CHECK_MULTINODE" = 1 ] && ! printf '%s\n' "$facts" | grep -qx 'NNODES=1'; then
   fail "this vLLM release does not support multi-node serving (no nnodes option)"
+fi
+if [ "$CHECK_EXPERT_PARALLEL" = 1 ] && ! printf '%s\n' "$facts" | grep -qx 'ALL2ALL=1'; then
+  fail "this vLLM release does not support expert parallelism (no all2all-backend option)"
 fi
 
 if [ "$complete" = 0 ]; then
