@@ -112,7 +112,7 @@ quoted_service_exec="$(quote_path "$service_exec")"
 if [[ ! -x "$python" ]]; then
   echo "Creating $venv"
   if command -v uv >/dev/null 2>&1; then
-    uv venv --python 3.12 "$venv"
+    uv venv --python 3.14 "$venv"
   else
     command -v python3 >/dev/null 2>&1 || die "python3 (3.12 or newer) is required"
     python3 -m venv "$venv"

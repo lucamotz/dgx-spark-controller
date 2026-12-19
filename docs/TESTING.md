@@ -7,7 +7,7 @@ contact a DGX Spark, run SSH against a real host, or change a remote model.
 ## Set up
 
 ```bash
-uv venv --python 3.12 .venv            # or: python3 -m venv .venv
+uv venv --python 3.14 .venv            # or: python3 -m venv .venv
 uv pip install --python .venv/bin/python -e '.[dev]'
 .venv/bin/pre-commit install
 ```
@@ -102,10 +102,10 @@ Fake mode never becomes a live qualification; do not switch it to
 
 | Job | Runs |
 | --- | --- |
-| `pre-commit` | all hooks on all files (Python 3.12) |
+| `pre-commit` | Python 3.14: all hooks on all files |
 | `test` | Ubuntu and macOS × Python 3.12, 3.13, 3.14: `pytest tests -q`, the UI static checks, `json.tool` on every file in `config/examples`, `bash -n` on the packaging scripts |
 | `frontend` | Node.js 22: every `tests/frontend/*_test.mjs` |
-| `package` | builds the sdist and wheel, checks the wheel contains the UI and assets, installs it, and runs both entry points with `--help` |
+| `package` | Python 3.14: builds the sdist and wheel, checks the wheel contains the UI and assets, installs it, and runs both entry points with `--help` |
 | `macos-app` | builds `build/DGXSparkController.app`, checks the plist, icon and executable, and verifies the ad-hoc signature |
 
 The pre-commit hooks are ruff (lint and format), typos, markdownlint-cli2,

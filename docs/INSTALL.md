@@ -11,14 +11,14 @@ Closing the app never unloads a remote model. See [What closing the app does](#w
 
 - Python 3.12 or newer and an OpenSSH client.
 - macOS 13 or newer, or Linux. A Linux machine without a desktop works too; you then open the UI through an SSH port forward.
-- [uv](https://docs.astral.sh/uv/) is recommended but optional.
+- [uv](https://docs.astral.sh/uv/) is recommended but optional. Use 0.9 or newer.
 
 ## Run from a checkout
 
 ```bash
 git clone https://github.com/lucamotz/dgx-spark-controller.git
 cd dgx-spark-controller
-uv venv --python 3.12 .venv            # or: python3 -m venv .venv
+uv venv --python 3.14 .venv            # or: python3 -m venv .venv
 uv pip install --python .venv/bin/python -e .   # or: .venv/bin/python -m pip install -e .
 .venv/bin/dgx-spark-controller-app
 ```
@@ -89,10 +89,12 @@ packaging/linux/install.sh                  # browser UI
 packaging/linux/install.sh --with-window    # native GTK window
 ```
 
-The installer works per user and never uses `sudo`. It creates `<checkout>/.venv` when missing (with `uv venv --python 3.12` if uv is available, otherwise `python3 -m venv`), installs the checkout in editable mode, and adds:
+The installer works per user and never uses `sudo`. It creates `<checkout>/.venv` when missing (with `uv venv --python 3.14` if uv is available, otherwise `python3 -m venv`), installs the checkout in editable mode, and adds:
 
 - `$XDG_DATA_HOME/applications/dgx-spark-controller.desktop` (default `~/.local/share/applications`), which starts `.venv/bin/dgx-spark-controller-app`
 - `$XDG_DATA_HOME/icons/hicolor/256x256/apps/dgx-spark-controller.png`
+
+With uv, the installer downloads Python 3.14 unless the system or uv already has it. To use the system Python instead, run `uv venv --python /usr/bin/python3 .venv` before the installer. `uninstall.sh --remove-venv` then leaves that `.venv` in place.
 
 `--with-window` installs the `desktop-gtk` extra. PyGObject is built from source and needs system packages, which the installer prints but does not install:
 
