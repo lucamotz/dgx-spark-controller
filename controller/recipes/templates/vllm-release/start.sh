@@ -77,7 +77,8 @@ if [ -e /dev/infiniband ]; then args+=(--device /dev/infiniband:/dev/infiniband)
 if [ "$NNODES" -gt 1 ]; then
   # Bind collective traffic to the interface that owns this rank's cluster IP
   # (normally a ConnectX-7 port on the direct Spark-to-Spark link).
-  interface=$(ip -o -4 addr show | awk -v ip="$VLLM_HOST_IP" '{ split($4, a, "/"); if (a[1] == ip) { print $2; exit } }')
+  # awk reads to the end: an early exit could kill ip with SIGPIPE under pipefail.
+  interface=$(ip -o -4 addr show | awk -v ip="$VLLM_HOST_IP" '{ split($4, a, "/"); if (a[1] == ip && !found) { print $2; found = 1 } }')
   if [ -z "$interface" ]; then echo "no local interface owns cluster address $VLLM_HOST_IP" >&2; exit 5; fi
   args+=(--env "VLLM_HOST_IP=$VLLM_HOST_IP"
     --env "NCCL_SOCKET_IFNAME=$interface"
