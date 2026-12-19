@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 # DGX Spark Controller - generic vLLM release recipe: prepare this node.
 #
-# Pulls the digest-pinned vLLM release image, downloads the pinned Hugging Face
-# revision into the node's model root, verifies every expected weight file by
-# size, and reports results as KEY=VALUE lines in STATUS_FILE. It never touches
+# Pulls the digest-pinned vLLM release image (or checks that the controller
+# already built or copied the local image here), downloads the pinned Hugging
+# Face revision into the node's model root, verifies every expected weight file
+# by size, and reports results as KEY=VALUE lines in STATUS_FILE. It never touches
 # a running model. A Hugging Face token, if the operator stored one on this node
 # with `hf auth login`, is mounted read-only; the controller never sees it.
 set -uo pipefail
@@ -15,7 +16,7 @@ allowed_key() {
   case "$1" in
     PREPARE_ID|VLLM_IMAGE|HF_REPO|HF_REVISION|MODEL_ROOT|MODEL_DIR) return 0 ;;
     STATUS_FILE|EXPECTED_FILES|REQUIRED_FREE_BYTES|CHECK_MULTINODE) return 0 ;;
-    CHECK_EXPERT_PARALLEL) return 0 ;;
+    CHECK_EXPERT_PARALLEL|CHECK_MOE_BACKEND|CHECK_ENGRAM|LOCAL_IMAGE) return 0 ;;
   esac
   return 1
 }
@@ -50,7 +51,11 @@ if [ "$complete" = 0 ]; then
 fi
 
 report "STEP=pulling"
-docker pull --quiet "$VLLM_IMAGE" >/dev/null || fail "runtime image pull failed"
+if [ "$LOCAL_IMAGE" = 1 ]; then
+  docker image inspect "$VLLM_IMAGE" >/dev/null 2>&1 || fail "local runtime image is missing"
+else
+  docker pull --quiet "$VLLM_IMAGE" >/dev/null || fail "runtime image pull failed"
+fi
 image_id=$(docker image inspect --format '{{.Id}}' "$VLLM_IMAGE") || fail "runtime image is not inspectable"
 report "IMAGE_ID=$image_id"
 # Read package metadata instead of running the vllm CLI: recent releases infer
@@ -60,11 +65,15 @@ report "STEP=inspecting"
 facts=$(docker run --rm --network none --memory 1g --entrypoint "" "$VLLM_IMAGE" \
   python3 -I -c 'import importlib.metadata as m, os
 d = m.distribution("vllm")
-src = next((f for f in d.files or () if str(f).endswith("vllm/engine/arg_utils.py")), None)
-args = src.read_text() if src is not None else ""
+def source(name):
+    f = next((f for f in d.files or () if str(f).endswith(name)), None)
+    return f.read_text() if f is not None else ""
+args = source("vllm/engine/arg_utils.py")
 print("VERSION=" + d.version)
 print("NNODES=" + ("1" if "nnodes" in args else "0"))
 print("ALL2ALL=" + ("1" if "all2all_backend" in args else "0"))
+print("MOE_BACKEND=" + ("1" if "moe_backend" in args else "0"))
+print("ENGRAM=" + ("1" if "disk_offload" in source("vllm/config/engram.py") else "0"))
 print("CLI=" + ("1" if os.access("/usr/local/bin/vllm", os.X_OK) else "0"))' 2>/dev/null) \
   || fail "runtime image has no readable vLLM installation"
 version=$(printf '%s\n' "$facts" | sed -n 's/^VERSION=//p' | tr -cd 'A-Za-z0-9._+-')
@@ -76,6 +85,12 @@ if [ "$CHECK_MULTINODE" = 1 ] && ! printf '%s\n' "$facts" | grep -qx 'NNODES=1';
 fi
 if [ "$CHECK_EXPERT_PARALLEL" = 1 ] && ! printf '%s\n' "$facts" | grep -qx 'ALL2ALL=1'; then
   fail "this vLLM release does not support expert parallelism (no all2all-backend option)"
+fi
+if [ "$CHECK_MOE_BACKEND" = 1 ] && ! printf '%s\n' "$facts" | grep -qx 'MOE_BACKEND=1'; then
+  fail "this vLLM release has no moe-backend option"
+fi
+if [ "$CHECK_ENGRAM" = 1 ] && ! printf '%s\n' "$facts" | grep -qx 'ENGRAM=1'; then
+  fail "this vLLM image has no Engram disk_offload option"
 fi
 
 if [ "$complete" = 0 ]; then

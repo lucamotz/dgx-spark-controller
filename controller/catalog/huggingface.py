@@ -125,6 +125,8 @@ class HFModelInfo:
     modelling code that vLLM would need ``--trust-remote-code`` for.
     ``routed_experts``, ``attention_heads`` and ``kv_heads`` come from the
     text model's ``config.json`` and bound how many ranks can share the model.
+    ``engram_layers`` counts the text model's ``engram_layer_ids``, the layers
+    with Engram embedding tables.
     """
 
     repo_id: str
@@ -151,6 +153,7 @@ class HFModelInfo:
     routed_experts: int | None = None
     attention_heads: int | None = None
     kv_heads: int | None = None
+    engram_layers: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
@@ -179,6 +182,7 @@ class HFModelInfo:
             "routed_experts": self.routed_experts,
             "attention_heads": self.attention_heads,
             "kv_heads": self.kv_heads,
+            "engram_layers": self.engram_layers,
         }
 
 
@@ -619,14 +623,19 @@ def _context_length(
     return None
 
 
+def _text_config(config: Mapping[str, Any]) -> tuple[Mapping[str, Any], str]:
+    """The text model's config, as vLLM reads it, and its key prefix."""
+    text_config = config.get("text_config")
+    if isinstance(text_config, dict):
+        return text_config, "text_config."
+    return config, ""
+
+
 def _text_count(
     config: Mapping[str, Any], keys: tuple[str, ...], malformed: list[str]
 ) -> int | None:
     """The first of ``keys`` set in the text model's config, as vLLM reads it."""
-    text_config = config.get("text_config")
-    source, prefix = (
-        (text_config, "text_config.") if isinstance(text_config, dict) else (config, "")
-    )
+    source, prefix = _text_config(config)
     for key in keys:
         value = source.get(key)
         if value is None or value == 0:
@@ -635,6 +644,24 @@ def _text_count(
         if count is not None:
             return count
         malformed.append(prefix + key)
+    return None
+
+
+def _engram_layers(config: Mapping[str, Any], malformed: list[str]) -> int | None:
+    """How many layers the text model's ``engram_layer_ids`` lists."""
+    source, prefix = _text_config(config)
+    layers = source.get("engram_layer_ids")
+    if layers is None or layers == []:
+        return None
+    if (
+        isinstance(layers, list)
+        and len(layers) <= MAX_CONFIG_COUNT
+        and all(
+            http.is_int(layer) and 0 <= layer < MAX_CONFIG_COUNT for layer in layers
+        )
+    ):
+        return len(layers)
+    malformed.append(prefix + "engram_layer_ids")
     return None
 
 
@@ -911,6 +938,7 @@ def fetch_model_info(
         ),
         malformed,
     )
+    engram_layers = _engram_layers(config, malformed)
     if malformed:
         fields = ", ".join(sorted(set(malformed))[:8])
         warnings.append(f"Ignored malformed metadata field(s): {fields}.")
@@ -939,6 +967,7 @@ def fetch_model_info(
         routed_experts=routed_experts,
         attention_heads=attention_heads,
         kv_heads=kv_heads,
+        engram_layers=engram_layers,
     )
 
 

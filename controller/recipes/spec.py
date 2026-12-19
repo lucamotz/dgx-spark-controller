@@ -5,11 +5,11 @@
 
 A recipe draft is the only way the browser influences what runs on a Spark, so
 it is deliberately narrow: a pinned Hugging Face revision, a digest-pinned vLLM
-release image, a placement chosen from configured nodes, and a short list of
-bounded tunables. There is no free-form flag, path, environment variable, or
-command anywhere in it. Every string that later reaches a remote environment
-file is restricted to ``[A-Za-z0-9._:/@+-]`` so the pinned scripts can parse it
-as data.
+release image or an operator-pinned local image named by id, a placement chosen
+from configured nodes, and a short list of bounded tunables. There is no
+free-form flag, path, environment variable, or command anywhere in it. Every
+string that later reaches a remote environment file is restricted to
+``[A-Za-z0-9._:/@+-]`` so the pinned scripts can parse it as data.
 """
 
 from __future__ import annotations
@@ -19,6 +19,11 @@ from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
+from controller.domain import (
+    ENGRAM_DISK_OFFLOAD,
+    LOCAL_IMAGE_FEATURES,
+    LOCAL_IMAGE_ID_RE,
+)
 from controller.domain import ID_RE as NODE_ID_RE
 
 RECIPE_SCHEMA_VERSION = 1
@@ -32,8 +37,18 @@ RELEASE_TAG_RE = re.compile(r"v\d+\.\d+\.\d+(?:\.post\d+)?(?:rc\d+)?\Z")
 IMAGE_REFERENCE_RE = re.compile(r"vllm/vllm-openai@sha256:[0-9a-f]{64}\Z")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 PARSER_RE = re.compile(r"[a-z0-9_]{1,40}\Z")
+SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+LOCAL_IMAGE_REPOSITORY = "dgx-spark-controller/vllm-local"
 KV_CACHE_DTYPES = ("auto", "fp8", "fp8_e4m3", "fp8_e5m2")
 PARALLELISM_MODES = ("tensor", "expert")
+NAME_SETTINGS = (
+    "tool_call_parser",
+    "reasoning_parser",
+    "tokenizer_mode",
+    "moe_backend",
+)
+# vLLM's b12x MoE kernels reject expert parallelism, but only at load.
+EXPERT_PARALLEL_UNSUPPORTED_MOE_BACKENDS = frozenset({"b12x", "flashinfer_b12x"})
 DRAFT_STATES = ("draft", "preparing", "prepared", "failed", "deleting")
 # A draft in one of these states is owned by a running recipe operation.
 BUSY_STATES = frozenset({"preparing", "deleting"})
@@ -68,6 +83,7 @@ class RecipeModel:
     routed_experts: int | None = None
     attention_heads: int | None = None
     kv_heads: int | None = None
+    engram_layers: int | None = None
 
     def __post_init__(self) -> None:
         if not REPO_ID_RE.fullmatch(self.repo_id) or ".." in self.repo_id:
@@ -103,12 +119,20 @@ class RecipeModel:
 
 @dataclass(frozen=True)
 class RecipeRuntime:
-    """A released vLLM image pinned to its linux/arm64 manifest digest."""
+    """A released vLLM image pinned to its linux/arm64 manifest digest.
+
+    For an operator-pinned local image, ``reference`` is the release image it
+    builds on, ``build_sha256`` pins its build inputs and ``features`` lists
+    what the operator declared it supports. Prepare builds it on the nodes.
+    """
 
     release_tag: str
     reference: str
     arm64_digest: str
     cuda_variant: str = "default"
+    local_image: str | None = None
+    build_sha256: str | None = None
+    features: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         if not RELEASE_TAG_RE.fullmatch(self.release_tag):
@@ -128,6 +152,24 @@ class RecipeRuntime:
             )
         if self.cuda_variant not in {"default", "cu129", "cu130"}:
             raise RecipeError("invalid_release", "Unsupported vLLM CUDA image variant.")
+        if self.local_image is None:
+            valid = self.build_sha256 is None and not self.features
+        else:
+            valid = (
+                LOCAL_IMAGE_ID_RE.fullmatch(self.local_image) is not None
+                and SHA256_RE.fullmatch(self.build_sha256 or "") is not None
+                and self.cuda_variant == "default"
+                and set(self.features) <= LOCAL_IMAGE_FEATURES
+            )
+        if not valid:
+            raise RecipeError("invalid_release", "The local runtime image is invalid.")
+
+    @property
+    def image(self) -> str:
+        """The image every rank runs: the release, or the local build's tag."""
+        if self.local_image is None or self.build_sha256 is None:
+            return self.reference
+        return f"{LOCAL_IMAGE_REPOSITORY}:{self.local_image}-{self.build_sha256[:16]}"
 
 
 @dataclass(frozen=True)
@@ -145,6 +187,9 @@ class RecipeSettings:
     tool_call_parser: str | None = None
     reasoning_parser: str | None = None
     parallelism: str = "tensor"
+    tokenizer_mode: str | None = None
+    moe_backend: str | None = None
+    engram_disk_offload: bool = False
     port: int = 8000
     startup_timeout_s: int = 2_400
 
@@ -181,17 +226,23 @@ class RecipeSettings:
                 "invalid_setting",
                 f"parallelism must be one of {', '.join(PARALLELISM_MODES)}.",
             )
-        for name in ("enable_prefix_caching", "trust_remote_code", "enforce_eager"):
+        for name in (
+            "enable_prefix_caching",
+            "trust_remote_code",
+            "enforce_eager",
+            "engram_disk_offload",
+        ):
             if not isinstance(getattr(self, name), bool):
                 raise RecipeError("invalid_setting", f"{name} must be true or false.")
-        for name in ("tool_call_parser", "reasoning_parser"):
+        for name in NAME_SETTINGS:
             value = getattr(self, name)
             if value is not None and (
                 not isinstance(value, str) or not PARSER_RE.fullmatch(value)
             ):
                 raise RecipeError(
                     "invalid_setting",
-                    f"{name} must be a vLLM parser name such as 'hermes'.",
+                    f"{name} must be a vLLM name of 1-40 lowercase letters, digits "
+                    "or '_', such as 'hermes'.",
                 )
 
 
@@ -329,6 +380,28 @@ class RecipeDraft:
                 f"{nodes} expert-parallel nodes.",
                 "Choose a node count that divides the routed experts.",
             )
+        elif self.settings.moe_backend in EXPERT_PARALLEL_UNSUPPORTED_MOE_BACKENDS:
+            raise RecipeError(
+                "invalid_setting",
+                f"The {self.settings.moe_backend} MoE backend does not support "
+                "expert parallelism.",
+                "Choose another moe_backend, such as marlin, or tensor parallelism.",
+            )
+        if self.settings.engram_disk_offload:
+            if not self.model.engram_layers:
+                raise RecipeError(
+                    "invalid_setting",
+                    "Engram disk offload needs a model whose config.json lists "
+                    "engram_layer_ids.",
+                    "Turn Engram disk offload off for this model.",
+                )
+            if ENGRAM_DISK_OFFLOAD not in self.runtime.features:
+                raise RecipeError(
+                    "runtime_feature_missing",
+                    "The selected runtime does not support Engram disk offload.",
+                    "Choose a local image that declares engram-disk-offload, or "
+                    "turn Engram disk offload off.",
+                )
 
     @property
     def node_count(self) -> int:
@@ -345,6 +418,7 @@ class RecipeDraft:
             [name, size] for name, size in self.model.weight_files
         ]
         value["model"]["architectures"] = list(self.model.architectures)
+        value["runtime"]["features"] = list(self.runtime.features)
         value["placement"]["node_ids"] = list(self.placement.node_ids)
         return value
 
@@ -360,13 +434,17 @@ class RecipeDraft:
             )
             placement = dict(value["placement"])
             placement["node_ids"] = tuple(str(item) for item in placement["node_ids"])
+            runtime = dict(value["runtime"])
+            runtime["features"] = tuple(
+                str(item) for item in runtime.get("features", ())
+            )
             return cls(
                 schema_version=int(value.get("schema_version", 0)),
                 draft_id=str(value["draft_id"]),
                 display_name=str(value["display_name"]),
                 served_alias=str(value["served_alias"]),
                 model=RecipeModel(**model),
-                runtime=RecipeRuntime(**dict(value["runtime"])),
+                runtime=RecipeRuntime(**runtime),
                 placement=RecipePlacement(**placement),
                 settings=settings_from_mapping(value.get("settings") or {}),
                 status=str(value.get("status", "draft")),
@@ -399,7 +477,7 @@ def settings_from_mapping(
         raise RecipeError("invalid_setting", f"Unknown recipe setting {unknown[0]!r}.")
     current = asdict(base or RecipeSettings())
     for key, item in value.items():
-        if key in {"tool_call_parser", "reasoning_parser"} and item in {"", None}:
+        if key in NAME_SETTINGS and item in {"", None}:
             item = None
         if (
             key == "gpu_memory_utilization"

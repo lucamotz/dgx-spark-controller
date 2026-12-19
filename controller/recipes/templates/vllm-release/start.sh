@@ -18,6 +18,7 @@ allowed_key() {
     MAX_NUM_SEQS|MAX_NUM_BATCHED_TOKENS|GPU_MEMORY_UTILIZATION|KV_CACHE_DTYPE) return 0 ;;
     ENABLE_PREFIX_CACHING|TRUST_REMOTE_CODE|ENFORCE_EAGER|TOOL_CALL_PARSER) return 0 ;;
     REASONING_PARSER|CACHE_VOLUME|NODE_RANK|VLLM_HOST_IP|PARALLELISM) return 0 ;;
+    TOKENIZER_MODE|MOE_BACKEND|ENGRAM_DISK_OFFLOAD) return 0 ;;
   esac
   return 1
 }
@@ -34,7 +35,8 @@ for required in RECIPE_FORMAT CONTAINER_NAME DEPLOYMENT_LABEL VLLM_IMAGE VLLM_HE
   WORKER_VLLM_IMAGE_ID MODEL_ROOT MODEL_DIR SERVED_MODEL_NAME PORT TENSOR_PARALLEL_SIZE NNODES \
   MASTER_ADDR MASTER_PORT MAX_MODEL_LEN MAX_NUM_SEQS MAX_NUM_BATCHED_TOKENS GPU_MEMORY_UTILIZATION \
   KV_CACHE_DTYPE ENABLE_PREFIX_CACHING TRUST_REMOTE_CODE ENFORCE_EAGER TOOL_CALL_PARSER \
-  REASONING_PARSER CACHE_VOLUME NODE_RANK VLLM_HOST_IP PARALLELISM; do
+  REASONING_PARSER CACHE_VOLUME NODE_RANK VLLM_HOST_IP PARALLELISM TOKENIZER_MODE MOE_BACKEND \
+  ENGRAM_DISK_OFFLOAD; do
   if [ -z "${!required:-}" ]; then echo "missing recipe key: $required" >&2; exit 2; fi
 done
 test "$RECIPE_FORMAT" = 1
@@ -68,7 +70,8 @@ args=(run --detach --name "$CONTAINER_NAME" --restart no
   --env "MAX_NUM_BATCHED_TOKENS=$MAX_NUM_BATCHED_TOKENS"
   --env "GPU_MEMORY_UTILIZATION=$GPU_MEMORY_UTILIZATION"
   --env "KV_CACHE_DTYPE=$KV_CACHE_DTYPE"
-  --env "ENFORCE_EAGER=$ENFORCE_EAGER")
+  --env "ENFORCE_EAGER=$ENFORCE_EAGER"
+  --env "MOE_BACKEND=$MOE_BACKEND")
 if [ -e /dev/infiniband ]; then args+=(--device /dev/infiniband:/dev/infiniband); fi
 
 if [ "$NNODES" -gt 1 ]; then
@@ -99,6 +102,10 @@ if [ "$TRUST_REMOTE_CODE" = 1 ]; then args+=(--trust-remote-code); fi
 if [ "$ENFORCE_EAGER" = 1 ]; then args+=(--enforce-eager); fi
 if [ "$TOOL_CALL_PARSER" != none ]; then args+=(--enable-auto-tool-choice --tool-call-parser "$TOOL_CALL_PARSER"); fi
 if [ "$REASONING_PARSER" != none ]; then args+=(--reasoning-parser "$REASONING_PARSER"); fi
+if [ "$TOKENIZER_MODE" != none ]; then args+=(--tokenizer-mode "$TOKENIZER_MODE"); fi
+if [ "$MOE_BACKEND" != none ]; then args+=(--moe-backend "$MOE_BACKEND"); fi
+# vLLM expands the dotted form to --engram-config '{"disk_offload": true}'.
+if [ "$ENGRAM_DISK_OFFLOAD" = 1 ]; then args+=(--engram-config.disk_offload true); fi
 if [ "$PARALLELISM" = expert ]; then
   # One data-parallel rank per node; MASTER_ADDR and MASTER_PORT carry the
   # head's data-parallel address and RPC port.

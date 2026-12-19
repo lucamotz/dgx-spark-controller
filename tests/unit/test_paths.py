@@ -88,6 +88,7 @@ class ControllerHomeOverrideTests(unittest.TestCase):
                         config_dir=Path("/opt/dgx-home/config"),
                         data_dir=Path("/opt/dgx-home/data"),
                         log_dir=Path("/opt/dgx-home/logs"),
+                        home_dir=Path("/opt/dgx-home"),
                     ),
                 )
 
@@ -112,6 +113,8 @@ class WellKnownFileTests(unittest.TestCase):
             env={"DGX_CONTROLLER_HOME": "/r"}, platform="linux", home=HOME
         )
         self.assertEqual(paths.nodes_file, Path("/r/config/nodes.json"))
+        self.assertEqual(paths.local_images_file, Path("/r/config/local-images.json"))
+        self.assertEqual(paths.build_contexts_root, Path("/r"))
         self.assertEqual(paths.profiles_dir, Path("/r/config/profiles"))
         self.assertEqual(paths.known_hosts_file, Path("/r/config/known_hosts"))
         self.assertEqual(paths.ssh_dir, Path("/r/config/ssh"))

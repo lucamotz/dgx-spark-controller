@@ -1,0 +1,18 @@
+{
+  "schema_version": 1,
+  "images": [
+    {
+      "id": "vllm-v0.35.0-engram-disk",
+      "display_name": "vLLM v0.35.0 with Engram disk offload",
+      "release_tag": "v0.35.0",
+      "base_image": "vllm/vllm-openai@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+      "context": "deploy/deepseek-v4.1-flash",
+      "dockerfile": "runtime/Dockerfile.overlay",
+      "files": {
+        "runtime/Dockerfile.overlay": "1111111111111111111111111111111111111111111111111111111111111111",
+        "patches/0001-engram-disk-offload.patch": "2222222222222222222222222222222222222222222222222222222222222222"
+      },
+      "features": ["engram-disk-offload"]
+    }
+  ]
+}

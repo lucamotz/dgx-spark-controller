@@ -89,6 +89,11 @@ ssh-keygen -R <host>        # only if ~/.ssh/known_hosts has the old key
 | `host_not_allowed` | `config.json` is stored in Git LFS | not supported; choose another repository |
 | `upstream_rate_limited` | GitHub API limit | wait, or set `GITHUB_TOKEN` |
 | `runtime_image_unavailable` | no `linux/arm64` image for that release or CUDA variant | choose another release or variant |
+| `invalid_setting` with a b12x MoE backend | b12x and flashinfer_b12x reject expert parallelism | choose another `moe_backend`, such as `marlin` |
+| `runtime_feature_missing` | Engram disk offload on an official release, or a local image without `engram-disk-offload` in its `features` | choose a local image that declares it |
+| `local_image_unknown`, `local_images_invalid` | the id is not in `local-images.json`, or the file is malformed | fix `local-images.json` in the controller's config directory |
+| `local_image_invalid` | a pinned file is missing, outside its context, or larger than 1 MiB; the context is outside the controller home; or the Dockerfile builds from another base | fix the entry or its build context |
+| `local_image_changed` | a pinned file changed, or the entry changed after the draft was saved | review the change and pin the new hash; then select the local image again and save the draft |
 | `port_not_allowed`, `model_root_mismatch` | the placement does not fit `nodes.json` | pick a port inside every node's range; use the same first model root |
 | `home_directory_mismatch` | nodes use different users or home directories | use the same user name on every node |
 | `recipe_busy` | the draft is being prepared | wait or cancel the prepare |
@@ -96,12 +101,17 @@ ssh-keygen -R <host>        # only if ~/.ssh/known_hosts has the old key
 | `prepare_failed`: runtime image pull failed | no registry access, or Docker not usable | check `docker pull` on the node |
 | `prepare_failed`: this vLLM release does not support multi-node serving | the release's `vllm serve` lacks `--nnodes` | choose a newer release, or one node |
 | `prepare_failed`: this vLLM release does not support expert parallelism | the release's `vllm serve` lacks `--all2all-backend` | choose a newer release, or tensor parallelism |
+| `prepare_failed`: this vLLM release has no moe-backend option | the image's `vllm serve` lacks `--moe-backend` | choose a newer release, or clear the setting |
+| `prepare_failed`: this vLLM image has no Engram disk_offload option | the local image's vLLM lacks the Engram `disk_offload` option, so its `engram-disk-offload` feature is wrong | fix the image's patch, or remove the feature from its entry |
+| `prepare_failed`: local runtime image is missing | the local image disappeared from a node after it was built or copied | prepare again; it is built or copied again |
+| `image_build_failed` | the local image did not build on the head: base pull, a Dockerfile step, or Docker | copy the pinned build context to the head and run `docker build --file <dockerfile> .` there to see its output |
+| `image_copy_failed` | `docker save` on the head or `docker load` on a worker failed, or SSH dropped | check disk space and Docker on both nodes, then prepare again |
 | `prepare_failed`: weight download failed | gated model without a token on that node, or network | run `hf auth login` on that node; prepare again |
 | `prepare_failed`: weight file size mismatch | incomplete or changed download | prepare again; it resumes |
 | `linger_required` | lingering is off for the node user, so the prepare unit would stop with the SSH session | run the `sudo loginctl enable-linger <user>` command from the remediation on that node, then prepare again |
 | `prepare_unobservable` | the prepare unit stopped reporting: SSH, lingering, or the unit died | check SSH and lingering, then prepare again |
 | `prepare_timeout` | longer than 6 hours | prepare again; complete files are reused |
-| `prepare_mismatch` | nodes pulled different images or hold different weights | prepare again |
+| `prepare_mismatch` | nodes pulled different images or hold different weights; for a local image, a worker reports another image ID than the head (different Docker image stores) | prepare again; for a local image, use the same image store on every node |
 | `profile_not_found` when loading a just-prepared recipe | the controller reloads profiles only when no lifecycle operation runs (`reload_pending`) | wait for the running operation to finish, then load |
 | `prepare_interrupted` (`needs-attention`) | after a restart the controller could not read a node's prepare state | fix SSH to that node, then prepare again; the old unit may still be running and downloads resume |
 | `prepare_interrupted` (`failed`) | after a restart a node's prepare unit was gone without a result | prepare again; complete downloads are reused |

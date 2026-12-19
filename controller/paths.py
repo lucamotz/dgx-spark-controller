@@ -31,15 +31,29 @@ MACOS_APP_NAME = "DGXSparkController"
 
 @dataclass(frozen=True)
 class AppPaths:
-    """Resolved local directories and the well-known files inside them."""
+    """Resolved local directories and the well-known files inside them.
+
+    ``home_dir`` is ``DGX_CONTROLLER_HOME`` when it is set.
+    """
 
     config_dir: Path
     data_dir: Path
     log_dir: Path
+    home_dir: Path | None = None
 
     @property
     def nodes_file(self) -> Path:
         return self.config_dir / "nodes.json"
+
+    @property
+    def local_images_file(self) -> Path:
+        """Operator-pinned local vLLM images the recipe builder may build."""
+        return self.config_dir / "local-images.json"
+
+    @property
+    def build_contexts_root(self) -> Path:
+        """The directory every local image build context must lie inside."""
+        return self.home_dir or self.config_dir
 
     @property
     def profiles_dir(self) -> Path:
@@ -135,7 +149,10 @@ def resolve_app_paths(
     if override:
         root = Path(override).expanduser()
         return AppPaths(
-            config_dir=root / "config", data_dir=root / "data", log_dir=root / "logs"
+            config_dir=root / "config",
+            data_dir=root / "data",
+            log_dir=root / "logs",
+            home_dir=root,
         )
 
     if system == "darwin":

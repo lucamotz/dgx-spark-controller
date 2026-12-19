@@ -5,7 +5,9 @@
 
 A prepare installs the pinned ``prepare.sh`` and its environment into a new
 per-profile directory on every selected node, starts it in a named
-``systemd --user`` unit, and polls the status file each unit writes. Once
+``systemd --user`` unit, and polls the status file each unit writes. For an
+operator-pinned local image it first builds the image on the head and copies
+it to every worker, so that each rank runs the head's build. Once
 every node succeeded, it renders the recipe from the facts the nodes reported,
 installs the start and stop scripts, and registers the generated profile.
 
@@ -41,6 +43,7 @@ from controller.recipes.journaling import (
     note,
     prepare_started,
 )
+from controller.recipes.local_images import LocalBuild
 from controller.recipes.nodeops import PrepareStatus, RecipeNodeOps, RemovalResult
 from controller.recipes.render import (
     GIB,
@@ -56,10 +59,15 @@ from controller.recipes.render import (
     template_bytes,
     working_directory_for,
 )
-from controller.recipes.spec import DIGEST_RE, RecipeDraft, RecipeError
+from controller.recipes.spec import (
+    DIGEST_RE,
+    SHA256_RE,
+    RecipeDraft,
+    RecipeError,
+    RecipeRuntime,
+)
 from controller.recipes.store import RecipeStore
 
-SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 VERSION_RE = re.compile(r"[A-Za-z0-9._+-]{1,64}\Z")
 MANIFEST_PATHS = frozenset({"config.json", "model.safetensors.index.json"})
 # Consecutive polls without a reported state after which a unit counts as lost.
@@ -125,6 +133,7 @@ class PrepareRunner:
         node_ops: Callable[[], RecipeNodeOps],
         stopping: threading.Event,
         on_profile_generated: Callable[[str], None],
+        local_build: Callable[[RecipeRuntime], LocalBuild],
         poll_interval_seconds: float,
         prepare_timeout_seconds: float,
         progress_interval_seconds: float,
@@ -138,6 +147,7 @@ class PrepareRunner:
         self._node_ops = node_ops
         self._stopping = stopping
         self._on_profile_generated = on_profile_generated
+        self._local_build = local_build
         self.poll_interval_seconds = poll_interval_seconds
         self.prepare_timeout_seconds = prepare_timeout_seconds
         self.progress_interval_seconds = progress_interval_seconds
@@ -163,6 +173,11 @@ class PrepareRunner:
             run = self._plan(draft, ops)
             self._require_lingering(ops, run)
             files = run.files()
+            build = (
+                None
+                if draft.runtime.local_image is None
+                else self._local_build(draft.runtime)
+            )
             self.journal.advance(
                 operation_id,
                 phase=OperationPhase.PREPARING,
@@ -177,6 +192,12 @@ class PrepareRunner:
             for node in run.selected:
                 run.touched.append(node.node_id)
                 _require_ok(ops.install_files(node.node_id, run.directory, files))
+            if build is not None and not self._build_local_image(
+                operation_id, ops, run, build, cancel
+            ):
+                self._cleanup(operation_id, ops, run)
+                self._finish_cancelled(operation_id, draft_id)
+                return
             for node in run.selected:
                 run.started.append(node.node_id)
                 _require_ok(
@@ -370,6 +391,83 @@ class PrepareRunner:
             "prepare unit would stop when the controller's SSH session ends.",
             f"Run {commands}, then prepare again.",
         )
+
+    def _build_local_image(
+        self,
+        operation_id: str,
+        ops: RecipeNodeOps,
+        run: _PrepareRun,
+        build: LocalBuild,
+        cancel: threading.Event,
+    ) -> bool:
+        """Build the local image on the head and copy it to every worker.
+
+        A worker that already holds the head's image ID keeps it. Returns
+        False once the prepare is cancelled.
+
+        Raises:
+            _Detached: The controller is shutting down.
+            RecipeError: The build or a copy failed, or a copy does not have
+                the head's image ID.
+
+        """
+        runtime = run.draft.runtime
+        image = runtime.image
+        head, *workers = run.node_ids
+
+        def stop() -> bool:
+            return cancel.is_set() or self._stopping.is_set()
+
+        self.journal.advance(
+            operation_id,
+            code="local_image_building",
+            message=f"Building {image} on {head}.",
+        )
+        built = ops.build_image(
+            head, runtime.reference, image, build.dockerfile, build.archive, stop
+        )
+        if self._interrupted(cancel):
+            return False
+        _require_ok(built)
+        head_id = ops.image_id(head, image)
+        if head_id is None:
+            raise RecipeError(
+                "image_build_failed", f"{head}: the built local image is missing."
+            )
+        for worker in workers:
+            if self._interrupted(cancel):
+                return False
+            if ops.image_id(worker, image) == head_id:
+                continue
+            self.journal.advance(
+                operation_id,
+                code="local_image_copying",
+                message=f"Copying {image} from {head} to {worker}.",
+            )
+            copied = ops.copy_image(head, worker, image, stop)
+            if self._interrupted(cancel):
+                return False
+            _require_ok(copied)
+            if ops.image_id(worker, image) != head_id:
+                raise RecipeError(
+                    "prepare_mismatch",
+                    f"{worker}: the copied local image has another image ID "
+                    f"than on {head}.",
+                    "Use the same Docker image store on every node, then prepare "
+                    "again.",
+                )
+        return True
+
+    def _interrupted(self, cancel: threading.Event) -> bool:
+        """Whether the prepare was cancelled.
+
+        Raises:
+            _Detached: The controller is shutting down.
+
+        """
+        if self._stopping.is_set():
+            raise _Detached
+        return cancel.is_set()
 
     def _complete(
         self,
