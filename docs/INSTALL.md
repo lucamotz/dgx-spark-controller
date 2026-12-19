@@ -11,7 +11,7 @@ Closing the app never unloads a remote model. See [What closing the app does](#w
 
 - Python 3.12 or newer and an OpenSSH client.
 - macOS 13 or newer, or Linux. A Linux machine without a desktop works too; you then open the UI through an SSH port forward.
-- [uv](https://docs.astral.sh/uv/) is recommended but optional. Use 0.9 or newer.
+- [uv](https://docs.astral.sh/uv/) is recommended but optional. Use 0.9 or newer. Without it, Debian and Ubuntu need the `python3-venv` package.
 
 ## Run from a checkout
 
@@ -99,8 +99,8 @@ With uv, the installer downloads Python 3.14 unless the system or uv already has
 `--with-window` installs the `desktop-gtk` extra. PyGObject is built from source and needs system packages, which the installer prints but does not install:
 
 ```bash
-# Debian / Ubuntu 24.04 (on 22.04 use libgirepository1.0-dev)
-sudo apt install libgirepository-2.0-dev libcairo2-dev pkg-config python3-dev gir1.2-webkit2-4.1
+# Debian / Ubuntu
+sudo apt install libgirepository1.0-dev libcairo2-dev pkg-config python3-dev gir1.2-webkit2-4.1
 # Fedora
 sudo dnf install gobject-introspection-devel cairo-gobject-devel pkgconf-pkg-config python3-devel webkit2gtk4.1
 ```
