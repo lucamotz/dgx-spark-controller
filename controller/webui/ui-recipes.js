@@ -304,14 +304,18 @@ function updateFormField(field) {
   }
 }
 
-function fitRows(fit) {
+export function fitRows(fit) {
   if (!fit?.length) return "";
-  return `<div class="recipe-fit">${fit.map((row) => `
-    <div class="recipe-fit-row" data-fits="${row.fits}">
+  const onDisk = fit.some((row) => row.engram_on_disk);
+  return `<div class="recipe-fit">${fit.map((row) => {
+    const known = row.weights_per_node_bytes != null;
+    return `<div class="recipe-fit-row" data-fits="${known ? row.fits : "unknown"}">
       <strong>${escapeHTML(countLabel(row.node_count, "node"))}</strong>
-      <span>${formatBytes(row.weights_per_node_bytes)} weights per node</span>
-      <span>${row.fits ? "fits" : "does not fit"}</span>
-    </div>`).join("")}</div>`;
+      <span>${escapeHTML(row.placement)} parallelism${row.engram_on_disk ? ", Engram tables on disk" : ""}</span>
+      ${known ? `<span>${formatBytes(row.weights_per_node_bytes)} weights per node</span>
+      <span>${row.fits ? "fits" : "does not fit"}</span>` : "<span>cannot be estimated</span>"}
+    </div>`;
+  }).join("")}</div>${onDisk ? `<p class="field-help">Engram tables on disk need a local image with the engram-disk-offload feature.</p>` : ""}`;
 }
 
 function renderInspection() {

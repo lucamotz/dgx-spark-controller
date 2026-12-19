@@ -30,11 +30,12 @@ import threading
 import time
 from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
 from controller.catalog import huggingface
+from controller.catalog.http import CatalogError
 from controller.domain import ModelProfile, NodeConfig
 from controller.operations import (
     RECIPE_ACTIONS,
@@ -57,6 +58,7 @@ from controller.recipes.prepare import PrepareRunner
 from controller.recipes.render import model_dir_for, resolve_placement
 from controller.recipes.spec import (
     BUSY_STATES,
+    MAX_PLACEMENT_NODES,
     RecipeDraft,
     RecipeError,
     RecipeModel,
@@ -151,12 +153,38 @@ class RecipeService:
     # ------------------------------------------------------------------ catalog
 
     def inspect_model(self, link: Any) -> dict[str, Any]:
-        """Resolve a Hugging Face link to pinned metadata and memory-fit estimates."""
+        """Resolve a Hugging Face link to pinned metadata and memory-fit estimates.
+
+        The estimates cover each node count up to the configured nodes (at most
+        ``MAX_PLACEMENT_NODES``) with tensor parallelism and, for a model with
+        routed experts, from two nodes with expert parallelism; for a model
+        with Engram layers, each again with the Engram tables on disk. When the
+        shard headers cannot be read, the estimates that need them are unknown
+        and a warning says why.
+        """
         info = self._model_info(link)
-        node_count = max(1, len(self._nodes()))
+        try:
+            info = self.catalog.tensor_split(info)
+        except CatalogError as exc:
+            info = replace(
+                info,
+                warnings=(
+                    *info.warnings,
+                    f"Could not read the safetensors headers: {exc.message} Memory "
+                    "fit with expert parallelism or Engram tables on disk cannot be "
+                    "estimated.",
+                ),
+            )
+        most = min(max(1, len(self._nodes())), MAX_PLACEMENT_NODES)
+        placements = [("tensor", 1)]
+        if info.routed_experts:
+            placements.append(("expert", 2))
+        engram_variants = (False, True) if info.engram_layers else (False,)
         fits = [
-            huggingface.estimate_fit(info, count).to_dict()
-            for count in range(1, min(node_count, 4) + 1)
+            huggingface.estimate_fit(info, count, placement, on_disk).to_dict()
+            for placement, fewest in placements
+            for on_disk in engram_variants
+            for count in range(fewest, most + 1)
         ]
         return {
             "model": info.to_dict(),

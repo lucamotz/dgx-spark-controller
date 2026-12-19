@@ -83,10 +83,23 @@ The setup wizard's scan cannot become a general network scanner:
 - Only `GET` requests over HTTPS to `huggingface.co`, `api.github.com` and
   `hub.docker.com`, without credentials in the URL and without an explicit
   port. Each redirect target is checked against the same allowlist before it
-  is followed (at most five hops). CDN hosts that serve weight blobs are not
-  allowlisted; the controller host never downloads weights.
+  is followed (at most five hops). The Hub's CDN hosts are not on this list,
+  so JSON documents never come from them.
+- One exception reads safetensors headers for the memory-fit estimate
+  ([ADR-0012](adr/0012-safetensors-header-reads.md)), only when a model is
+  inspected and its `config.json` names routed experts or Engram layers: a
+  byte-range `GET` (`Range: bytes=0-<n>`) of each weight file's `resolve` URL
+  at the pinned commit on `huggingface.co`, for at most 256 shards and eight
+  at a time per inspection. Only for this request, redirects and the final URL may also be
+  an HTTPS subdomain of `hf.co`, the Hub's CDN, with the same credential and
+  port rules. Per shard it reads exactly the first 8 bytes, then those 8 and
+  a header of at most 16 MiB; it accepts only a `206` for that range or a
+  `200`, of which it reads the same prefix, and parses the header as
+  untrusted JSON whose tensor offsets must lie inside the shard. A failure
+  leaves the estimate's tensor sizes unknown. The controller host never
+  downloads weights.
 - An `Authorization` header is forwarded on a redirect only to the same host,
-  so a Hugging Face token never reaches GitHub or Docker Hub.
+  so a Hugging Face token never reaches the Hub's CDN, GitHub or Docker Hub.
 - Bodies are capped (8 MiB for API documents, 1 MiB for `config.json` and
   Docker Hub tag documents), compressed responses are not requested, and
   header values never appear in error messages.

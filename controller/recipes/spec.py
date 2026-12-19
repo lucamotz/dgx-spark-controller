@@ -41,6 +41,7 @@ SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 LOCAL_IMAGE_REPOSITORY = "dgx-spark-controller/vllm-local"
 KV_CACHE_DTYPES = ("auto", "fp8", "fp8_e4m3", "fp8_e5m2")
 PARALLELISM_MODES = ("tensor", "expert")
+MAX_PLACEMENT_NODES = 8
 NAME_SETTINGS = (
     "tool_call_parser",
     "reasoning_parser",
@@ -254,7 +255,7 @@ class RecipePlacement:
     head_node_id: str
 
     def __post_init__(self) -> None:
-        if not self.node_ids or len(self.node_ids) > 8:
+        if not self.node_ids or len(self.node_ids) > MAX_PLACEMENT_NODES:
             raise RecipeError(
                 "invalid_placement", "Choose between one and eight configured nodes."
             )

@@ -34,16 +34,34 @@ and shows the weight size and format, quantization, parameter count, maximum
 context, architecture, license, whether the repository is gated, and, from
 `config.json`, the attention and KV heads, the routed experts and the Engram
 layers (`engram_layer_ids`). Like vLLM, it reads these counts from
-`text_config` when `config.json` has one. It also estimates the fit for one node up to the number of configured nodes (at most four): weights
-split evenly across nodes must leave at least 5% of 85% of 128 GiB per node
-for KV cache and activations. The estimate is arithmetic, not a
-qualification. It assumes tensor parallelism; with expert parallelism every
-node also holds a full copy of the non-expert weights, so each node needs
-more than the estimate shows.
+`text_config` when `config.json` has one.
+
+It also estimates the memory fit for each node count up to the number of
+configured nodes (at most eight): the weights on each node must leave at
+least 5% of 85% of 128 GiB for KV cache and activations.
+
+- **Tensor parallelism**, from one node: the weights split evenly.
+- **Expert parallelism**, from two nodes, for a model whose `config.json`
+  names routed experts: every node holds all non-expert weights and its share
+  of the routed experts.
+- **Engram tables on disk**, for a model with Engram layers: each placement
+  again without the Engram embedding tables, as with `engram_disk_offload`,
+  which needs a local image with the `engram-disk-offload` feature. Resident
+  tables split under tensor parallelism; every expert-parallel rank holds a
+  full copy.
+
+The routed-expert and Engram table sizes come from the safetensors header of
+every shard at the pinned commit, read only for **Inspect**: tensors named
+`.experts.` (not `shared_experts`) and `.engram.embed.`. If a header cannot
+be read, the repository has more than 256 shards, or no tensor matches the
+experts or Engram layers `config.json` names, the inspection warns and those
+estimates show *cannot be estimated*; inspecting again retries. The estimate
+is arithmetic, not a qualification.
 
 For gated or private repositories, set `HF_TOKEN` in the controller's
-environment so it can read `config.json`, and run `hf auth login` on every
-node for the download. See [Configuration](CONFIGURATION.md#environment-variables).
+environment so it can read `config.json` and the shard headers, and run
+`hf auth login` on every node for the download. See
+[Configuration](CONFIGURATION.md#environment-variables).
 
 ## 2. Choose a runtime, placement and settings
 
@@ -371,9 +389,11 @@ DeepSeek V4.1 Flash has 384 routed experts and Engram layers, and its
 checkpoint is 510 GB in 48 shards; every node needs the full checkpoint on its
 own NVMe. One expert-parallel rank per node splits the experts 64 per node.
 The Engram tables stay on disk, which official releases do not support, so
-the recipe uses a local image built from a reviewed patch. Attention (sparse
-MLA with an FP8 KV cache) and the linear kernels need no flags; vLLM picks
-them on GB10.
+the recipe uses a local image built from a reviewed patch. Of the 510 GB,
+296 GB are routed experts and 203 GB Engram tables, so each rank holds about
+57 GiB of weights; with resident Engram tables it would need about 246 GiB.
+Attention (sparse MLA with an FP8 KV cache) and the linear kernels need no
+flags; vLLM picks them on GB10.
 
 The operator adds the local image to `config/local-images.json`, with the
 build context below the controller home and the real hashes from
@@ -442,7 +462,9 @@ with `--tensor-parallel-size 1`, the saved limits, `--enable-prefix-caching`,
   copied.
 - **Safetensors only.** GGUF and `pytorch_model*.bin` repositories are rejected
   with `unsupported_weight_format`. A `config.json` stored in Git LFS cannot be
-  read (`host_not_allowed`), because the catalog never contacts the LFS CDN.
+  read (`host_not_allowed`), because the catalog reads JSON documents only
+  from `huggingface.co`; it contacts the Hub's CDN only for the first bytes
+  of each shard.
 - **Not qualified on GB10.** Official vLLM images are built and tested upstream
   for other targets and have not been qualified on GB10 (`sm_121`). Generated
   profiles are therefore marked `origin: generated` and `qualified: false` and

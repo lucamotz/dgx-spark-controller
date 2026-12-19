@@ -55,7 +55,7 @@ controller.host               ServiceHost: setup mode, hot reload, long-lived se
 │  ├─ relay                   loopback update relay: Internet with a cache, or a local directory
 │  └─ templates               root helper dgx-spark-controller-update.sh
 └─ controller.watchdog        probes serving deployments and their draft acceptance; queues reports and recoveries
-controller.catalog            allowlisted HTTPS JSON: huggingface, vllm_releases, http
+controller.catalog            allowlisted HTTPS JSON and safetensors headers: huggingface, vllm_releases, http
 controller.config, domain     strict JSON parsing into immutable records
 controller.operations, persistence  operation records and the SQLite journal
 controller.paths              per-OS config, data and log directories; private file writes
