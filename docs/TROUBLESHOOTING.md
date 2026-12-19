@@ -111,7 +111,7 @@ ssh-keygen -R <host>        # only if ~/.ssh/known_hosts has the old key
 | `linger_required` | lingering is off for the node user, so the prepare unit would stop with the SSH session | run the `sudo loginctl enable-linger <user>` command from the remediation on that node, then prepare again |
 | `prepare_unobservable` | the prepare unit stopped reporting: SSH, lingering, or the unit died | check SSH and lingering, then prepare again |
 | `prepare_timeout` | longer than 6 hours | prepare again; complete files are reused |
-| `prepare_mismatch` | nodes pulled different images or hold different weights; for a local image, a worker reports another image ID than the head (different Docker image stores) | prepare again; for a local image, use the same image store on every node |
+| `prepare_mismatch` | nodes pulled different images or hold different weights; for a local image, a worker's copy differs from the head's, or workers use different image stores or hold copies made from heads with different stores | prepare again; use one image store on every worker, and for copies from different heads remove the local image from the workers (`docker image rm <tag>`) first |
 | `profile_not_found` when loading a just-prepared recipe | the controller reloads profiles only when no lifecycle operation runs (`reload_pending`) | wait for the running operation to finish, then load |
 | `prepare_interrupted` (`needs-attention`) | after a restart the controller could not read a node's prepare state | fix SSH to that node, then prepare again; the old unit may still be running and downloads resume |
 | `prepare_interrupted` (`failed`) | after a restart a node's prepare unit was gone without a result | prepare again; complete downloads are reused |

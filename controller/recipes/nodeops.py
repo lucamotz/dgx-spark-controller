@@ -168,7 +168,7 @@ class RecipeNodeOps(Protocol):
         stop: Callable[[], bool],
     ) -> CommandResult: ...
 
-    def image_id(self, node_id: str, image: str) -> str | None: ...
+    def image_content(self, node_id: str, image: str) -> str | None: ...
 
     def copy_image(
         self,
@@ -461,15 +461,22 @@ docker build --quiet --tag "$image" --file {shlex.quote(dockerfile)} - >/dev/nul
             success="local image built",
         )
 
-    def image_id(self, node_id: str, image: str) -> str | None:
-        script = (
-            f"docker image inspect --format '{{{{.Id}}}}' {shlex.quote(image)} "
-            "2>/dev/null || true\n"
-        )
+    def image_content(self, node_id: str, image: str) -> str | None:
+        """Digest of ``image``'s layer diff IDs, environment and user, or None.
+
+        Unlike the image ID, it is the same in the containerd and the classic
+        overlay2 image store. The whole config is not used because its JSON
+        form differs between Docker CLI versions.
+        """
+        script = f"""content=$(docker image inspect --format \\
+  '{{{{json .RootFS.Layers}}}} {{{{json .Config.Env}}}} {{{{json .Config.User}}}}' \\
+  {shlex.quote(image)} 2>/dev/null) || exit 0
+printf '%s' "$content" | sha256sum
+"""
         result = self._executor.run_script(
             node_id, script, timeout_seconds=30, check=True
         )
-        value = result.stdout.strip()
+        value = "sha256:" + result.stdout.split(" ", 1)[0]
         return value if DIGEST_RE.fullmatch(value) else None
 
     def copy_image(
@@ -796,7 +803,7 @@ class FakeRecipeNodeOps:
         self.images.add((node_id, image))
         return CommandResult(True, "local image built")
 
-    def image_id(self, node_id: str, image: str) -> str | None:
+    def image_content(self, node_id: str, image: str) -> str | None:
         self._node(node_id)
         if (node_id, image) not in self.images:
             return None

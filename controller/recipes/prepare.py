@@ -402,13 +402,13 @@ class PrepareRunner:
     ) -> bool:
         """Build the local image on the head and copy it to every worker.
 
-        A worker that already holds the head's image ID keeps it. Returns
+        A worker that already holds the head's image content keeps it. Returns
         False once the prepare is cancelled.
 
         Raises:
             _Detached: The controller is shutting down.
-            RecipeError: The build or a copy failed, or a copy does not have
-                the head's image ID.
+            RecipeError: The build or a copy failed, or a copy differs from
+                the head's image.
 
         """
         runtime = run.draft.runtime
@@ -429,15 +429,15 @@ class PrepareRunner:
         if self._interrupted(cancel):
             return False
         _require_ok(built)
-        head_id = ops.image_id(head, image)
-        if head_id is None:
+        head_content = ops.image_content(head, image)
+        if head_content is None:
             raise RecipeError(
                 "image_build_failed", f"{head}: the built local image is missing."
             )
         for worker in workers:
             if self._interrupted(cancel):
                 return False
-            if ops.image_id(worker, image) == head_id:
+            if ops.image_content(worker, image) == head_content:
                 continue
             self.journal.advance(
                 operation_id,
@@ -448,13 +448,11 @@ class PrepareRunner:
             if self._interrupted(cancel):
                 return False
             _require_ok(copied)
-            if ops.image_id(worker, image) != head_id:
+            if ops.image_content(worker, image) != head_content:
                 raise RecipeError(
                     "prepare_mismatch",
-                    f"{worker}: the copied local image has another image ID "
-                    f"than on {head}.",
-                    "Use the same Docker image store on every node, then prepare "
-                    "again.",
+                    f"{worker}: the copied local image differs from the one on {head}.",
+                    "Prepare again.",
                 )
         return True
 

@@ -32,8 +32,10 @@ and lifecycle. The browser must still never name a file, image or command.
    files into `docker build` on the head, on top of the pulled base, and
    streams `docker save` into `docker load` on each worker through the
    controller's SSH sessions; a cancel closes those sessions at once. Every
-   node must then report the head's image ID, and the generated profile pins
-   it like any other image ID.
+   worker must then hold the head's image content (layer diff IDs,
+   environment and user), which unlike the image ID is the same in the
+   containerd and the `overlay2` image store, and the generated profile pins
+   each node's image ID like any other.
 4. **Features gate settings.** A setting that only a local image supports,
    such as `engram_disk_offload`, is refused at save unless the draft's
    runtime declares the feature. Prepare still checks the image's installed
@@ -55,8 +57,8 @@ and lifecycle. The browser must still never name a file, image or command.
 - The operator who writes `local-images.json` is trusted like the author of
   a reviewed profile; what the Dockerfile fetches during the build is only as
   pinned as the Dockerfile makes it.
-- All nodes must use the same Docker image store, because a copied image
-  must keep the head's image ID.
+- The workers must use one Docker image store among themselves, because the
+  profile pins a single worker image ID; the head may use the other store.
 - Recipe delete never removes a local image; the operator removes it by tag.
 - Generated profiles from local images stay unqualified, like every
   generated profile.

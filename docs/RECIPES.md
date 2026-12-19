@@ -172,9 +172,11 @@ On each selected node the controller then:
    `docker build` on the head, with exactly the pinned files streamed over
    SSH as the build context (skipped when the tag already exists, event
    `local_image_building`), then streams `docker save` from the head into
-   `docker load` on each worker that does not already hold the head's image
-   ID (event `local_image_copying`). A worker whose copy reports another
-   image ID fails the prepare with `prepare_mismatch`. Cancelling closes the
+   `docker load` on each worker that does not already hold the same image
+   content (event `local_image_copying`). The content is the image's layer
+   diff IDs, environment and user, which unlike the image ID do not depend on
+   the Docker image store. A worker whose copy differs fails the prepare with
+   `prepare_mismatch`. Cancelling closes the
    SSH sessions at once; a build the head's Docker already started may still
    finish there, and the next prepare reuses it once it has finished.
 3. Starts `prepare.sh` in a transient `systemd --user` unit
@@ -215,8 +217,8 @@ latest values (see [API](API.md#recipe-routes)). It requires all nodes to
 report the same vLLM version and manifest hash. Local image IDs may differ between the head and the
 workers: the containerd image store reports the manifest digest and the classic
 `overlay2` store the config digest for the same pinned pull, so the head and
-the workers are pinned separately. All workers must agree. A local image is
-copied from the head, so every node must report the head's image ID. It then installs the pinned `start.sh`,
+the workers are pinned separately. All workers must agree. This holds for a
+local image too, whose content prepare already compared. It then installs the pinned `start.sh`,
 `stop.sh`, the rendered `recipe.env` and a recipe-revision file next to the
 prepare files, writes the generated profile to `<data dir>/profiles/`, and
 marks the draft `prepared`. The controller reloads its profile registry as soon
@@ -434,10 +436,8 @@ with `--tensor-parallel-size 1`, the saved limits, `--enable-prefix-caching`,
   cannot be generated, and a patched image only as an operator-pinned
   [local image](#local-images); use a hand-reviewed profile otherwise
   (see [Model profiles](MODEL_PROFILES.md)).
-- **Local images need one Docker image store.** Every node must report the
-  head's image ID for a copied local image, so the nodes must use the same
-  image store (containerd or `overlay2`). Building and copying run before the
-  prepare units start; a controller restart in that phase fails the prepare
+- **Local images are built and copied before the prepare units start.** A
+  controller restart in that phase fails the prepare
   with `prepare_interrupted`, and preparing again reuses what was built and
   copied.
 - **Safetensors only.** GGUF and `pytorch_model*.bin` repositories are rejected

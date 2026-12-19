@@ -275,7 +275,7 @@ example disk space, image pull, download, or `--nnodes`, `--all2all-backend`,
 `--moe-backend` or Engram `disk_offload` support),
 `prepare_timeout`, `prepare_unobservable`, `prepare_incomplete`,
 `prepare_mismatch` (nodes disagree on image, version or weights, or a copied
-local image has another image ID than on the head), `image_build_failed` (the
+local image differs from the head's), `image_build_failed` (the
 local image did not build on the head), `image_copy_failed` (it could not be
 copied to a worker), `local_image_changed`,
 `home_directory_mismatch`, `model_root_mismatch`, `port_not_allowed`,

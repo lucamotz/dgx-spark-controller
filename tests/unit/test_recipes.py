@@ -438,17 +438,16 @@ class RecipeRenderTests(unittest.TestCase):
         rendered = render_recipe(make_draft(), NODES, mixed, prepare_id="00aa11bb22")
         self.assertEqual(IMAGE_ID, rendered.base_environment["VLLM_HEAD_IMAGE_ID"])
         self.assertEqual(worker_id, rendered.base_environment["WORKER_VLLM_IMAGE_ID"])
-        # A local image is copied from the head, so its ID cannot differ.
+        # A copied local image keeps its content but not its ID across stores.
         local = replace(
             make_draft().runtime,
             local_image=LOCAL_IMAGE,
             build_sha256="d" * 64,
         )
-        with self.assertRaises(RecipeError) as raised:
-            render_recipe(
-                make_draft(runtime=local), NODES, mixed, prepare_id="00aa11bb22"
-            )
-        self.assertEqual("prepare_mismatch", raised.exception.code)
+        rendered = render_recipe(
+            make_draft(runtime=local), NODES, mixed, prepare_id="00aa11bb22"
+        )
+        self.assertEqual(worker_id, rendered.base_environment["WORKER_VLLM_IMAGE_ID"])
 
     def test_environment_values_outside_the_allowlist_are_rejected(self) -> None:
         with self.assertRaises(RecipeError):
@@ -1028,6 +1027,16 @@ class RemovalScriptContractTests(unittest.TestCase):
         self.assertEqual("removed", result.state)
         self.assertFalse((self.models / name).exists())
         self.assertTrue((self.models / "Other--Model-01234567").exists())
+
+    def test_image_content_digests_what_docker_prints_or_is_none(self) -> None:
+        if not shutil.which("sha256sum", path=self.environment["PATH"]):
+            # macOS ships shasum, which prints the same "<hex>  -" line.
+            _stub_bin(self.root, "sha256sum", 'exec shasum -a 256 "$@"\n')
+        ops, _executor = self.ops(IMAGE_PRESENT="1")
+        expected = "sha256:" + hashlib.sha256(IMAGE_ID.encode()).hexdigest()
+        self.assertEqual(expected, ops.image_content("spark-a", self.IMAGE))
+        ops, _executor = self.ops()
+        self.assertIsNone(ops.image_content("spark-a", self.IMAGE))
 
     def test_image_is_removed_only_by_its_pinned_reference_when_unused(self) -> None:
         ops, _executor = self.ops(IMAGE_PRESENT="1", USERS="abc123\\n")
@@ -1896,18 +1905,18 @@ class DeepSeekEngramRecipeTests(unittest.TestCase):
             self.service.update_draft(draft_id, {"cuda_variant": "cu129"})
         self.assertEqual("invalid_request", raised.exception.code)
 
-    def test_every_rank_must_end_up_with_the_heads_image_id(self) -> None:
+    def test_every_rank_must_end_up_with_the_heads_image_content(self) -> None:
         draft = self.service.create_draft(DEEPSEEK_DRAFT)
         image = self.catalog.runtime(LOCAL_IMAGE).image
         self.ops.images.add(("spark-2", image))
-        fake_image_id = self.ops.image_id
+        fake_content = self.ops.image_content
 
-        def image_id(node_id: str, image: str) -> str | None:
-            # spark-3 keeps the layers under another ID, as another store would.
-            value = fake_image_id(node_id, image)
+        def image_content(node_id: str, image: str) -> str | None:
+            # spark-3's copy came out different.
+            value = fake_content(node_id, image)
             return "sha256:" + "f" * 64 if value and node_id == "spark-3" else value
 
-        self.ops.image_id = image_id  # type: ignore[method-assign]
+        self.ops.image_content = image_content  # type: ignore[method-assign]
         operation = self.service.submit_prepare(
             draft["draft_id"], idempotency_key="prepare-mismatch"
         )

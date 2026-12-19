@@ -314,15 +314,9 @@ def _flag(value: bool) -> str:
 
 
 def _agreed_facts(
-    selected: Sequence[NodeConfig],
-    facts: Mapping[str, NodeFacts],
-    *,
-    copied_image: bool,
+    selected: Sequence[NodeConfig], facts: Mapping[str, NodeFacts]
 ) -> tuple[NodeFacts, str]:
     """Check that every rank prepared identical content.
-
-    With ``copied_image`` every worker holds a copy of the head's image, so
-    it must report the head's image ID.
 
     Returns:
         The head's facts and the image ID every worker reports (the head's
@@ -346,22 +340,19 @@ def _agreed_facts(
                 "and weights.",
             )
     head_facts = facts[selected[0].node_id]
-    # Every rank pulled the same manifest digest, but the local image ID depends
-    # on the Docker image store: the containerd store reports the manifest
-    # digest, the classic overlay2 store the config digest. Pin the head and the
-    # workers separately, as reviewed cluster profiles do.
+    # Every rank pulled the same manifest digest or holds a copy of the head's
+    # local image with the same content, but the image ID depends on the Docker
+    # image store: the containerd store reports the manifest digest, the
+    # classic overlay2 store the config digest. Pin the head and the workers
+    # separately, as reviewed cluster profiles do.
     worker_image_ids = {facts[node.node_id].image_id for node in selected[1:]}
-    if copied_image and worker_image_ids - {head_facts.image_id}:
-        raise RecipeError(
-            "prepare_mismatch",
-            "Worker nodes report another image ID than the head for the local image.",
-            "Prepare again.",
-        )
     if len(worker_image_ids) > 1:
         raise RecipeError(
             "prepare_mismatch",
             "Worker nodes report different local image IDs for the pinned runtime.",
-            "Use the same Docker image store on every worker node.",
+            "Use the same Docker image store on every worker node. A local image "
+            "copied from heads with different stores keeps their IDs: remove it "
+            "from the workers with docker image rm, then prepare again.",
         )
     return head_facts, next(iter(worker_image_ids), head_facts.image_id)
 
@@ -459,9 +450,7 @@ def render_recipe(
 ) -> RenderedRecipe:
     """Build the installed environment and the generated profile after prepare."""
     selected, model_root = resolve_placement(draft, nodes)
-    head_facts, worker_image_id = _agreed_facts(
-        selected, facts, copied_image=draft.runtime.local_image is not None
-    )
+    head_facts, worker_image_id = _agreed_facts(selected, facts)
     profile_id = profile_id_for(draft, prepare_id)
     deployment_id = f"dep-{profile_id}"
     container_name = container_name_for(profile_id)

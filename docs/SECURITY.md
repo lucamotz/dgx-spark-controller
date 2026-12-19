@@ -157,10 +157,11 @@ operator who writes `local-images.json` is trusted to review it
   Dockerfile makes it. Review the Dockerfile with that in mind.
 - **One image on every node.** Workers receive the head's image through
   `docker save` piped into `docker load` over two SSH sessions of the
-  controller; the stream never touches the controller's disk. Every node must
-  then report the head's image ID, both after the copy and when the profile
-  is generated, and readiness checks that each container runs exactly that
-  image.
+  controller; the stream never touches the controller's disk. Every worker
+  must then hold the head's image content (layer diff IDs, environment and
+  user), which unlike the image ID does not depend on the Docker image store.
+  The profile pins each node's own image ID, and readiness checks that each
+  container runs exactly that image.
 
 ## Deleting recipes
 
