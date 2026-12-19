@@ -14,10 +14,14 @@ from __future__ import annotations
 import os
 import shlex
 import subprocess
-from collections.abc import Mapping
+import tempfile
+import time
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from typing import IO, cast
 
 MAX_REMOTE_SCRIPT_BYTES = 64 * 1024
+PIPELINE_POLL_SECONDS = 0.2
 
 
 class SSHExecutionError(RuntimeError):
@@ -196,6 +200,80 @@ class SSHExecutor:
                 f"{result.returncode}: {detail}"
             )
         return result
+
+    def pipeline(
+        self,
+        stages: Sequence[tuple[str, str]],
+        *,
+        data: bytes,
+        timeout_seconds: float,
+        stop: Callable[[], bool],
+    ) -> SSHExecution:
+        """Run fixed commands on nodes, each one's output feeding the next.
+
+        ``stages`` are ``(node_id, command)`` pairs and ``data`` is the first
+        command's input. The bytes between nodes pass through this host over
+        their SSH sessions without being stored, and no output is captured.
+        The result fails when any command does.
+
+        Raises:
+            SSHExecutionError: A key file is missing, ssh cannot start, or
+                ``stop()`` became true or the timeout expired; every ssh
+                process is killed then.
+
+        """
+        if timeout_seconds <= 0:
+            raise ValueError("SSH command timeout must be positive")
+        for node_id, _command in stages:
+            if not os.path.isfile(self.node(node_id).expanded_key_path):
+                raise SSHExecutionError(
+                    f"configured SSH key file for node {node_id} was not found, "
+                    "check its local path"
+                )
+        deadline = time.monotonic() + timeout_seconds
+        processes: list[subprocess.Popen[bytes]] = []
+        try:
+            with tempfile.TemporaryFile() as first_input:
+                first_input.write(data)
+                first_input.seek(0)
+                upstream: IO[bytes] = first_input
+                for index, (node_id, command) in enumerate(stages):
+                    last = index == len(stages) - 1
+                    processes.append(
+                        subprocess.Popen(
+                            list(self.command_for(node_id, command)),
+                            stdin=upstream,
+                            stdout=subprocess.DEVNULL if last else subprocess.PIPE,
+                            stderr=subprocess.DEVNULL,
+                        )
+                    )
+                    # Only the next stage may hold the read end, so a stage
+                    # that exits early stops the one before it.
+                    if upstream is not first_input:
+                        upstream.close()
+                    if not last:
+                        upstream = cast(IO[bytes], processes[-1].stdout)
+            for process in processes:
+                while process.poll() is None:
+                    if stop():
+                        raise SSHExecutionError("the SSH pipeline was stopped")
+                    if time.monotonic() >= deadline:
+                        raise SSHExecutionError(
+                            "the SSH pipeline timed out after "
+                            f"{timeout_seconds:g} seconds"
+                        )
+                    time.sleep(PIPELINE_POLL_SECONDS)
+        except OSError as exc:
+            raise SSHExecutionError(f"could not start ssh: {exc}") from exc
+        finally:
+            for process in processes:
+                if process.poll() is None:
+                    process.kill()
+                process.wait()
+        code = next(
+            (process.returncode for process in processes if process.returncode), 0
+        )
+        return SSHExecution(code, "", "")
 
     def run_argv(
         self,

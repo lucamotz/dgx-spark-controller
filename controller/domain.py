@@ -19,6 +19,10 @@ from enum import Enum
 
 # Node, profile and artifact identifiers in configuration and API payloads.
 ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}\Z")
+# Local image ids also name a Docker tag, which allows 128 characters in all.
+LOCAL_IMAGE_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+ENGRAM_DISK_OFFLOAD = "engram-disk-offload"
+LOCAL_IMAGE_FEATURES = frozenset({ENGRAM_DISK_OFFLOAD})
 
 
 class _StrEnum(str, Enum):
@@ -137,6 +141,26 @@ class NodeConfig:
             raise ValueError("management_address is required")
         if not self.model_roots:
             raise ValueError("at least one model root is required")
+
+
+@dataclass(frozen=True)
+class LocalImage:
+    """An operator-pinned vLLM image that recipe prepare builds on the nodes.
+
+    ``context`` is relative to the controller home, ``dockerfile`` and the
+    ``files`` keys are relative to the context, and ``files`` pins every file
+    the build receives by SHA-256. ``features`` declares what the image
+    supports beyond its base release.
+    """
+
+    image_id: str
+    display_name: str
+    release_tag: str
+    base_image: str
+    context: str
+    dockerfile: str
+    files: Mapping[str, str]
+    features: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

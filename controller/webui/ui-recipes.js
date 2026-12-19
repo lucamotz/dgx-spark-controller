@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-// Recipe builder: paste a Hugging Face link, pick a released vLLM version, tune
-// a bounded set of serving settings, prepare (pull image + download weights on
-// every node), then load the generated profile through the normal lifecycle.
+// Recipe builder: paste a Hugging Face link, pick a released vLLM version or an
+// operator-pinned local image, tune a bounded set of serving settings, prepare
+// (pull or build the image + download weights on every node), then load the
+// generated profile through the normal lifecycle.
 // Deleting a prepared recipe is a journaled operation that removes its
 // generated profiles and node files, optionally with unshared weights/images.
 
@@ -31,6 +32,13 @@ const SETTING_TOGGLES = [
   ["enable_prefix_caching", "Prefix caching"],
   ["enforce_eager", "Eager mode (no CUDA graphs)"],
   ["trust_remote_code", "Trust remote code (review the repository first)"],
+  ["engram_disk_offload", "Engram tables from local NVMe (needs a local image that supports it)"],
+];
+const NAME_SETTINGS = [
+  ["tool_call_parser", "Tool-call parser", "optional, e.g. hermes"],
+  ["reasoning_parser", "Reasoning parser", "optional, e.g. qwen3"],
+  ["tokenizer_mode", "Tokenizer mode", "optional, e.g. deepseek_v41"],
+  ["moe_backend", "MoE backend", "optional, e.g. marlin"],
 ];
 const KV_DTYPES = ["auto", "fp8", "fp8_e4m3", "fp8_e5m2"];
 const PARALLELISM_MODES = ["tensor", "expert"];
@@ -41,6 +49,7 @@ const builder = {
   inspection: null,
   releases: [],
   releasesError: "",
+  localImages: [],
   form: null,
   recipes: [],
   busy: new Set(),
@@ -83,7 +92,24 @@ async function loadReleases() {
   } catch (error) {
     builder.releasesError = error.message;
   }
+  try {
+    builder.localImages = (await ctx.apiFetch("/catalog/local-images")).items || [];
+  } catch (error) {
+    builder.localImages = [];
+    ctx.toast(error.message, "danger");
+  }
   render();
+}
+
+// The runtime part of a draft body: a release tag or a local image id, never both.
+export function runtimeBody(form) {
+  return form.local_image
+    ? { local_image: form.local_image }
+    : { release_tag: form.release_tag, cuda_variant: form.cuda_variant };
+}
+
+function runtimeLabel(runtime) {
+  return runtime.local_image ? `${runtime.local_image} (vLLM ${runtime.release_tag})` : runtime.release_tag;
 }
 
 function schedulePoll() {
@@ -102,6 +128,7 @@ function defaultForm({ suggested }) {
   return {
     release_tag: builder.releases[0]?.tag || "",
     cuda_variant: "default",
+    local_image: "",
     node_ids: nodes.slice(0, 1).map((node) => node.id),
     head_node_id: nodes[0]?.id || "",
     served_alias: suggested.served_alias,
@@ -128,8 +155,7 @@ async function saveRecipe() {
       method: "POST",
       body: {
         model_link: builder.link,
-        release_tag: form.release_tag,
-        cuda_variant: form.cuda_variant,
+        ...runtimeBody(form),
         node_ids: form.node_ids,
         head_node_id: form.head_node_id,
         served_alias: form.served_alias,
@@ -148,7 +174,9 @@ async function prepare(recipe) {
   const gib = (recipe.model.weight_bytes / 1024 ** 3).toFixed(1);
   const confirmed = await ctx.requestConfirmation({
     title: `Prepare ${recipe.display_name}?`,
-    message: `Each of ${recipe.placement.node_ids.length} node(s) pulls vLLM ${recipe.runtime.release_tag} and downloads ${gib} GiB of weights into its model root. The running model is not touched.`,
+    message: recipe.runtime.local_image
+      ? `The head node builds local image ${recipe.runtime.local_image} and copies it to the other nodes; each of ${recipe.placement.node_ids.length} node(s) downloads ${gib} GiB of weights into its model root. The running model is not touched.`
+      : `Each of ${recipe.placement.node_ids.length} node(s) pulls vLLM ${recipe.runtime.release_tag} and downloads ${gib} GiB of weights into its model root. The running model is not touched.`,
     confirmLabel: "Start preparation",
   });
   if (!confirmed) return;
@@ -209,6 +237,7 @@ function editFrom(recipe) {
   builder.form = {
     release_tag: recipe.runtime.release_tag,
     cuda_variant: recipe.runtime.cuda_variant,
+    local_image: recipe.runtime.local_image || "",
     node_ids: [...recipe.placement.node_ids],
     head_node_id: recipe.placement.head_node_id,
     served_alias: recipe.served_alias,
@@ -241,6 +270,14 @@ function onChange(event) {
     return;
   }
   if (!builder.form) return;
+  if (field.matches("[data-recipe-runtime]")) {
+    const separator = field.value.indexOf(":");
+    const value = field.value.slice(separator + 1);
+    builder.form.local_image = field.value.startsWith("local:") ? value : "";
+    if (field.value.startsWith("release:")) builder.form.release_tag = value;
+    render();
+    return;
+  }
   if (field.matches("[data-recipe-node]")) {
     const ids = new Set(builder.form.node_ids);
     if (field.checked) ids.add(field.dataset.recipeNode); else ids.delete(field.dataset.recipeNode);
@@ -290,6 +327,7 @@ function renderInspection() {
     ["Max context", model.max_position_embeddings || "unknown"],
     ["Attention heads", model.attention_heads ? `${model.attention_heads} (${model.kv_heads || model.attention_heads} KV)` : "unknown"],
     ["Routed experts", model.routed_experts || "none reported"],
+    ["Engram layers", model.engram_layers || "none"],
     ["Architecture", (model.architectures || []).join(", ") || "unknown"],
     ["License", model.license || "not stated"],
   ];
@@ -311,16 +349,19 @@ function renderForm() {
   const form = builder.form;
   if (!form) return "";
   const nodes = ctx.state().nodes;
-  const releaseOptions = builder.releases.map((release) => `<option value="${escapeHTML(release.tag)}" ${release.tag === form.release_tag ? "selected" : ""}>${escapeHTML(release.tag)} · ${escapeHTML((release.published_at || "").slice(0, 10))}</option>`).join("");
+  const releaseOptions = builder.releases.map((release) => `<option value="release:${escapeHTML(release.tag)}" ${!form.local_image && release.tag === form.release_tag ? "selected" : ""}>${escapeHTML(release.tag)} · ${escapeHTML((release.published_at || "").slice(0, 10))}</option>`).join("");
+  const missingLocal = form.local_image && !builder.localImages.some((image) => image.id === form.local_image);
+  const localOptions = builder.localImages.map((image) => `<option value="local:${escapeHTML(image.id)}" ${image.id === form.local_image ? "selected" : ""}>${escapeHTML(image.display_name)} · vLLM ${escapeHTML(image.release_tag)}</option>`).join("")
+    + (missingLocal ? `<option value="local:${escapeHTML(form.local_image)}" selected>${escapeHTML(form.local_image)} (no longer configured)</option>` : "");
   const settings = form.settings;
   return `
     <div class="recipe-form" id="recipe-form">
       <div class="setup-grid">
-        <label class="field-group"><span class="field-label">vLLM release</span>
-          <select class="select-input" data-recipe-field="release_tag">${releaseOptions || `<option value="">Releases unavailable</option>`}</select>
-          ${builder.releasesError ? `<span class="field-help">${escapeHTML(builder.releasesError)} <button class="text-button" type="button" data-recipe-action="reload-releases">Retry</button></span>` : `<span class="field-help">Official vllm/vllm-openai arm64 image, pinned by digest.</span>`}</label>
-        <label class="field-group"><span class="field-label">CUDA build</span>
-          <select class="select-input" data-recipe-field="cuda_variant">${plainOptions(CUDA_VARIANTS, form.cuda_variant)}</select></label>
+        <label class="field-group"><span class="field-label">vLLM runtime</span>
+          <select class="select-input" data-recipe-runtime>${releaseOptions || `<option value="">Releases unavailable</option>`}${localOptions ? `<optgroup label="Local images (operator-pinned)">${localOptions}</optgroup>` : ""}</select>
+          ${builder.releasesError ? `<span class="field-help">${escapeHTML(builder.releasesError)} <button class="text-button" type="button" data-recipe-action="reload-releases">Retry</button></span>` : `<span class="field-help">${form.local_image ? "Built on the head node from its pinned files, then copied to every node." : "Official vllm/vllm-openai arm64 image, pinned by digest."}</span>`}</label>
+        ${form.local_image ? "" : `<label class="field-group"><span class="field-label">CUDA build</span>
+          <select class="select-input" data-recipe-field="cuda_variant">${plainOptions(CUDA_VARIANTS, form.cuda_variant)}</select></label>`}
         <label class="field-group"><span class="field-label">Served model name</span>
           <input class="select-input" data-recipe-field="served_alias" value="${escapeHTML(form.served_alias)}" /></label>
         <label class="field-group"><span class="field-label">Recipe name</span>
@@ -342,17 +383,15 @@ function renderForm() {
         <label class="field-group"><span class="field-label">Parallelism</span>
           <select class="select-input" data-recipe-setting="parallelism">${plainOptions(PARALLELISM_MODES, settings.parallelism)}</select>
           <span class="field-help">Expert: one data-parallel rank per node for mixture-of-experts models.</span></label>
-        <label class="field-group"><span class="field-label">Tool-call parser</span>
-          <input class="select-input" data-recipe-setting="tool_call_parser" value="${escapeHTML(settings.tool_call_parser || "")}" placeholder="optional, e.g. hermes" /></label>
-        <label class="field-group"><span class="field-label">Reasoning parser</span>
-          <input class="select-input" data-recipe-setting="reasoning_parser" value="${escapeHTML(settings.reasoning_parser || "")}" placeholder="optional, e.g. qwen3" /></label>
+        ${NAME_SETTINGS.map(([key, label, placeholder]) => `<label class="field-group"><span class="field-label">${escapeHTML(label)}</span>
+          <input class="select-input" data-recipe-setting="${key}" value="${escapeHTML(settings[key] || "")}" placeholder="${escapeHTML(placeholder)}" /></label>`).join("")}
       </div>
       <div class="recipe-toggles">
         ${SETTING_TOGGLES.map(([key, label]) => `<label><input type="checkbox" data-recipe-setting="${key}" ${settings[key] ? "checked" : ""} /> ${escapeHTML(label)}</label>`).join("")}
       </div>
       <div class="intro-actions">
         <button class="button button-secondary" type="button" data-recipe-action="discard">Discard</button>
-        <button class="button button-primary" type="button" data-recipe-action="save" ${builder.busy.has("save") || !form.release_tag || !form.node_ids.length ? "disabled" : ""}>Save recipe</button>
+        <button class="button button-primary" type="button" data-recipe-action="save" ${builder.busy.has("save") || !(form.release_tag || form.local_image) || !form.node_ids.length ? "disabled" : ""}>Save recipe</button>
       </div>
     </div>`;
 }
@@ -387,7 +426,7 @@ function renderRecipe(recipe) {
   return `
     <article class="model-card recipe-card">
       <div class="model-card-top">
-        <div><p class="eyebrow">${escapeHTML(recipe.runtime.release_tag)} · ${escapeHTML(countLabel(recipe.node_count, "node"))}</p><h2>${escapeHTML(recipe.display_name)}</h2></div>
+        <div><p class="eyebrow">${escapeHTML(runtimeLabel(recipe.runtime))} · ${escapeHTML(countLabel(recipe.node_count, "node"))}</p><h2>${escapeHTML(recipe.display_name)}</h2></div>
         ${statusBadge(recipe.status, recipeTone(recipe.status))}
       </div>
       <p class="model-card-description">${escapeHTML(recipe.model.repo_id)}@${escapeHTML(recipe.model.revision.slice(0, 8))} · serves <code>${escapeHTML(recipe.served_alias)}</code> · ${formatBytes(recipe.model.weight_bytes)} · ctx ${escapeHTML(recipe.settings.max_model_len)}</p>
@@ -413,7 +452,7 @@ function render() {
     <div class="page-intro">
       <p class="eyebrow">Recipe builder</p>
       <h1>Change models and runtimes</h1>
-      <p class="lede">Paste a Hugging Face link, choose a released vLLM version, and tune a bounded set of serving settings. Preparing downloads everything first; switching happens only when you load the prepared profile.</p>
+      <p class="lede">Paste a Hugging Face link, choose a released vLLM version or an operator-pinned local image, and tune a bounded set of serving settings. Preparing downloads everything first; switching happens only when you load the prepared profile.</p>
     </div>
     ${configured ? "" : emptyState("No nodes yet", "Finish Setup before building a recipe.")}
     <section class="diagnostics-card setup-section">

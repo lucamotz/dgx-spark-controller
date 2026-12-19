@@ -588,6 +588,24 @@ class FetchModelInfoTests(unittest.TestCase):
         )
         self.assertIn("text_config.num_key_value_heads", " ".join(info.warnings))
 
+    def test_engram_layers_come_from_the_text_config_as_vllm_reads_them(self):
+        for config, expected, malformed in (
+            ({"engram_layer_ids": [3], "text_config": {}}, None, False),
+            ({"text_config": {"engram_layer_ids": [1, 14]}}, 2, False),
+            ({"engram_layer_ids": []}, None, False),
+            ({"text_config": {"engram_layer_ids": [1, "14"]}}, None, True),
+            ({"engram_layer_ids": 2}, None, True),
+        ):
+            with self.subTest(config=config):
+                info = fetch_model_info(
+                    HFReference("Qwen/Qwen3-8B", None),
+                    get_json=_qwen_hub(**{QWEN_CONFIG: config}),
+                )
+                self.assertEqual(expected, info.engram_layers)
+                self.assertEqual(
+                    malformed, "engram_layer_ids" in " ".join(info.warnings)
+                )
+
     def test_model_api_error_mapping(self):
         cases = [
             (CatalogError("not_found", "x", status=404), None, None, "model_not_found"),

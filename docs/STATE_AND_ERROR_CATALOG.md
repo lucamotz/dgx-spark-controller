@@ -254,7 +254,12 @@ errors: `auth_failed`, `host_key_untrusted`, `host_key_changed`,
 | `unsupported_weight_format` | the revision has no safetensors weights for vLLM |
 | `invalid_model`, `model_revision_unpinned`, `model_has_no_weights` | model facts unusable |
 | `invalid_release`, `runtime_unpinned` | release or image digest unusable |
-| `invalid_setting`, `context_exceeds_model`, `remote_code_required` | settings out of bounds or expert parallelism for a model without routed experts, context above the model maximum, custom code not opted in |
+| `invalid_setting`, `context_exceeds_model`, `remote_code_required` | settings out of bounds, expert parallelism for a model without routed experts or with a b12x MoE backend, Engram offload for a model without Engram layers, context above the model maximum, custom code not opted in |
+| `runtime_feature_missing` | a setting needs a runtime feature (Engram disk offload) the release or local image does not declare |
+| `local_image_unknown` | no local image with that id is configured, or the id is malformed |
+| `local_images_invalid` | `local-images.json` is not valid JSON or breaks its schema |
+| `local_image_invalid` | a local image's context or file is outside the home, not a regular file, too large, or its Dockerfile builds from another base |
+| `local_image_changed` | a pinned file no longer matches its SHA-256, or the entry changed since the draft was saved |
 | `invalid_alias`, `invalid_recipe`, `invalid_recipe_id`, `unsupported_recipe` | draft fields or stored file invalid |
 | `invalid_placement`, `node_not_configured`, `port_not_allowed`, `model_root_mismatch` | placement does not fit the configured nodes, or the node count does not split the attention or KV heads (tensor) or divide the routed experts (expert parallelism) |
 | `recipe_not_found`, `recipe_busy` | unknown draft; draft is being prepared or deleted |
@@ -266,9 +271,13 @@ errors: `auth_failed`, `host_key_untrusted`, `host_key_changed`,
 
 A failed `prepare` operation finishes with event code `prepare_failed` and one
 of these `error.code` values: `prepare_failed` (a node reported failure, for
-example disk space, image pull, download, or `--nnodes` or `--all2all-backend` support),
+example disk space, image pull, download, or `--nnodes`, `--all2all-backend`,
+`--moe-backend` or Engram `disk_offload` support),
 `prepare_timeout`, `prepare_unobservable`, `prepare_incomplete`,
-`prepare_mismatch` (nodes disagree on image, version or weights),
+`prepare_mismatch` (nodes disagree on image, version or weights, or a copied
+local image has another image ID than on the head), `image_build_failed` (the
+local image did not build on the head), `image_copy_failed` (it could not be
+copied to a worker), `local_image_changed`,
 `home_directory_mismatch`, `model_root_mismatch`, `port_not_allowed`,
 `recipe_install_failed`, `prepare_start_failed`, `unsafe_recipe_value`,
 `generated_profile_invalid`, `node_not_configured`, `linger_required` (a
@@ -276,8 +285,9 @@ node user does not linger; checked before any node change) or
 `prepare_interrupted` (after a restart, a node's unit was gone without a
 result). Prepare events use `prepare_started`, `prepare_progress`,
 `profile_generated`, `prepare_succeeded`, `prepare_cancelled`,
-`prepare_already_running`, `prepare_reattached`, `prepare_directory_removed`
-and `prepare_cleanup_incomplete`.
+`prepare_already_running`, `prepare_reattached`, `prepare_directory_removed`,
+`prepare_cleanup_incomplete`, `local_image_building` and
+`local_image_copying`.
 
 After a controller restart, a queued recipe operation is cancelled with event
 `queued_operation_interrupted`. A running prepare whose node state cannot be

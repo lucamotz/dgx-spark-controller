@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { deleteConfirmation, hasNodeFiles, nodeProgressMarkup } from "../../controller/webui/ui-recipes.js";
+import { deleteConfirmation, hasNodeFiles, nodeProgressMarkup, runtimeBody } from "../../controller/webui/ui-recipes.js";
 import { GIB, countMatches } from "./helpers.mjs";
 
 test("a preparing recipe shows one progress bar per node", () => {
@@ -39,4 +39,10 @@ test("an earlier prepare that could not clean up routes the delete through the n
   assert.equal(hasNodeFiles({ generated_profile_ids: [] }), false);
   assert.match(deleteConfirmation(leftover, false), /recipe directory an earlier prepare left/);
   assert.doesNotMatch(deleteConfirmation(leftover, false), /local draft only/);
+});
+
+test("a draft names a local image by id only, never with a release", () => {
+  const form = { release_tag: "v0.35.0", cuda_variant: "cu129", local_image: "" };
+  assert.deepEqual(runtimeBody(form), { release_tag: "v0.35.0", cuda_variant: "cu129" });
+  assert.deepEqual(runtimeBody({ ...form, local_image: "vllm-v0.35.0-engram-disk" }), { local_image: "vllm-v0.35.0-engram-disk" });
 });

@@ -26,6 +26,7 @@ with mode `0700`.
 | `nodes.json` (and `nodes.json.bak-<epoch>`) | config | the setup wizard, or you |
 | `profiles/*.json` (hand-reviewed profiles) | config | you |
 | `known_hosts` (pinned host keys) | config | the setup wizard |
+| `local-images.json` (optional, [local images](#local-images)) | config | you |
 | `ssh/id_ed25519` and `.pub` (optional controller key) | config | the setup wizard |
 | `controller.sqlite3` (operation journal) | data | the service |
 | `profiles/*.json` (generated profiles) | data | recipe prepare |
@@ -42,7 +43,8 @@ unique across them. Command-line options override the defaults:
 directories), and `--database PATH`.
 
 The repository's `config/examples/` holds a single-node and a two-node
-`nodes` example and, in `config/examples/profiles/`, one hand-reviewed profile.
+`nodes` example, a `local-images` example and, in `config/examples/profiles/`,
+one hand-reviewed profile.
 Examples are never loaded unless you pass them explicitly.
 
 ## Environment variables
@@ -208,6 +210,51 @@ a 10-second poll interval, a free-memory gate of `gpu_memory_utilization` ×
 the smallest node's memory, an 8 GiB swap bound and a 180-second recovery
 timeout.
 
+## Local images
+
+`<config>/local-images.json` lists the vLLM images that recipe drafts may use
+besides official releases (see [Recipes](RECIPES.md#local-images)). Only you
+write it; without the file there are none. The service reads it on every
+local-image request, so a change applies without a restart.
+
+```json
+{
+  "schema_version": 1,
+  "images": [
+    {
+      "id": "vllm-v0.35.0-engram-disk",
+      "display_name": "vLLM v0.35.0 with Engram disk offload",
+      "release_tag": "v0.35.0",
+      "base_image": "vllm/vllm-openai@sha256:<arm64 digest of v0.35.0>",
+      "context": "deploy/deepseek-v4.1-flash",
+      "dockerfile": "runtime/Dockerfile.overlay",
+      "files": {
+        "runtime/Dockerfile.overlay": "<sha256>",
+        "patches/0001-engram-disk-offload.patch": "<sha256>"
+      },
+      "features": ["engram-disk-offload"]
+    }
+  ]
+}
+```
+
+| Key | Meaning |
+| --- | --- |
+| `id` | `[a-z0-9][a-z0-9._-]{0,63}`, unique; drafts name the image by it |
+| `display_name` | shown in the recipe form |
+| `release_tag` | the vLLM release the base image is, such as `v0.35.0` |
+| `base_image` | `vllm/vllm-openai@sha256:<digest>` of that release's arm64 image; every `FROM` in the Dockerfile must name it, directly or through an `ARG` default declared before the first `FROM`, or an earlier stage; no `--platform` option and no `# escape=` directive |
+| `context` | the build context directory, relative to the controller home: `DGX_CONTROLLER_HOME` when it is set, otherwise the config directory |
+| `dockerfile` | the Dockerfile, relative to the context; must be one of `files` and plain ASCII with `\n` line ends |
+| `files` | every file the build receives, relative to the context, with its SHA-256; files not listed are never sent |
+| `features` | optional; what the image supports beyond its release: `engram-disk-offload` |
+
+Paths are plain names joined by `/`; no segment may start with `.`. Each
+pinned file must be a regular file of at most 1 MiB that, with symbolic links
+resolved, stays inside the context, and the context inside the home. A
+malformed file fails local-image requests with `local_images_invalid`; it
+never affects setup or releases.
+
 ## Update settings
 
 The Updates page writes `<data>/update-settings.json` atomically with mode
@@ -258,7 +305,9 @@ Parser errors carry a stable code and the JSON path: `config-file-not-found`,
 `config-invalid-json`, `config-schema-unsupported`, `config-unknown-key`,
 `config-missing-key`, `config-invalid-value` and `duplicate-id`. An invalid
 `nodes.json` or profile keeps the service in setup mode and is reported as
-`setup.config_error`; see [Troubleshooting](TROUBLESHOOTING.md).
+`setup.config_error`; see [Troubleshooting](TROUBLESHOOTING.md). An invalid
+`local-images.json` is reported as `local_images_invalid` by the recipe
+routes only.
 
 ## Changing a key or default
 

@@ -3,10 +3,11 @@
 
 """Recipe builder service: drafts, catalog lookups, prepare and delete.
 
-The service turns a pasted Hugging Face link plus a chosen vLLM release into a
-validated draft, then runs a journaled *prepare* operation that pulls the
-digest-pinned image and downloads the pinned weights on every selected node,
-installs the pinned recipe scripts, and registers a generated profile. Loading
+The service turns a pasted Hugging Face link plus a chosen vLLM release (or an
+operator-pinned local image) into a validated draft, then runs a journaled
+*prepare* operation that pulls the digest-pinned image (or builds the local
+one) and downloads the pinned weights on every selected node, installs the
+pinned recipe scripts, and registers a generated profile. Loading
 that profile afterwards uses the ordinary orchestrated lifecycle (preflight,
 stop conflicts, verify memory recovery, start, verify readiness).
 
@@ -50,6 +51,7 @@ from controller.recipes.journaling import (
     drafts_with_node_files_left,
     finish_cancelled,
 )
+from controller.recipes.local_images import LocalBuild, LocalImageCatalog
 from controller.recipes.nodeops import RecipeNodeOps
 from controller.recipes.prepare import PrepareRunner
 from controller.recipes.render import model_dir_for, resolve_placement
@@ -71,6 +73,7 @@ DRAFT_KEYS = frozenset(
         "model_link",
         "release_tag",
         "cuda_variant",
+        "local_image",
         "node_ids",
         "head_node_id",
         "served_alias",
@@ -96,6 +99,7 @@ class RecipeService:
         profiles_provider: Callable[[], Mapping[str, ModelProfile]] = dict,
         on_profile_generated: Callable[[str], None] = lambda _profile_id: None,
         on_profiles_removed: Callable[[list[str]], None] = lambda _ids: None,
+        local_images: LocalImageCatalog | None = None,
         poll_interval_seconds: float = 5.0,
         prepare_timeout_seconds: float = 6 * 3600.0,
         progress_interval_seconds: float = 15.0,
@@ -108,6 +112,7 @@ class RecipeService:
         self.generated_profiles_dir = Path(generated_profiles_dir)
         self._nodes = nodes_provider
         self._node_ops = node_ops_provider
+        self._local_images = local_images
         self._generated = GeneratedProfileStore(self.generated_profiles_dir)
         self._mutex = threading.RLock()
         self._cancel: dict[str, threading.Event] = {}
@@ -122,6 +127,7 @@ class RecipeService:
             node_ops=self._require_node_ops,
             stopping=self._stopping,
             on_profile_generated=on_profile_generated,
+            local_build=self._local_build,
             poll_interval_seconds=poll_interval_seconds,
             prepare_timeout_seconds=prepare_timeout_seconds,
             progress_interval_seconds=progress_interval_seconds,
@@ -172,6 +178,10 @@ class RecipeService:
             ]
         }
 
+    def list_local_images(self) -> dict[str, Any]:
+        """Operator-pinned local images a draft may name by id."""
+        return {"items": self._local_images.items() if self._local_images else []}
+
     # ------------------------------------------------------------------- drafts
 
     def list_drafts(self) -> list[dict[str, Any]]:
@@ -186,11 +196,14 @@ class RecipeService:
         return self._draft_resource(self.store.get(draft_id), self._generated.load())
 
     def create_draft(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        _require_keys(body, required={"model_link", "release_tag", "node_ids"})
+        _require_keys(body, required={"model_link", "node_ids"})
         model, info = self._model_from_link(body["model_link"])
-        runtime = self._runtime(
-            body["release_tag"], body.get("cuda_variant", "default")
-        )
+        runtime = self._selected_runtime(body)
+        if runtime is None:
+            raise RecipeError(
+                "invalid_request",
+                "Recipe field 'release_tag' or 'local_image' is required.",
+            )
         placement = self._placement(body["node_ids"], body.get("head_node_id"))
         nodes = self._nodes()
         base = _default_settings(
@@ -221,12 +234,7 @@ class RecipeService:
             model = draft.model
             if "model_link" in body:
                 model, _info = self._model_from_link(body["model_link"])
-            runtime = draft.runtime
-            if "release_tag" in body or "cuda_variant" in body:
-                runtime = self._runtime(
-                    body.get("release_tag", draft.runtime.release_tag),
-                    body.get("cuda_variant", draft.runtime.cuda_variant),
-                )
+            runtime = self._selected_runtime(body, draft.runtime) or draft.runtime
             placement = draft.placement
             if "node_ids" in body or "head_node_id" in body:
                 placement = self._placement(
@@ -299,6 +307,8 @@ class RecipeService:
                 )
             draft = self.store.get(draft_id)
             self._check_draft_against_nodes(draft)
+            if draft.runtime.local_image is not None:
+                self._local_build(draft.runtime)
             operation, created = self._create_operation(
                 action=OperationAction.PREPARE,
                 idempotency_key=idempotency_key,
@@ -392,8 +402,9 @@ class RecipeService:
         """Cancel a recipe operation if this service owns it.
 
         A queued or running prepare is signalled and stops its node units at
-        its next poll. A queued delete is cancelled at once; a running delete
-        is short and finishes on its own.
+        its next poll, or its local image build or copy at once. A queued
+        delete is cancelled at once; a running delete is short and finishes
+        on its own.
 
         Returns:
             False if this service does not own a cancellable operation with
@@ -583,8 +594,40 @@ class RecipeService:
             routed_experts=info.routed_experts,
             attention_heads=info.attention_heads,
             kv_heads=info.kv_heads,
+            engram_layers=info.engram_layers,
         )
         return model, info
+
+    def _selected_runtime(
+        self, body: Mapping[str, Any], current: RecipeRuntime | None = None
+    ) -> RecipeRuntime | None:
+        """The runtime a request body chooses, or ``None`` if it chooses none."""
+        if "local_image" in body:
+            if "release_tag" in body or "cuda_variant" in body:
+                raise RecipeError(
+                    "invalid_request",
+                    "Choose either a vLLM release or a local image, not both.",
+                )
+            return self._local_catalog().runtime(body["local_image"])
+        if "release_tag" not in body and "cuda_variant" not in body:
+            return None
+        if "release_tag" not in body and current and current.local_image:
+            raise RecipeError(
+                "invalid_request",
+                "A local image has no CUDA build; choose a vLLM release with it.",
+            )
+        return self._runtime(
+            body.get("release_tag", current.release_tag if current else None),
+            body.get("cuda_variant", current.cuda_variant if current else "default"),
+        )
+
+    def _local_build(self, runtime: RecipeRuntime) -> LocalBuild:
+        return self._local_catalog().build(runtime)
+
+    def _local_catalog(self) -> LocalImageCatalog:
+        if self._local_images is None:
+            raise RecipeError("local_image_unknown", "No local images are configured.")
+        return self._local_images
 
     def _runtime(self, release_tag: Any, cuda_variant: Any) -> RecipeRuntime:
         if not isinstance(release_tag, str) or not isinstance(cuda_variant, str):

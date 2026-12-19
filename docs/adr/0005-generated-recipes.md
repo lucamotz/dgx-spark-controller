@@ -3,6 +3,7 @@
 - Status: accepted
 - Date: 2026-10-10
 - Amended: 2026-10-10 (cleanup, delete, restart reattach, lingering)
+- Amended: 2026-12-19 (operator-pinned local images, [ADR-0011](0011-operator-pinned-local-images.md))
 
 ## Context
 
@@ -90,8 +91,9 @@ unchanged to whatever the builder produces.
 
 - Operators can try supported models and releases quickly, and every run is
   traceable to a commit, an image digest and a template hash.
-- Custom builds, patches, GGUF weights and non-release images still need a
-  hand-reviewed profile.
+- Custom builds, GGUF weights and non-release images still need a
+  hand-reviewed profile; a patch on top of a release can be an
+  operator-pinned local image ([ADR-0011](0011-operator-pinned-local-images.md)).
 - Generated profiles, images and weights accumulate until the operator
   deletes the recipe; a failed prepare cleans up only its own directory.
 - A delete waits behind a running prepare on the shared recipe worker.

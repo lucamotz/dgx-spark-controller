@@ -9,6 +9,11 @@ into a per-recipe directory, starts the pinned ``prepare.sh`` in a named
 scripts below are fixed templates; every interpolated value is shell-quoted and
 was produced by :mod:`controller.recipes.render` from a validated draft.
 
+A local image is built only on the head, from the pinned archive streamed into
+``docker build`` on top of the pulled, digest-pinned base, and reaches each
+worker as ``docker save`` streamed into ``docker load`` over the controller's
+two SSH sessions. Both stop as soon as the prepare is cancelled.
+
 Deletion is bounded the same way. A recipe directory is addressed only as the
 node user's home plus the fixed controller subdirectory and a validated
 generated profile id, weights only as a configured model root plus a name of
@@ -26,7 +31,7 @@ import hashlib
 import posixpath
 import re
 import shlex
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -38,12 +43,14 @@ from controller.recipes.render import (
     is_generated_profile_id,
     working_directory_for,
 )
-from controller.recipes.spec import IMAGE_REFERENCE_RE
+from controller.recipes.spec import DIGEST_RE, IMAGE_REFERENCE_RE
 from controller.transport.base import CommandResult
 from controller.transport.ssh import SSHExecutionError, SSHExecutor
 
 PREPARE_ID_RE = re.compile(r"[0-9a-f]{10}\Z")
 PREPARE_CONTAINER_WAIT_SECONDS = 30
+# Pulling the base release and copying the built image move many gigabytes.
+IMAGE_TRANSFER_TIMEOUT_SECONDS = 2 * 3600
 USER_RE = re.compile(r"[a-z_][a-z0-9_.-]{0,31}\Z")
 REMOVAL_STATES = frozenset({"removed", "absent", "refused", "failed"})
 _REASON_RE = re.compile(r"[a-z][a-z-]{0,31}\Z")
@@ -150,6 +157,26 @@ class RecipeNodeOps(Protocol):
     ) -> PrepareStatus: ...
 
     def stop_prepare(self, node_id: str, prepare_id: str) -> CommandResult: ...
+
+    def build_image(
+        self,
+        node_id: str,
+        base_image: str,
+        image: str,
+        dockerfile: str,
+        archive: bytes,
+        stop: Callable[[], bool],
+    ) -> CommandResult: ...
+
+    def image_id(self, node_id: str, image: str) -> str | None: ...
+
+    def copy_image(
+        self,
+        source_node_id: str,
+        target_node_id: str,
+        image: str,
+        stop: Callable[[], bool],
+    ) -> CommandResult: ...
 
     def remove_recipe_directory(
         self,
@@ -405,6 +432,65 @@ exit 1
             report_stderr=False,
         )
 
+    def build_image(
+        self,
+        node_id: str,
+        base_image: str,
+        image: str,
+        dockerfile: str,
+        archive: bytes,
+        stop: Callable[[], bool],
+    ) -> CommandResult:
+        """Build ``image`` from ``archive`` unless the tag exists.
+
+        An existing tag was built from the same pinned inputs, and profiles
+        of earlier prepares pin its image ID, so it is never rebuilt.
+        """
+        script = f"""set -eu
+image={shlex.quote(image)}
+if docker image inspect "$image" >/dev/null 2>&1; then exit 0; fi
+docker pull --quiet {shlex.quote(base_image)} >/dev/null
+docker build --quiet --tag "$image" --file {shlex.quote(dockerfile)} - >/dev/null
+"""
+        return self._stream(
+            [(node_id, f"bash -c {shlex.quote(script)}")],
+            archive,
+            stop,
+            code="image_build_failed",
+            failure="the local image did not build",
+            success="local image built",
+        )
+
+    def image_id(self, node_id: str, image: str) -> str | None:
+        script = (
+            f"docker image inspect --format '{{{{.Id}}}}' {shlex.quote(image)} "
+            "2>/dev/null || true\n"
+        )
+        result = self._executor.run_script(
+            node_id, script, timeout_seconds=30, check=True
+        )
+        value = result.stdout.strip()
+        return value if DIGEST_RE.fullmatch(value) else None
+
+    def copy_image(
+        self,
+        source_node_id: str,
+        target_node_id: str,
+        image: str,
+        stop: Callable[[], bool],
+    ) -> CommandResult:
+        return self._stream(
+            [
+                (source_node_id, f"docker save {shlex.quote(image)}"),
+                (target_node_id, "docker load --quiet >/dev/null"),
+            ],
+            b"",
+            stop,
+            code="image_copy_failed",
+            failure="the local image could not be copied",
+            success="local image copied",
+        )
+
     def remove_recipe_directory(
         self,
         node_id: str,
@@ -524,6 +610,30 @@ exit 1
             return CommandResult(False, message or failure, code)
         return CommandResult(True, success)
 
+    def _stream(
+        self,
+        stages: list[tuple[str, str]],
+        data: bytes,
+        stop: Callable[[], bool],
+        *,
+        code: str,
+        failure: str,
+        success: str,
+    ) -> CommandResult:
+        """Run one fixed SSH pipeline and reduce its outcome to a result."""
+        try:
+            result = self._executor.pipeline(
+                stages,
+                data=data,
+                timeout_seconds=IMAGE_TRANSFER_TIMEOUT_SECONDS,
+                stop=stop,
+            )
+        except SSHExecutionError as error:
+            return CommandResult(False, str(error), code)
+        if not result.ok:
+            return CommandResult(False, failure, code)
+        return CommandResult(True, success)
+
     def _remove(
         self, node_id: str, lines: list[str], *, timeout_seconds: float
     ) -> RemovalResult:
@@ -573,6 +683,8 @@ class FakeRecipeNodeOps:
         self.images_in_use: set[tuple[str, str]] = set()
         self.volumes_in_use: set[str] = set()
         self.removals: list[tuple[str, str, str]] = []
+        self.builds: list[tuple[str, str, str, str]] = []
+        self.copies: list[tuple[str, str, str]] = []
 
     def _node(self, node_id: str) -> None:
         if node_id not in self.node_ids:
@@ -667,6 +779,43 @@ class FakeRecipeNodeOps:
         self.stopped.append((node_id, prepare_id))
         self._runs.pop((node_id, prepare_id), None)
         return CommandResult(True, "prepare unit stopped")
+
+    def build_image(
+        self,
+        node_id: str,
+        base_image: str,
+        image: str,
+        dockerfile: str,
+        archive: bytes,
+        stop: Callable[[], bool],
+    ) -> CommandResult:
+        self._node(node_id)
+        if not archive:
+            return CommandResult(False, "build context missing", "image_build_failed")
+        self.builds.append((node_id, base_image, image, dockerfile))
+        self.images.add((node_id, image))
+        return CommandResult(True, "local image built")
+
+    def image_id(self, node_id: str, image: str) -> str | None:
+        self._node(node_id)
+        if (node_id, image) not in self.images:
+            return None
+        return "sha256:" + hashlib.sha256(image.encode()).hexdigest()
+
+    def copy_image(
+        self,
+        source_node_id: str,
+        target_node_id: str,
+        image: str,
+        stop: Callable[[], bool],
+    ) -> CommandResult:
+        self._node(source_node_id)
+        self._node(target_node_id)
+        if (source_node_id, image) not in self.images:
+            return CommandResult(False, "no such image", "image_copy_failed")
+        self.copies.append((source_node_id, target_node_id, image))
+        self.images.add((target_node_id, image))
+        return CommandResult(True, "local image copied")
 
     def remove_recipe_directory(
         self,

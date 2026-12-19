@@ -34,6 +34,7 @@ from controller.domain import ModelProfile, NodeConfig, profile_matches_node
 from controller.paths import AppPaths
 from controller.persistence import OperationJournal
 from controller.recipes.catalog_client import CatalogClient
+from controller.recipes.local_images import LocalImageCatalog
 from controller.recipes.nodeops import (
     FakeRecipeNodeOps,
     RecipeNodeOps,
@@ -123,6 +124,9 @@ class ServiceHost:
             profiles_provider=self.current_profiles,
             on_profile_generated=lambda _profile_id: self.request_reload(),
             on_profiles_removed=lambda _profile_ids: self.request_reload(),
+            local_images=LocalImageCatalog(
+                paths.local_images_file, paths.build_contexts_root
+            ),
             poll_interval_seconds=recipe_poll_interval_seconds,
         )
         self.update_relay = UpdateRelay(paths.data_dir / "update-cache")

@@ -15,6 +15,11 @@ from controller.recipes.catalog_client import CatalogClient
 
 FIXTURES = Path(__file__).parents[1] / "fixtures" / "catalog"
 QWEN_LINK = "https://huggingface.co/Qwen/Qwen3-8B"
+DEEPSEEK_REPO = "deepseek-ai/DeepSeek-V4.1-Flash"
+DEEPSEEK_LINK = f"https://huggingface.co/{DEEPSEEK_REPO}"
+DEEPSEEK_REVISION = "4f1c0a9e2b7d3c6e8a5f0b1d9c2e7a3f6b8d0c4e"
+DEEPSEEK_WEIGHT_BYTES = 510_290_000_000
+DEEPSEEK_SHARDS = 48
 # Malformed upstream JSON values that every parser must reject as CatalogError.
 JUNK = [
     None,
@@ -86,5 +91,51 @@ def fixture_catalog() -> CatalogClient:
         "https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/v0.31.0": (
             fixture("dockerhub_tag_v0.31.0.json")
         ),
+    }
+    return CatalogClient(env={}, get_json=RouteGetJson(routes))
+
+
+def deepseek_catalog() -> CatalogClient:
+    """A catalog that knows DeepSeek V4.1 Flash: 48 shards, 384 experts, Engram.
+
+    Like the real checkpoint, ``config.json`` nests the text model, and with it
+    ``engram_layer_ids``, under ``text_config``.
+    """
+    shard = DEEPSEEK_WEIGHT_BYTES // DEEPSEEK_SHARDS
+    sizes = [shard] * (DEEPSEEK_SHARDS - 1)
+    sizes.append(DEEPSEEK_WEIGHT_BYTES - sum(sizes))
+    model = {
+        "id": DEEPSEEK_REPO,
+        "sha": DEEPSEEK_REVISION,
+        "private": False,
+        "gated": False,
+        "config": {"architectures": ["DeepseekV41ForCausalLM"]},
+        "siblings": [
+            {"rfilename": "config.json", "size": 4_096},
+            {"rfilename": "model.safetensors.index.json", "size": 2_000_000},
+            *(
+                {
+                    "rfilename": f"model-{index:05d}-of-{DEEPSEEK_SHARDS:05d}"
+                    ".safetensors",
+                    "size": size,
+                }
+                for index, size in enumerate(sizes, 1)
+            ),
+        ],
+    }
+    config = {
+        "architectures": ["DeepseekV41ForCausalLM"],
+        "model_type": "deepseek_v41",
+        "text_config": {
+            "max_position_embeddings": 1_048_576,
+            "num_attention_heads": 64,
+            "n_routed_experts": 384,
+            "engram_layer_ids": [1, 14],
+        },
+    }
+    hub = "https://huggingface.co"
+    routes = {
+        f"{hub}/api/models/{DEEPSEEK_REPO}?blobs=true": model,
+        f"{hub}/{DEEPSEEK_REPO}/resolve/{DEEPSEEK_REVISION}/config.json": config,
     }
     return CatalogClient(env={}, get_json=RouteGetJson(routes))
