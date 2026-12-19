@@ -80,9 +80,12 @@ repos:
     args:
       - -c
       - |
-        if ! grep -q "^Signed-off-by: $(git config user.name) <$(git config user.email)>" "$(git rev-parse --git-path COMMIT_EDITMSG)"; then
-          printf "\nSigned-off-by: $(git config user.name) <$(git config user.email)>\n" >> "$(git rev-parse --git-path COMMIT_EDITMSG)"
-        fi
+        # git merge writes no final newline, and Git before 2.46.2 then
+        # appends the trailer to the subject line.
+        [ -z "$(tail -c1 "$1")" ] || echo >> "$1"
+        git interpret-trailers --in-place --no-divider --if-exists addIfDifferent \
+          --trailer "Signed-off-by: $(git config user.name) <$(git config user.email)>" "$1"
+      - --  # $0; pre-commit appends the message file as $1
     language: system
     verbose: true
     stages: [commit-msg]

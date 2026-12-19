@@ -23,7 +23,7 @@ Read, in order:
 - Never use system `python3` or bare `pip`. Use `uv` and `.venv/bin/python`.
 
 ```bash
-uv venv --python 3.12 .venv
+uv venv --python 3.14 .venv
 uv pip install --python .venv/bin/python -e '.[dev]'
 .venv/bin/pre-commit install
 ```
@@ -137,6 +137,8 @@ The pre-commit `commit-msg` hook adds `Signed-off-by` automatically.
   `tests/unit/test_recipes.py` (the contract tests run the real script).
 - Safety invariant: the code, `docs/SECURITY.md`, an ADR in `docs/adr/`, and a
   scenario test written before the implementation.
+- Linter version: its hook in `.pre-commit-config.yaml` and its pin in the `dev`
+  extra in `pyproject.toml` (ruff, mypy).
 
 ## 5. Known traps
 

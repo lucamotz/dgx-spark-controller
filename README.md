@@ -50,7 +50,7 @@ On the Sparks: Docker usable by your user, the NVIDIA Container Toolkit, and
 ```bash
 git clone https://github.com/lucamotz/dgx-spark-controller.git
 cd dgx-spark-controller
-uv venv --python 3.12 .venv
+uv venv --python 3.14 .venv
 uv pip install --python .venv/bin/python -e '.[desktop]'
 .venv/bin/dgx-spark-controller-app
 ```
