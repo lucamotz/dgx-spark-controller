@@ -95,6 +95,7 @@ ssh-keygen -R <host>        # only if ~/.ssh/known_hosts has the old key
 | `prepare_failed`: not enough free disk space | weights + 5% + 2 GiB do not fit | free space in the model root |
 | `prepare_failed`: runtime image pull failed | no registry access, or Docker not usable | check `docker pull` on the node |
 | `prepare_failed`: this vLLM release does not support multi-node serving | the release's `vllm serve` lacks `--nnodes` | choose a newer release, or one node |
+| `prepare_failed`: this vLLM release does not support expert parallelism | the release's `vllm serve` lacks `--all2all-backend` | choose a newer release, or tensor parallelism |
 | `prepare_failed`: weight download failed | gated model without a token on that node, or network | run `hf auth login` on that node; prepare again |
 | `prepare_failed`: weight file size mismatch | incomplete or changed download | prepare again; it resumes |
 | `linger_required` | lingering is off for the node user, so the prepare unit would stop with the SSH session | run the `sudo loginctl enable-linger <user>` command from the remediation on that node, then prepare again |

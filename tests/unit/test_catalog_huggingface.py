@@ -271,6 +271,9 @@ class FetchModelInfoTests(unittest.TestCase):
             ),
         )
         self.assertEqual(8190735360, info.parameter_count)
+        self.assertEqual(
+            (None, 32, 8), (info.routed_experts, info.attention_heads, info.kv_heads)
+        )
         self.assertEqual("safetensors", info.weight_format)
         self.assertEqual(
             [f"model-0000{index}-of-00005.safetensors" for index in range(1, 6)],
@@ -428,6 +431,9 @@ class FetchModelInfoTests(unittest.TestCase):
         self.assertEqual(15, len(info.weight_files))
         self.assertTrue(all("/" not in item.name for item in info.weight_files))
         self.assertEqual(116829156672, info.parameter_count)
+        self.assertEqual(
+            (128, 64, 8), (info.routed_experts, info.attention_heads, info.kv_heads)
+        )
         joined = " ".join(info.warnings)
         self.assertIn(
             "Ignored 8 weight-like file(s) in subdirectories (metal/, original/)",
@@ -493,6 +499,9 @@ class FetchModelInfoTests(unittest.TestCase):
         )
         self.assertEqual(61, len(info.weight_files))
         self.assertEqual(131072, info.max_position_embeddings)
+        self.assertEqual(
+            (384, 64, 64), (info.routed_experts, info.attention_heads, info.kv_heads)
+        )
         joined = " ".join(info.warnings)
         self.assertIn("--trust-remote-code", joined)
         self.assertIn("Large download", joined)
@@ -559,6 +568,25 @@ class FetchModelInfoTests(unittest.TestCase):
             ),
         )
         self.assertEqual("compressed-tensors", info.quantization)
+
+    def test_split_counts_come_from_the_text_config_as_vllm_reads_them(self):
+        config = {
+            "num_attention_heads": 16,
+            "text_config": {
+                "num_experts": 0,
+                "n_routed_experts": 384,
+                "num_attention_heads": 64,
+                "num_key_value_heads": "eight",
+            },
+        }
+        info = fetch_model_info(
+            HFReference("Qwen/Qwen3-8B", None),
+            get_json=_qwen_hub(**{QWEN_CONFIG: config}),
+        )
+        self.assertEqual(
+            (384, 64, None), (info.routed_experts, info.attention_heads, info.kv_heads)
+        )
+        self.assertIn("text_config.num_key_value_heads", " ".join(info.warnings))
 
     def test_model_api_error_mapping(self):
         cases = [

@@ -33,6 +33,7 @@ IMAGE_REFERENCE_RE = re.compile(r"vllm/vllm-openai@sha256:[0-9a-f]{64}\Z")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 PARSER_RE = re.compile(r"[a-z0-9_]{1,40}\Z")
 KV_CACHE_DTYPES = ("auto", "fp8", "fp8_e4m3", "fp8_e5m2")
+PARALLELISM_MODES = ("tensor", "expert")
 DRAFT_STATES = ("draft", "preparing", "prepared", "failed", "deleting")
 # A draft in one of these states is owned by a running recipe operation.
 BUSY_STATES = frozenset({"preparing", "deleting"})
@@ -64,6 +65,9 @@ class RecipeModel:
     quantization: str | None = None
     gated: bool = False
     needs_remote_code: bool = False
+    routed_experts: int | None = None
+    attention_heads: int | None = None
+    kv_heads: int | None = None
 
     def __post_init__(self) -> None:
         if not REPO_ID_RE.fullmatch(self.repo_id) or ".." in self.repo_id:
@@ -140,6 +144,7 @@ class RecipeSettings:
     enforce_eager: bool = False
     tool_call_parser: str | None = None
     reasoning_parser: str | None = None
+    parallelism: str = "tensor"
     port: int = 8000
     startup_timeout_s: int = 2_400
 
@@ -171,6 +176,11 @@ class RecipeSettings:
                 "invalid_setting",
                 f"kv_cache_dtype must be one of {', '.join(KV_CACHE_DTYPES)}.",
             )
+        if self.parallelism not in PARALLELISM_MODES:
+            raise RecipeError(
+                "invalid_setting",
+                f"parallelism must be one of {', '.join(PARALLELISM_MODES)}.",
+            )
         for name in ("enable_prefix_caching", "trust_remote_code", "enforce_eager"):
             if not isinstance(getattr(self, name), bool):
                 raise RecipeError("invalid_setting", f"{name} must be true or false.")
@@ -187,7 +197,7 @@ class RecipeSettings:
 
 @dataclass(frozen=True)
 class RecipePlacement:
-    """Configured nodes for tensor parallelism; the head serves the endpoint."""
+    """Configured nodes, one rank each; the head serves the endpoint."""
 
     node_ids: tuple[str, ...]
     head_node_id: str
@@ -276,6 +286,48 @@ class RecipeDraft:
                 "This model ships custom modelling code and needs trust_remote_code.",
                 "Review the repository's code, then enable trust_remote_code "
                 "explicitly.",
+            )
+        nodes = self.node_count
+        heads = self.model.attention_heads
+        experts = self.model.routed_experts
+        if self.settings.parallelism == "tensor":
+            kv_heads = self.model.kv_heads or heads
+            # vLLM refuses these head splits only at load, after the old model
+            # stopped; KV heads may also be replicated across ranks.
+            if (
+                heads
+                and kv_heads
+                and (heads % nodes or (kv_heads % nodes and nodes % kv_heads))
+            ):
+                raise RecipeError(
+                    "invalid_placement",
+                    f"The model's {heads} attention heads ({kv_heads} KV) do not "
+                    f"split across {nodes} tensor-parallel nodes.",
+                    "Choose a node count that divides the attention heads, or use "
+                    "expert parallelism for a mixture-of-experts model.",
+                )
+        elif nodes < 2:
+            raise RecipeError(
+                "invalid_placement",
+                "Expert parallelism needs at least two nodes.",
+                "Select more nodes, or use tensor parallelism on one node.",
+            )
+        elif experts is None:
+            raise RecipeError(
+                "invalid_setting",
+                "Expert parallelism needs a mixture-of-experts model whose "
+                "config.json names its routed experts.",
+                "Inspect the model link again (gated models need HF_TOKEN), or use "
+                "tensor parallelism.",
+            )
+        elif experts % nodes:
+            # vLLM would run an uneven split, but every step then waits for the
+            # rank that holds the most experts.
+            raise RecipeError(
+                "invalid_placement",
+                f"The model's {experts} routed experts do not divide across "
+                f"{nodes} expert-parallel nodes.",
+                "Choose a node count that divides the routed experts.",
             )
 
     @property
