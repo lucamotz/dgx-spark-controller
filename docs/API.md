@@ -487,11 +487,24 @@ All setup routes work in setup mode. None of them changes anything on a node.
   `license`, `architectures`, `max_position_embeddings`, `quantization`,
   `parameter_count`, `weight_format`, `weight_files`, `weight_bytes`,
   `warnings`, `requires_remote_code`, `routed_experts`, `attention_heads`,
-  `kv_heads`, `engram_layers`), `fit` (one estimate per node count up to
-  `min(configured nodes, 4)`) and `suggested` (`served_alias`, `display_name`
-  and `settings`). `suggested.settings` holds every recipe setting with the
-  default `POST /api/v1/recipes` applies when the placement is every configured
-  node; the UI prefills its form with it.
+  `kv_heads`, `engram_layers`, `routed_expert_bytes`, `engram_table_bytes`),
+  `fit` and `suggested` (`served_alias`, `display_name` and `settings`).
+  `suggested.settings` holds every recipe setting with the default
+  `POST /api/v1/recipes` applies when the placement is every configured node;
+  the UI prefills its form with it.
+
+  `fit` has estimates for each node count up to `min(configured nodes, 8)`:
+  `placement` `tensor` from one node, `expert` from two nodes for a model with
+  routed experts, and, for a model with Engram layers, each again with
+  `engram_on_disk: true`, which needs a runtime with the `engram-disk-offload`
+  feature. Those estimates use `routed_expert_bytes` and `engram_table_bytes`,
+  which the inspection reads from the safetensors shard headers only for such
+  a model; when the headers cannot be read, both stay `null` and a warning
+  says why. Each estimate has `node_count`, `placement`, `engram_on_disk`,
+  `weights_per_node_bytes`, `usable_per_node_bytes`, `headroom_per_node_bytes`,
+  `required_headroom_bytes`, `fits` and `message`; `weights_per_node_bytes`
+  and `headroom_per_node_bytes` are `null`, and `fits` is `false`, when a size
+  the estimate needs is unknown.
 - `GET /api/v1/catalog/vllm-releases` lists recent stable vLLM releases
   (`tag`, `version`, `published_at`, `prerelease`, `html_url`,
   `aarch64_wheels`). `?prereleases=1` includes release candidates.

@@ -1,25 +1,34 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Bounded, allowlisted HTTPS JSON fetches for the read-only catalog.
+"""Bounded, allowlisted HTTPS fetches for the read-only catalog.
 
 Safety boundary: this is the only catalog module that opens a network
-connection, and it only performs ``GET`` requests that return JSON.
+connection. It performs only ``GET`` requests: ``get_json`` for JSON
+documents, and ``get_hf_file_prefix`` for the first bytes of a Hugging Face
+file, which the catalog uses to read safetensors headers.
 
-* The URL must be ``https`` on a host in ``ALLOWED_HOSTS`` with no userinfo
-  and no explicit port. The same check runs on every redirect target before
-  it is followed (at most ``MAX_REDIRECTS`` hops) and on the final URL.
+* A ``get_json`` URL must be ``https`` on a host in ``ALLOWED_HOSTS`` with no
+  userinfo and no explicit port. The same check runs on every redirect target
+  before it is followed (at most ``MAX_REDIRECTS`` hops) and on the final URL.
 * Redirect decision: Hugging Face answers ``/{repo}/resolve/{sha}/config.json``
   with a *relative* 307 to ``/api/resolve-cache/...`` on ``huggingface.co``
   (verified 2026-10-10), and a model API request with non-canonical repo case
   307s to the canonical path on the same host. Those same-host redirects are
   followed. CDN hosts (``cdn-lfs*.hf.co``, ``*.hf.co``,
-  ``cas-bridge.xethub.hf.co``) are deliberately not allowlisted: they serve
-  LFS/Xet blobs such as weight shards, which the catalog never downloads. A
-  config file stored in LFS therefore fails closed with ``host_not_allowed``
-  instead of widening the allowlist.
+  ``cas-bridge.xethub.hf.co``) are not in ``ALLOWED_HOSTS``, so a config file
+  stored in LFS fails closed with ``host_not_allowed``.
+* ``get_hf_file_prefix`` is the one exception: its URL must be on
+  ``huggingface.co``, and the Hub answers a weight file's resolve URL with a
+  302 to its CDN (``https://us.aws.cdn.hf.co/xet-bridge-us/...?<signed>``,
+  seen 2026-12-19). Only for this function, redirects and the final URL may
+  also be an HTTPS subdomain of ``hf.co``, with the same no-userinfo,
+  no-port rule. It sends ``Range: bytes=0-{length - 1}``, accepts a 206 for
+  exactly that range or a 200, and reads exactly ``length`` bytes, at most
+  ``MAX_PREFIX_BYTES``, so a weight file is never downloaded.
 * ``Authorization`` is forwarded on a redirect only when the target host equals
-  the current host, so a Hugging Face token never reaches GitHub or Docker Hub.
+  the current host, so a Hugging Face token never reaches the Hub's CDN,
+  GitHub or Docker Hub.
 * At most ``max_bytes`` of body are read; more is ``response_too_large``.
   ``Accept-Encoding: identity`` is sent so no compressed body is expanded.
 * Header values (tokens) never appear in an error message or exception chain.
@@ -43,19 +52,22 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections import OrderedDict
-from collections.abc import Callable, Hashable, Mapping
+from collections.abc import Callable, Hashable, Iterator, Mapping
 from http.client import HTTPMessage
 from typing import Any, TypeGuard, TypeVar
 
 USER_AGENT = "dgx-spark-controller/0.2"
 MAX_JSON_DEPTH = 64
 ALLOWED_HOSTS = frozenset({"huggingface.co", "api.github.com", "hub.docker.com"})
+HF_HOST = "huggingface.co"
 DEFAULT_TIMEOUT_SECONDS = 10.0
 DEFAULT_MAX_BYTES = 8 * 1024 * 1024
+MAX_PREFIX_BYTES = 16 * 1024 * 1024 + 8
 MAX_REDIRECTS = 5
 MAX_URL_LENGTH = 2048
 
 _HEADER_NAME_RE = re.compile(r"^[A-Za-z0-9-]{1,64}$")
+_HF_FILE_HOST_RE = re.compile(r"^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+hf\.co$")
 _UPSTREAM_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
 _MAX_HEADER_VALUE_LENGTH = 8192
 _TOO_LARGE_REMEDIATION = (
@@ -99,23 +111,33 @@ def _host_not_allowed(message: str) -> CatalogError:
         "host_not_allowed",
         message,
         "The catalog only contacts huggingface.co, api.github.com and "
-        "hub.docker.com over HTTPS.",
+        "hub.docker.com over HTTPS, and Hugging Face's hf.co file hosts for "
+        "safetensors headers.",
     )
 
 
-def check_url(url: Any) -> urllib.parse.SplitResult:
+def is_hf_file_host(host: str) -> bool:
+    """Whether ``host`` may serve a Hugging Face file: the Hub or an hf.co CDN."""
+    return host == HF_HOST or _HF_FILE_HOST_RE.fullmatch(host) is not None
+
+
+def check_url(
+    url: Any, allowed: Callable[[str], bool] = ALLOWED_HOSTS.__contains__
+) -> urllib.parse.SplitResult:
     """Validate that ``url`` is an allowlisted HTTPS URL.
 
     Args:
         url: Candidate URL; any type is accepted and checked.
+        allowed: Host predicate; ``is_hf_file_host`` only for
+            ``get_hf_file_prefix``.
 
     Returns:
         The split URL.
 
     Raises:
         CatalogError: ``host_not_allowed`` for a malformed URL, a non-https
-            scheme, credentials, an explicit port, or a host outside
-            ``ALLOWED_HOSTS``.
+            scheme, credentials, an explicit port, or a host ``allowed``
+            refuses.
 
     """
     if not isinstance(url, str) or not url or len(url) > MAX_URL_LENGTH:
@@ -132,7 +154,7 @@ def check_url(url: Any) -> urllib.parse.SplitResult:
             "Catalog URLs must not contain credentials or an explicit port."
         )
     host = parts.hostname
-    if host is None or parts.netloc.lower() != host or host not in ALLOWED_HOSTS:
+    if host is None or parts.netloc.lower() != host or not allowed(host):
         raise _host_not_allowed("Catalog URL host is not allowlisted.")
     return parts
 
@@ -142,6 +164,11 @@ class AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
 
     max_redirections = MAX_REDIRECTS
     max_repeats = 2
+
+    def __init__(
+        self, allowed: Callable[[str], bool] = ALLOWED_HOSTS.__contains__
+    ) -> None:
+        self._allowed = allowed
 
     def redirect_request(
         self,
@@ -159,7 +186,7 @@ class AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
 
         """
         try:
-            target = check_url(newurl)
+            target = check_url(newurl, self._allowed)
         except CatalogError:
             fp.close()
             raise
@@ -173,12 +200,14 @@ class AllowlistRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def build_opener(
     https_handler: urllib.request.BaseHandler | None = None,
+    allowed: Callable[[str], bool] = ALLOWED_HOSTS.__contains__,
 ) -> urllib.request.OpenerDirector:
     """Build an HTTPS-only opener with the allowlisting redirect handler.
 
     Args:
         https_handler: Replacement for the TLS socket layer, used by offline
             tests that need the real redirect and error processing.
+        allowed: Host predicate for redirect targets, as for ``check_url``.
 
     Returns:
         An opener without plain-HTTP, FTP, file or data handlers.
@@ -192,7 +221,7 @@ def build_opener(
         urllib.request.ProxyHandler(),
         https,
         urllib.request.HTTPDefaultErrorHandler(),
-        AllowlistRedirectHandler(),
+        AllowlistRedirectHandler(allowed),
         urllib.request.HTTPErrorProcessor(),
     )
     for handler in handlers:
@@ -354,16 +383,11 @@ def _open(
         raise _unavailable(host, "could not be reached.") from None
 
 
-def _read_body(response: Any, url: str, host: str, max_bytes: int) -> Any:
+@contextlib.contextmanager
+def _reading(response: Any, host: str) -> Iterator[None]:
+    """Map a failure while reading ``response`` to ``CatalogError``; close it."""
     try:
-        status = getattr(response, "status", None)
-        if status != 200:
-            raise _unavailable(host, f"returned unexpected HTTP status {status}.")
-        check_url(response.geturl() if hasattr(response, "geturl") else url)
-        declared = _header(getattr(response, "headers", None), "Content-Length")
-        if declared and declared.isdigit() and int(declared) > max_bytes:
-            raise _too_large(host, max_bytes)
-        return response.read(max_bytes + 1)
+        yield
     except CatalogError:
         raise
     except TimeoutError:
@@ -373,6 +397,18 @@ def _read_body(response: Any, url: str, host: str, max_bytes: int) -> Any:
     finally:
         with contextlib.suppress(Exception):
             response.close()
+
+
+def _read_body(response: Any, url: str, host: str, max_bytes: int) -> Any:
+    with _reading(response, host):
+        status = getattr(response, "status", None)
+        if status != 200:
+            raise _unavailable(host, f"returned unexpected HTTP status {status}.")
+        check_url(response.geturl() if hasattr(response, "geturl") else url)
+        declared = _header(getattr(response, "headers", None), "Content-Length")
+        if declared and declared.isdigit() and int(declared) > max_bytes:
+            raise _too_large(host, max_bytes)
+        return response.read(max_bytes + 1)
 
 
 def get_json(
@@ -426,6 +462,65 @@ def get_json(
     if _nesting_depth(value) > MAX_JSON_DEPTH:
         raise _unavailable(host, "returned JSON nested too deeply.")
     return value
+
+
+def get_hf_file_prefix(
+    url: str,
+    length: int,
+    *,
+    timeout: float = DEFAULT_TIMEOUT_SECONDS,
+    headers: Mapping[str, str] | None = None,
+    opener: Any = None,
+) -> bytes:
+    """GET the first ``length`` bytes of a file served by Hugging Face.
+
+    Args:
+        url: Absolute ``https`` URL on ``huggingface.co``; redirects may lead
+            to an HTTPS subdomain of ``hf.co``.
+        length: Bytes to read, 1 to ``MAX_PREFIX_BYTES``.
+        timeout: Socket timeout in seconds (0 < timeout <= 300).
+        headers: Extra request headers, e.g. ``Authorization``, which is
+            dropped when a redirect leaves the host.
+        opener: Object with ``open(request, timeout=...)``, injected by tests.
+            Defaults to ``build_opener(allowed=is_hf_file_host)``.
+
+    Returns:
+        Exactly ``length`` bytes from the start of the file.
+
+    Raises:
+        CatalogError: ``host_not_allowed``, ``invalid_request``,
+            ``upstream_unauthorized``, ``not_found``,
+            ``upstream_rate_limited`` or ``upstream_unavailable``, including
+            for a file shorter than ``length`` or a response for another
+            range.
+        ValueError: If ``timeout`` or ``length`` is out of range.
+
+    """
+    if not is_number(timeout) or not 0 < timeout <= 300:
+        raise ValueError("timeout must be between 0 and 300 seconds")
+    if not is_int(length) or not 1 <= length <= MAX_PREFIX_BYTES:
+        raise ValueError(f"length must be from 1 to {MAX_PREFIX_BYTES}")
+    if check_url(url).hostname != HF_HOST:
+        raise _host_not_allowed("File prefixes are read only from huggingface.co.")
+    request = _request(url, headers)
+    request.add_header("Accept", "*/*")
+    request.add_header("Range", f"bytes=0-{length - 1}")
+    active = opener if opener is not None else build_opener(allowed=is_hf_file_host)
+    # The failing response may come from the CDN, so errors name the service.
+    service = "Hugging Face"
+    response = _open(active, request, service, timeout)
+    with _reading(response, service):
+        check_url(response.geturl(), is_hf_file_host)
+        status = response.status
+        content_range = _header(response.headers, "Content-Range") or ""
+        if status != 200 and not (
+            status == 206 and content_range.startswith(f"bytes 0-{length - 1}/")
+        ):
+            raise _unavailable(service, f"answered a byte range with HTTP {status}.")
+        body = response.read(length)
+    if len(body) != length:
+        raise _unavailable(service, "sent fewer bytes than requested.")
+    return bytes(body)
 
 
 def _nesting_depth(value: Any) -> int:

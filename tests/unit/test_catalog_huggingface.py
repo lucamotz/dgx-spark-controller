@@ -9,17 +9,27 @@ import json
 import re
 import unittest
 
-from catalog_fakes import JUNK, RouteGetJson, fixture
+from catalog_fakes import (
+    JUNK,
+    RouteGetJson,
+    RoutePrefix,
+    fixture,
+    safetensors_prefix,
+)
 
 from controller.catalog.http import CatalogError
 from controller.catalog.huggingface import (
     DGX_SPARK_MEMORY_BYTES,
     GIB,
+    MAX_HEADER_SHARDS,
+    SAFETENSORS_HEADER_MAX_BYTES,
     HFModelInfo,
     HFReference,
+    WeightFile,
     default_served_alias,
     estimate_fit,
     fetch_model_info,
+    fetch_tensor_split,
     parse_hf_link,
 )
 
@@ -30,6 +40,11 @@ QWEN_CONFIG = f"https://huggingface.co/Qwen/Qwen3-8B/resolve/{QWEN_SHA}/config.j
 QWEN_REVISION_API = (
     "https://huggingface.co/api/models/Qwen/Qwen3-8B/revision/{}?blobs=true"
 )
+MOE_SHA = "0123456789abcdef0123456789abcdef01234567"
+MOE_ROOT = f"https://huggingface.co/Org/MoE/resolve/{MOE_SHA}"
+# One shard larger than the header cap, one smaller.
+MOE_SHARD_BYTES = (64 * 1024**2, 1_000_000)
+MOE_SHARDS = [f"{MOE_ROOT}/model-0000{index}-of-00002.safetensors" for index in (1, 2)]
 
 
 def _model_routes(model_fixture, config_fixture=None):
@@ -47,6 +62,33 @@ def _qwen_hub(**overrides):
     routes = _model_routes("hf_model_qwen3_8b.json", "hf_config_qwen3_8b.json")
     routes.update(overrides)
     return RouteGetJson(routes)
+
+
+def _moe_hub():
+    """Two shards of a model whose config names routed experts and Engram layers."""
+    model = {
+        "id": "Org/MoE",
+        "sha": MOE_SHA,
+        "siblings": [
+            {"rfilename": "config.json", "size": 512},
+            {"rfilename": "model.safetensors.index.json", "size": 4096},
+            *(
+                {"rfilename": url.rsplit("/", 1)[1], "size": size}
+                for url, size in zip(MOE_SHARDS, MOE_SHARD_BYTES, strict=True)
+            ),
+        ],
+    }
+    config = {"num_experts": 8, "engram_layer_ids": [1]}
+    return RouteGetJson(
+        {
+            "https://huggingface.co/api/models/Org/MoE?blobs=true": model,
+            f"{MOE_ROOT}/config.json": config,
+        }
+    )
+
+
+def _raw_prefix(header: bytes) -> bytes:
+    return len(header).to_bytes(8, "little") + header
 
 
 def _info(**changes):
@@ -839,10 +881,215 @@ class FetchModelInfoTests(unittest.TestCase):
         return 1
 
 
+class TensorSplitTests(unittest.TestCase):
+    def _split(self, first_shard, second_shard=None):
+        if second_shard is None:
+            second_shard = safetensors_prefix(
+                {
+                    "layers.2.ffn.experts.1.w2.weight": 1_000,
+                    "layers.2.engram.embed.weight": 2_000,
+                }
+            )
+        prefix = RoutePrefix({MOE_SHARDS[0]: first_shard, MOE_SHARDS[1]: second_shard})
+        info = fetch_model_info(HFReference("Org/MoE", None), get_json=_moe_hub())
+        return lambda: fetch_tensor_split(info, token=SECRET, get_prefix=prefix), prefix
+
+    def test_routed_experts_and_engram_tables_come_from_the_shard_headers(self):
+        split, prefix = self._split(
+            safetensors_prefix(
+                {
+                    # DeepSeek V4.1: Engram embedding tables, but not q/k/wkv.
+                    "layers.1.ffn.experts.0.w1.weight": 1,
+                    "layers.1.ffn.shared_experts.w1.weight": 1_000,
+                    "layers.1.engram.embed.weight": 100_000,
+                    "layers.1.engram.embed.scale": 200_000,
+                    "layers.1.engram.q_weight": 1_000,
+                    "layers.1.engram.wkv.weight": 1_000,
+                    # gpt-oss, Qwen3 MoE, Mixtral and Llama 4 routed experts.
+                    "model.layers.0.mlp.experts.gate_up_proj_blocks": 2,
+                    "model.layers.0.mlp.router.weight": 1_000,
+                    "model.layers.1.mlp.experts.7.down_proj.weight": 4,
+                    "model.layers.1.mlp.shared_expert.up_proj.weight": 1_000,
+                    "model.layers.2.block_sparse_moe.experts.3.w2.weight": 8,
+                    "model.layers.2.block_sparse_moe.gate.weight": 1_000,
+                    "language_model.model.layers.0.feed_forward.experts.down_proj": 16,
+                    "language_model.model.layers.0.feed_forward.shared_expert."
+                    "down_proj.weight": 1_000,
+                }
+            )
+        )
+        data = split().to_dict()
+        self.assertEqual(
+            (1_031, 302_000),
+            (data["routed_expert_bytes"], data["engram_table_bytes"]),
+        )
+        self.assertEqual(
+            {(url, f"Bearer {SECRET}") for url in MOE_SHARDS},
+            {(url, headers.get("Authorization")) for url, _, headers in prefix.calls},
+        )
+        # The length field, then exactly the header.
+        header_length = int.from_bytes(prefix.files[MOE_SHARDS[0]][:8], "little")
+        self.assertEqual(
+            [8, 8 + header_length],
+            [length for url, length, _ in prefix.calls if url == MOE_SHARDS[0]],
+        )
+
+    def test_a_dense_model_needs_no_headers(self):
+        info = fetch_model_info(
+            HFReference("Qwen/Qwen3-8B", None), get_json=_qwen_hub()
+        )
+        self.assertIs(info, fetch_tensor_split(info, get_prefix=RoutePrefix({})))
+
+    def test_unreadable_or_unmatched_headers_fail_closed(self):
+        data_bytes = MOE_SHARD_BYTES[0] - 8 - 200
+
+        def header(offsets):
+            raw = json.dumps({"x.experts.0": {"data_offsets": offsets}}).encode()
+            return _raw_prefix(raw.ljust(200))
+
+        # Shard index and its first bytes.
+        cases = {
+            "length above the cap": (
+                0,
+                (SAFETENSORS_HEADER_MAX_BYTES + 1).to_bytes(8, "little"),
+            ),
+            "length beyond the shard": (
+                1,
+                (MOE_SHARD_BYTES[1] - 7).to_bytes(8, "little"),
+            ),
+            "empty header": (0, (0).to_bytes(8, "little")),
+            "not JSON": (0, _raw_prefix(b"\xff{not json")),
+            "not an object": (0, _raw_prefix(b"[1, 2]")),
+            "offsets missing": (0, _raw_prefix(b'{"x.experts.0": {}}')),
+            "negative offset": (0, header([-1, 10])),
+            "reversed offsets": (0, header([10, 5])),
+            "float offset": (0, header([0, 10.0])),
+            "boolean offset": (0, header([False, True])),
+            "three offsets": (0, header([0, 1, 2])),
+            "offset beyond the data": (0, header([0, data_bytes + 1])),
+            "tensors larger than the data": (
+                0,
+                _raw_prefix(
+                    json.dumps(
+                        {
+                            name: {"data_offsets": [0, data_bytes]}
+                            for name in ("a.experts.0", "b.experts.0")
+                        }
+                    )
+                    .encode()
+                    .ljust(200)
+                ),
+            ),
+            "transport failure": (
+                0,
+                CatalogError("upstream_rate_limited", "slow down"),
+            ),
+        }
+        valid = safetensors_prefix(
+            {
+                "layers.1.ffn.experts.0.w1.weight": 10,
+                "layers.1.engram.embed.weight": 10,
+            }
+        )
+        for label, (index, value) in cases.items():
+            shards = [valid, valid]
+            shards[index] = value
+            split, prefix = self._split(*shards)
+            with self.subTest(label), self.assertRaises(CatalogError) as context:
+                split()
+            if label.startswith(("length", "empty")):
+                self.assertEqual(
+                    [8],
+                    [
+                        length
+                        for url, length, _ in prefix.calls
+                        if url == MOE_SHARDS[index]
+                    ],
+                )
+            if label == "transport failure":
+                self.assertEqual("upstream_rate_limited", context.exception.code)
+        info = _info(
+            routed_experts=8,
+            weight_files=tuple(
+                WeightFile(f"model-{index}.safetensors", 100)
+                for index in range(MAX_HEADER_SHARDS + 1)
+            ),
+        )
+        prefix = RoutePrefix({})
+        with self.assertRaises(CatalogError):
+            fetch_tensor_split(info, get_prefix=prefix)
+        self.assertEqual([], prefix.calls)
+
+    def test_expert_or_engram_names_the_patterns_miss_fail_closed(self):
+        # The config names routed experts and Engram layers, so a fused
+        # GraniteMoE-style layout or missing tables must not read as zero bytes.
+        for tensors in (
+            {
+                "model.layers.0.block_sparse_moe.input_linear.weight": 10,
+                "layers.1.engram.embed.weight": 10,
+            },
+            {"layers.1.ffn.experts.0.w1.weight": 10},
+        ):
+            split, _ = self._split(
+                safetensors_prefix(tensors),
+                safetensors_prefix({"model.norm.weight": 64}),
+            )
+            with self.subTest(tensors=tensors), self.assertRaises(CatalogError):
+                split()
+
+
 class EstimateFitTests(unittest.TestCase):
     def setUp(self):
         self.usable = int(DGX_SPARK_MEMORY_BYTES * 0.85)
         self.required = max(4 * GIB, -(-self.usable * 5 // 100))
+        self.moe = _info(
+            weight_bytes=250 * GIB,
+            routed_expert_bytes=160 * GIB + 1,
+            engram_table_bytes=60 * GIB,
+        )
+
+    def test_expert_placement_replicates_all_but_the_routed_experts(self):
+        resident = estimate_fit(self.moe, 4, "expert")
+        # 90 GiB less a byte replicated, including the Engram tables, plus a
+        # quarter of the routed experts rounded up, 40 GiB and a byte.
+        self.assertEqual(130 * GIB, resident.weights_per_node_bytes)
+        self.assertFalse(resident.fits)
+        on_disk = estimate_fit(self.moe, 4, "expert", True)
+        self.assertEqual(70 * GIB, on_disk.weights_per_node_bytes)
+        self.assertTrue(on_disk.fits)
+        self.assertIn(
+            "Fits on 4 nodes (expert parallelism, Engram tables on disk)",
+            on_disk.message,
+        )
+        self.assertEqual(
+            ("expert", True),
+            (on_disk.to_dict()["placement"], on_disk.to_dict()["engram_on_disk"]),
+        )
+
+    def test_tensor_placement_splits_the_resident_weights_evenly(self):
+        self.assertEqual(125 * GIB, estimate_fit(self.moe, 2).weights_per_node_bytes)
+        on_disk = estimate_fit(self.moe, 2, "tensor", True)
+        self.assertEqual(95 * GIB, on_disk.weights_per_node_bytes)
+        self.assertTrue(on_disk.fits)
+        self.assertIn("(tensor parallelism, Engram tables on disk)", on_disk.message)
+
+    def test_unknown_tensor_split_cannot_be_estimated(self):
+        info = _info(weight_bytes=250 * GIB)
+        for placement, on_disk in (
+            ("expert", False),
+            ("expert", True),
+            ("tensor", True),
+        ):
+            with self.subTest(placement=placement, on_disk=on_disk):
+                fit = estimate_fit(info, 4, placement, on_disk)
+                self.assertEqual(
+                    (None, None, False),
+                    (fit.weights_per_node_bytes, fit.headroom_per_node_bytes, fit.fits),
+                )
+                self.assertIn("cannot be estimated", fit.message)
+        self.assertEqual(
+            -(-250 * GIB // 4), estimate_fit(info, 4).weights_per_node_bytes
+        )
 
     def test_single_node_boundary(self):
         exact = estimate_fit(_info(weight_bytes=self.usable - self.required), 1)
@@ -872,6 +1119,7 @@ class EstimateFitTests(unittest.TestCase):
             with self.subTest(weight_bytes=weight_bytes):
                 fit = estimate_fit(_info(weight_bytes=weight_bytes), 1)
                 self.assertFalse(fit.fits)
+                self.assertIsNone(fit.weights_per_node_bytes)
                 self.assertIn("unknown", fit.message)
         data = estimate_fit(_info(), 1).to_dict()
         self.assertEqual(json.loads(json.dumps(data)), data)
@@ -884,17 +1132,22 @@ class EstimateFitTests(unittest.TestCase):
                 "required_headroom_bytes",
                 "fits",
                 "message",
+                "placement",
+                "engram_on_disk",
             },
             set(data),
         )
 
-    def test_invalid_node_count(self):
-        for node_count in (0, -1, True, 65, "2", 1.0):
+    def test_invalid_node_count_or_placement(self):
+        for node_count, placement in (
+            *((count, "tensor") for count in (0, -1, True, 65, "2", 1.0)),
+            (2, "pipeline"),
+        ):
             with (
-                self.subTest(node_count=node_count),
+                self.subTest(node_count=node_count, placement=placement),
                 self.assertRaises(CatalogError) as context,
             ):
-                estimate_fit(_info(), node_count)  # type: ignore[arg-type]
+                estimate_fit(_info(), node_count, placement)  # type: ignore[arg-type]
             self.assertEqual("invalid_fit_parameters", context.exception.code)
 
 

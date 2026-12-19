@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { deleteConfirmation, hasNodeFiles, nodeProgressMarkup, runtimeBody } from "../../controller/webui/ui-recipes.js";
+import { deleteConfirmation, fitRows, hasNodeFiles, nodeProgressMarkup, runtimeBody } from "../../controller/webui/ui-recipes.js";
 import { GIB, countMatches } from "./helpers.mjs";
 
 test("a preparing recipe shows one progress bar per node", () => {
@@ -45,4 +45,16 @@ test("a draft names a local image by id only, never with a release", () => {
   const form = { release_tag: "v0.35.0", cuda_variant: "cu129", local_image: "" };
   assert.deepEqual(runtimeBody(form), { release_tag: "v0.35.0", cuda_variant: "cu129" });
   assert.deepEqual(runtimeBody({ ...form, local_image: "vllm-v0.35.0-engram-disk" }), { local_image: "vllm-v0.35.0-engram-disk" });
+});
+
+test("a fit row names its placement and shows no size it could not estimate", () => {
+  const markup = fitRows([
+    { node_count: 6, placement: "expert", engram_on_disk: true, weights_per_node_bytes: 57 * GIB, fits: true },
+    { node_count: 6, placement: "expert", engram_on_disk: false, weights_per_node_bytes: null, fits: false },
+  ]);
+  assert.match(markup, /expert parallelism, Engram tables on disk/);
+  assert.match(markup, /data-fits="unknown">[\s\S]*cannot be estimated/);
+  assert.equal(countMatches(markup, /weights per node/g), 1);
+  assert.equal(countMatches(markup, /fits</g), 1);
+  assert.match(markup, /engram-disk-offload/);
 });

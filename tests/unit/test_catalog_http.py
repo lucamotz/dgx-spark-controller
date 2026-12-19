@@ -11,6 +11,7 @@ import urllib.error
 import urllib.request
 import urllib.response
 from concurrent.futures import ThreadPoolExecutor
+from unittest.mock import patch
 
 from controller.catalog import http as catalog_http
 from controller.catalog.http import (
@@ -22,11 +23,17 @@ from controller.catalog.http import (
     bearer_header,
     build_opener,
     check_url,
+    get_hf_file_prefix,
     get_json,
 )
 
 SECRET = "hf_TOPSECRETtokenValue123"
 HF_URL = "https://huggingface.co/api/models/Qwen/Qwen3-8B?blobs=true"
+FILE_URL = (
+    "https://huggingface.co/Org/MoE/resolve/0123456789abcdef0123456789abcdef01234567"
+    "/model-00001-of-00002.safetensors"
+)
+CDN_URL = "https://us.aws.cdn.hf.co/xet-bridge-us/abc/def?X-Amz-Signature=sig"
 
 
 def _headers(values=None):
@@ -398,6 +405,7 @@ class RedirectTests(unittest.TestCase):
     def test_redirect_to_unlisted_or_insecure_target_is_refused_before_request(self):
         for location in (
             "https://cdn-lfs.hf.co/repos/x/config.json",
+            CDN_URL,
             "https://evil.example/steal",
             "http://huggingface.co/api/models/x/y",
             "https://huggingface.co:8443/x",
@@ -468,6 +476,131 @@ class RedirectTests(unittest.TestCase):
                 for handler in opener.handlers
             )
         )
+
+
+class HFFilePrefixTests(unittest.TestCase):
+    def test_reads_exactly_the_requested_prefix(self):
+        for status, headers in (
+            (206, {"Content-Range": "bytes 0-7/5000"}),
+            # A server that ignores Range sends the whole file from byte 0.
+            (200, {"Content-Length": "5000"}),
+        ):
+            with self.subTest(status=status):
+                response = FakeResponse(
+                    b"12345678" + b"x" * 64, status=status, headers=headers, url=CDN_URL
+                )
+                opener = FakeOpener(response)
+                self.assertEqual(
+                    b"12345678", get_hf_file_prefix(FILE_URL, 8, opener=opener)
+                )
+                self.assertEqual([8], response.read_sizes)
+                self.assertTrue(response.closed)
+                request = opener.requests[0][0]
+                self.assertEqual("bytes=0-7", request.get_header("Range"))
+                self.assertEqual("identity", request.get_header("Accept-encoding"))
+
+    def test_another_range_a_short_body_or_another_host_fails_closed(self):
+        cases = {
+            "other range": (206, {"Content-Range": "bytes 8-15/5000"}, b"12345678"),
+            "no range": (206, {}, b"12345678"),
+            "short file": (206, {"Content-Range": "bytes 0-7/5"}, b"12345"),
+            "short body": (200, {}, b"12345"),
+            "no content": (204, {}, b""),
+        }
+        for label, (status, headers, body) in cases.items():
+            with self.subTest(label), self.assertRaises(CatalogError) as context:
+                get_hf_file_prefix(
+                    FILE_URL,
+                    8,
+                    opener=FakeOpener(
+                        FakeResponse(body, status=status, headers=headers, url=CDN_URL)
+                    ),
+                )
+            self.assertEqual("upstream_unavailable", context.exception.code)
+        with self.assertRaises(CatalogError) as context:
+            get_hf_file_prefix(
+                FILE_URL,
+                8,
+                opener=FakeOpener(
+                    FakeResponse(b"12345678", url="https://evil.example/x")
+                ),
+            )
+        self.assertEqual("host_not_allowed", context.exception.code)
+
+    def test_only_huggingface_co_urls_are_requested(self):
+        for url in (
+            CDN_URL,
+            "https://api.github.com/repos/x",
+            "https://hub.docker.com/v2/x",
+            "http://huggingface.co/x",
+        ):
+            opener = FakeOpener(FakeResponse(b"12345678"))
+            with self.subTest(url=url), self.assertRaises(CatalogError) as context:
+                get_hf_file_prefix(url, 8, opener=opener)
+            self.assertEqual("host_not_allowed", context.exception.code)
+            self.assertEqual([], opener.requests)
+
+    def test_argument_validation(self):
+        for length, timeout in (
+            (0, 1),
+            (catalog_http.MAX_PREFIX_BYTES + 1, 1),
+            (True, 1),
+            (8, 0),
+        ):
+            with (
+                self.subTest(length=length, timeout=timeout),
+                self.assertRaises(ValueError),
+            ):
+                get_hf_file_prefix(
+                    FILE_URL,
+                    length,
+                    timeout=timeout,
+                    opener=FakeOpener(FakeResponse()),
+                )
+
+
+class HFFilePrefixRedirectTests(unittest.TestCase):
+    """The default opener, with only the TLS socket layer replaced."""
+
+    def _fetch(self, handler):
+        with patch("urllib.request.HTTPSHandler", return_value=handler):
+            return get_hf_file_prefix(
+                FILE_URL, 8, headers={"Authorization": f"Bearer {SECRET}"}
+            )
+
+    def test_redirect_to_the_hf_cdn_keeps_the_range_and_drops_authorization(self):
+        handler = FakeHTTPSHandler(
+            {
+                FILE_URL: (302, {"Location": CDN_URL}, b""),
+                CDN_URL: (206, {"Content-Range": "bytes 0-7/5000"}, b"12345678"),
+            }
+        )
+        self.assertEqual(b"12345678", self._fetch(handler))
+        (first_url, first), (second_url, second) = handler.requests
+        self.assertEqual((FILE_URL, CDN_URL), (first_url, second_url))
+        self.assertEqual(f"Bearer {SECRET}", first.get("Authorization"))
+        self.assertNotIn("Authorization", second)
+        self.assertEqual(("bytes=0-7", "bytes=0-7"), (first["Range"], second["Range"]))
+
+    def test_redirect_outside_hf_file_hosts_is_refused_before_request(self):
+        for location in (
+            "https://evil.example/x",
+            "https://hf.co.evil.example/x",
+            "https://hf.co/x",
+            "https://api.github.com/repos/x",
+            "http://us.aws.cdn.hf.co/x",
+            "https://us.aws.cdn.hf.co:8443/x",
+            "https://user@cdn-lfs.hf.co/x",
+            "https://cdn_lfs.hf.co/x",
+        ):
+            handler = FakeHTTPSHandler({FILE_URL: (302, {"Location": location}, b"")})
+            with (
+                self.subTest(location=location),
+                self.assertRaises(CatalogError) as context,
+            ):
+                self._fetch(handler)
+            self.assertEqual("host_not_allowed", context.exception.code)
+            self.assertEqual([FILE_URL], [url for url, _ in handler.requests])
 
 
 class FakeClock:

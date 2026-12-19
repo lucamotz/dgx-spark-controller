@@ -512,6 +512,7 @@ h3 { margin-bottom: 6px; font-size: 15px; line-height: 1.25; }
 .recipe-fit { display: grid; gap: 6px; margin-top: 14px; }
 .recipe-fit-row { display: flex; gap: 14px; padding: 8px 11px; border-radius: var(--radius-small); background: var(--moss-soft); color: var(--moss-dark); font-size: 12px; }
 .recipe-fit-row[data-fits="false"] { background: var(--red-soft); color: var(--red-ink); }
+.recipe-fit-row[data-fits="unknown"] { background: var(--canvas-deep); color: var(--ink-soft); }
 .recipe-form { display: grid; gap: 14px; margin-top: 14px; }
 .recipe-toggles { display: flex; flex-wrap: wrap; gap: 18px; color: var(--ink-soft); font-size: 12px; }
 .recipe-toggles input { accent-color: var(--moss); }

@@ -88,7 +88,9 @@ of a generated profile is its provenance, for example
 
 - A link field and **Inspect** show the resolved revision, weight size and
   format, quantization, parameters, maximum context, architecture, license,
-  a gated badge, upstream warnings, and fit rows for one to four nodes.
+  a gated badge, upstream warnings, and fit rows up to the configured nodes
+  (at most eight) for each placement, Engram variant included, or *cannot be
+  estimated* when a size is unknown.
 - The form offers the release list (stable releases, with retry on error), a
   CUDA build (`default`, `cu129`), served model name, recipe name, node
   checkboxes with a head-node choice for multi-node placements, the bounded

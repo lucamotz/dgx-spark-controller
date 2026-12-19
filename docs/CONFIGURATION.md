@@ -53,7 +53,7 @@ Examples are never loaded unless you pass them explicitly.
 | --- | --- | --- |
 | `DGX_CONTROLLER_HOME` | controller host | put config, data and logs below one directory |
 | `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, `XDG_STATE_HOME` | controller host (Linux) | standard base directories |
-| `HF_TOKEN` | controller host | optional; lets the catalog read `config.json` of gated or private models |
+| `HF_TOKEN` | controller host | optional; lets the catalog read `config.json` and safetensors headers of gated or private models |
 | `GITHUB_TOKEN` | controller host | optional; raises the GitHub API rate limit for the release list |
 | `DGX_CONTROLLER_EXIT_WITH_PARENT` | set by the launcher | the service exits when its launcher process disappears |
 

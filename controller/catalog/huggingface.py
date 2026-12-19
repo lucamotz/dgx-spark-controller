@@ -9,9 +9,13 @@ nothing from the link is ever used as a URL host, path traversal, shell word or
 flag. ``fetch_model_info`` then reads only two public documents from
 ``huggingface.co`` (the model API and ``config.json`` at the resolved commit),
 treats both as untrusted, and returns metadata pinned to the exact 40-hex
-commit the Hub resolved. A token, when supplied, is sent only as an
-``Authorization`` header to ``huggingface.co`` and never appears in a result,
-warning or error.
+commit the Hub resolved. For a model whose config names routed experts or
+Engram layers, ``fetch_tensor_split`` reads the JSON header of each of at most
+``MAX_HEADER_SHARDS`` safetensors shards at that commit through
+``http.get_hf_file_prefix``, which may follow the Hub's redirect to its hf.co
+CDN, and treats each header as untrusted. A token, when supplied, is sent only
+as an ``Authorization`` header to ``huggingface.co`` and never appears in a
+result, warning or error.
 
 The fit estimate is advisory arithmetic over weight bytes, not a
 qualification: KV-cache layout, activation peaks, CUDA graphs and the GB10
@@ -20,11 +24,13 @@ runtime are proven only by a live readiness check and canary.
 
 from __future__ import annotations
 
+import json
 import math
 import re
 import urllib.parse
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 from typing import Any
 
 from . import http
@@ -45,6 +51,9 @@ MAX_PARAMETER_COUNT = 10**15
 MAX_CONTEXT_LENGTH = 2**30
 MAX_CONFIG_COUNT = 2**16
 MAX_NODE_COUNT = 64
+SAFETENSORS_HEADER_MAX_BYTES = http.MAX_PREFIX_BYTES - 8
+HEADER_FETCH_WORKERS = 8
+MAX_HEADER_SHARDS = 256
 
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
@@ -56,6 +65,10 @@ _DTYPE_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
 _LICENSE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _PYTORCH_BIN_RE = re.compile(r"^pytorch_model(?:-\d{1,5}-of-\d{1,5})?\.bin$")
 _WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".bin", ".pth", ".pt")
+# Routed experts in DeepSeek, Kimi, Qwen MoE, Mixtral, gpt-oss and Llama 4
+# checkpoints; ``shared_experts`` and ``shared_expert`` stay replicated.
+_ROUTED_EXPERT_RE = re.compile(r"\.experts\.")
+_ENGRAM_TABLE_RE = re.compile(r"\.engram\.embed\.")
 _NON_MODEL_SECTIONS = {
     "datasets": "Dataset links are not models.",
     "spaces": "Space links are not models.",
@@ -126,7 +139,11 @@ class HFModelInfo:
     ``routed_experts``, ``attention_heads`` and ``kv_heads`` come from the
     text model's ``config.json`` and bound how many ranks can share the model.
     ``engram_layers`` counts the text model's ``engram_layer_ids``, the layers
-    with Engram embedding tables.
+    with Engram embedding tables. ``routed_expert_bytes`` and
+    ``engram_table_bytes`` sum the routed-expert and Engram embedding tensors
+    listed in the safetensors headers; they are ``None`` unless
+    ``fetch_tensor_split`` read them, which it does only for a model with
+    routed experts or Engram layers.
     """
 
     repo_id: str
@@ -154,6 +171,8 @@ class HFModelInfo:
     attention_heads: int | None = None
     kv_heads: int | None = None
     engram_layers: int | None = None
+    routed_expert_bytes: int | None = None
+    engram_table_bytes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
@@ -183,20 +202,28 @@ class HFModelInfo:
             "attention_heads": self.attention_heads,
             "kv_heads": self.kv_heads,
             "engram_layers": self.engram_layers,
+            "routed_expert_bytes": self.routed_expert_bytes,
+            "engram_table_bytes": self.engram_table_bytes,
         }
 
 
 @dataclass(frozen=True)
 class FitEstimate:
-    """Advisory per-node memory fit for an even tensor-parallel split."""
+    """Advisory per-node memory fit for one placement and node count.
+
+    ``weights_per_node_bytes`` and ``headroom_per_node_bytes`` are ``None``
+    when a size the placement needs is unknown.
+    """
 
     node_count: int
-    weights_per_node_bytes: int
+    weights_per_node_bytes: int | None
     usable_per_node_bytes: int
-    headroom_per_node_bytes: int
+    headroom_per_node_bytes: int | None
     fits: bool
     message: str
     required_headroom_bytes: int = 0
+    placement: str = "tensor"
+    engram_on_disk: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-serializable representation."""
@@ -208,6 +235,8 @@ class FitEstimate:
             "required_headroom_bytes": self.required_headroom_bytes,
             "fits": self.fits,
             "message": self.message,
+            "placement": self.placement,
+            "engram_on_disk": self.engram_on_disk,
         }
 
 
@@ -729,6 +758,17 @@ def _first_token(
     return None
 
 
+def _auth_headers(token: str | None) -> dict[str, str] | None:
+    if token is None:
+        return None
+    return http.bearer_header(token, service="Hugging Face", env_name="HF_TOKEN")
+
+
+def _resolve_url(repo_id: str, sha: str, name: str) -> str:
+    repo = urllib.parse.quote(repo_id, safe="/")
+    return f"{HF_API_ROOT}/{repo}/resolve/{sha}/{urllib.parse.quote(name)}"
+
+
 def _model_api_url(ref: HFReference) -> str:
     repo = "/".join(
         urllib.parse.quote(part, safe="") for part in ref.repo_id.split("/")
@@ -799,6 +839,66 @@ def _fetch_config(
     return raw_config
 
 
+def _header_split(header: bytes, data_bytes: int) -> tuple[int, int]:
+    """Routed-expert and Engram-table bytes listed in one safetensors header.
+
+    Args:
+        header: The untrusted JSON header.
+        data_bytes: Size of the shard's data section, which every tensor's
+            ``data_offsets`` must lie within.
+
+    Returns:
+        The routed-expert and Engram embedding tensor bytes.
+
+    Raises:
+        CatalogError: ``upstream_unavailable`` for a header that is not a JSON
+            object, a tensor without two integer offsets inside the data
+            section, or tensors that add up to more than it holds.
+
+    """
+    try:
+        tensors = json.loads(header)
+    except (ValueError, RecursionError):
+        raise _shape_error("a safetensors header is not JSON") from None
+    if not isinstance(tensors, dict):
+        raise _shape_error("a safetensors header is not an object")
+    routed = engram = total = 0
+    for name, entry in tensors.items():
+        if name == "__metadata__":
+            continue
+        offsets = entry.get("data_offsets") if isinstance(entry, dict) else None
+        if not (
+            isinstance(offsets, list)
+            and len(offsets) == 2
+            and all(http.is_int(offset) for offset in offsets)
+            and 0 <= offsets[0] <= offsets[1] <= data_bytes
+        ):
+            raise _shape_error("a safetensors header has invalid tensor offsets")
+        size = offsets[1] - offsets[0]
+        total += size
+        if _ENGRAM_TABLE_RE.search(name):
+            engram += size
+        elif _ROUTED_EXPERT_RE.search(name):
+            routed += size
+    if total > data_bytes:
+        raise _shape_error("a safetensors header lists more bytes than its shard")
+    return routed, engram
+
+
+def _shard_split(
+    get_prefix: Callable[..., bytes],
+    url: str,
+    size_bytes: int,
+    headers: dict[str, str] | None,
+) -> tuple[int, int]:
+    """Read one shard's header length, then its header, and split its bytes."""
+    length = int.from_bytes(get_prefix(url, 8, headers=headers), "little")
+    if not 2 <= length <= min(SAFETENSORS_HEADER_MAX_BYTES, size_bytes - 8):
+        raise _shape_error("a safetensors header length is implausible")
+    header = get_prefix(url, 8 + length, headers=headers)[8:]
+    return _header_split(header, size_bytes - 8 - length)
+
+
 def fetch_model_info(
     ref: HFReference,
     *,
@@ -830,11 +930,7 @@ def fetch_model_info(
             transport error from ``get_json``.
 
     """
-    headers = (
-        None
-        if token is None
-        else http.bearer_header(token, service="Hugging Face", env_name="HF_TOKEN")
-    )
+    headers = _auth_headers(token)
     try:
         data = get_json(
             _model_api_url(ref), headers=headers, max_bytes=MODEL_API_MAX_BYTES
@@ -875,8 +971,7 @@ def fetch_model_info(
 
     config: dict[str, Any] = {}
     if any(item.name == "config.json" for item in files):
-        quoted = urllib.parse.quote(repo_id, safe="/")
-        config_url = f"{HF_API_ROOT}/{quoted}/resolve/{sha}/config.json"
+        config_url = _resolve_url(repo_id, sha, "config.json")
         config = _fetch_config(get_json, config_url, headers, gated, warnings)
     elif weight_format != "gguf":
         warnings.append(
@@ -971,65 +1066,155 @@ def fetch_model_info(
     )
 
 
-# Fit estimate --------------------------------------------------------------
+def fetch_tensor_split(
+    info: HFModelInfo,
+    *,
+    token: str | None = None,
+    get_prefix: Callable[..., bytes] = http.get_hf_file_prefix,
+) -> HFModelInfo:
+    """Add the routed-expert and Engram table bytes from the shard headers.
 
-
-def estimate_fit(info: HFModelInfo, node_count: int) -> FitEstimate:
-    """Estimate whether the weights fit when split evenly across DGX Sparks.
-
-    ``usable = DGX_SPARK_MEMORY_BYTES * GPU_MEMORY_UTILIZATION`` (the vLLM
-    ``--gpu-memory-utilization`` the estimate assumes) and weights per node are
-    ``ceil(weight_bytes / node_count)`` (even tensor-parallel split). The
-    model fits when the remaining headroom is at least 5% of usable for KV
-    cache and activations. Unknown weight sizes never fit.
+    For a safetensors model whose config names routed experts or Engram
+    layers, reads the header of each shard from ``/{repo}/resolve/{sha}/{file}``
+    at the pinned commit, ``HEADER_FETCH_WORKERS`` at a time. Any other model
+    is returned unchanged without a request.
 
     Args:
         info: Metadata from ``fetch_model_info``.
-        node_count: Tensor-parallel node count, 1 to ``MAX_NODE_COUNT``.
+        token: Optional Hugging Face token, sent only as ``Authorization``.
+        get_prefix: File prefix fetcher with the ``http.get_hf_file_prefix``
+            signature.
+
+    Returns:
+        ``info`` with ``routed_expert_bytes`` and ``engram_table_bytes`` set.
+
+    Raises:
+        CatalogError: ``invalid_token``, any transport error from
+            ``get_prefix``, or ``upstream_unavailable`` for more than
+            ``MAX_HEADER_SHARDS`` shards, a malformed header, or headers
+            without the routed-expert or Engram table tensors the config
+            reports.
+
+    """
+    if info.weight_format != "safetensors" or not (
+        info.routed_experts or info.engram_layers
+    ):
+        return info
+    if len(info.weight_files) > MAX_HEADER_SHARDS:
+        raise _shape_error(f"more than {MAX_HEADER_SHARDS} safetensors shards")
+    headers = _auth_headers(token)
+
+    def split(item: WeightFile) -> tuple[int, int]:
+        url = _resolve_url(info.repo_id, info.revision, item.name)
+        return _shard_split(get_prefix, url, item.size_bytes, headers)
+
+    pool = ThreadPoolExecutor(
+        max_workers=HEADER_FETCH_WORKERS, thread_name_prefix="dgx-catalog-headers"
+    )
+    try:
+        splits = list(pool.map(split, info.weight_files))
+    finally:
+        pool.shutdown(cancel_futures=True)
+    routed = sum(item[0] for item in splits)
+    engram = sum(item[1] for item in splits)
+    # Tensors whose names the patterns miss would count as replicated weights.
+    if (info.routed_experts and not routed) or (info.engram_layers and not engram):
+        raise _shape_error(
+            "the safetensors headers name no routed-expert or Engram table tensors"
+        )
+    return replace(info, routed_expert_bytes=routed, engram_table_bytes=engram)
+
+
+# Fit estimate --------------------------------------------------------------
+
+
+def estimate_fit(
+    info: HFModelInfo,
+    node_count: int,
+    placement: str = "tensor",
+    engram_on_disk: bool = False,
+) -> FitEstimate:
+    """Estimate whether the weights fit on ``node_count`` DGX Sparks.
+
+    ``usable = DGX_SPARK_MEMORY_BYTES * GPU_MEMORY_UTILIZATION`` (the vLLM
+    ``--gpu-memory-utilization`` the estimate assumes). The resident weights
+    are ``weight_bytes``, less ``engram_table_bytes`` when the Engram tables
+    stay on disk. The tensor placement splits them evenly,
+    ``ceil(resident / node_count)`` per node. The expert placement, one rank
+    per node, splits only the routed experts and replicates the rest:
+    ``resident - routed_expert_bytes + ceil(routed_expert_bytes / node_count)``.
+    The model fits when the remaining headroom is at least 5% of usable for KV
+    cache and activations. An estimate that needs an unknown size never fits.
+
+    Args:
+        info: Metadata from ``fetch_model_info``.
+        node_count: Node count, 1 to ``MAX_NODE_COUNT``.
+        placement: ``"tensor"`` or ``"expert"``.
+        engram_on_disk: Whether the Engram tables stay on each node's disk.
 
     Returns:
         The estimate with a one-sentence explanation.
 
     Raises:
-        CatalogError: ``invalid_fit_parameters`` for an out-of-range node count.
+        CatalogError: ``invalid_fit_parameters`` for an out-of-range node count
+            or another placement.
 
     """
-    if not http.is_int(node_count) or not 1 <= node_count <= MAX_NODE_COUNT:
+    if (
+        not http.is_int(node_count)
+        or not 1 <= node_count <= MAX_NODE_COUNT
+        or placement not in ("tensor", "expert")
+    ):
         raise CatalogError(
             "invalid_fit_parameters",
-            f"Node count must be an integer from 1 to {MAX_NODE_COUNT}.",
+            f"Node count must be an integer from 1 to {MAX_NODE_COUNT} and the "
+            "placement 'tensor' or 'expert'.",
         )
-    weight_bytes = info.weight_bytes
     usable = int(DGX_SPARK_MEMORY_BYTES * GPU_MEMORY_UTILIZATION)
     required = math.ceil(usable * MIN_KV_HEADROOM_FRACTION)
+    nodes = "1 node" if node_count == 1 else f"{node_count} nodes"
+    variant = ", Engram tables on disk" if engram_on_disk else ""
+    layout = f"{nodes} ({placement} parallelism{variant})"
+    weight_bytes = info.weight_bytes
+    routed = info.routed_expert_bytes if placement == "expert" else 0
+    engram = info.engram_table_bytes if engram_on_disk else 0
+    per_node: int | None = None
     if not http.is_int(weight_bytes) or weight_bytes <= 0:
+        unknown = "Weight size is unknown"
+    elif routed is None or engram is None:
+        unknown = "The tensor sizes in the safetensors headers are unknown"
+    elif placement == "tensor":
+        per_node = -(-(weight_bytes - engram) // node_count)
+    else:
+        per_node = weight_bytes - engram - routed - (-routed // node_count)
+    if per_node is None:
         return FitEstimate(
             node_count=node_count,
-            weights_per_node_bytes=0,
+            weights_per_node_bytes=None,
             usable_per_node_bytes=usable,
-            headroom_per_node_bytes=usable,
+            headroom_per_node_bytes=None,
             fits=False,
-            message="Weight size is unknown, so memory fit cannot be estimated.",
+            message=f"{unknown}, so memory fit on {layout} cannot be estimated.",
             required_headroom_bytes=required,
+            placement=placement,
+            engram_on_disk=engram_on_disk,
         )
-    per_node = -(-weight_bytes // node_count)
     headroom = usable - per_node
     fits = headroom >= required
-    nodes = "1 node" if node_count == 1 else f"{node_count} nodes"
     budget = f"{_gib(usable)} usable at {GPU_MEMORY_UTILIZATION:.0%} utilization"
     if fits:
         message = (
-            f"Fits on {nodes}: {_gib(per_node)} of weights per node leaves "
+            f"Fits on {layout}: {_gib(per_node)} of weights per node leaves "
             f"{_gib(headroom)} of the {budget} for KV cache and activations."
         )
     elif headroom < 0:
         message = (
-            f"Does not fit on {nodes}: {_gib(per_node)} of weights per node "
+            f"Does not fit on {layout}: {_gib(per_node)} of weights per node "
             f"exceeds the {budget}."
         )
     else:
         message = (
-            f"Does not fit on {nodes}: {_gib(per_node)} of weights per node "
+            f"Does not fit on {layout}: {_gib(per_node)} of weights per node "
             f"leaves only {_gib(headroom)} of the {budget}, below the "
             f"{_gib(required)} needed for KV cache and activations."
         )
@@ -1041,6 +1226,8 @@ def estimate_fit(info: HFModelInfo, node_count: int) -> FitEstimate:
         fits=fits,
         message=message,
         required_headroom_bytes=required,
+        placement=placement,
+        engram_on_disk=engram_on_disk,
     )
 
 

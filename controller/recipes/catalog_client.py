@@ -17,7 +17,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from controller.catalog import huggingface, vllm_releases
-from controller.catalog.http import TTLCache
+from controller.catalog.http import TTLCache, get_hf_file_prefix
 
 
 class CatalogClient:
@@ -28,10 +28,12 @@ class CatalogClient:
         *,
         env: Mapping[str, str] | None = None,
         get_json: Callable[..., Any] | None = None,
+        get_prefix: Callable[..., bytes] = get_hf_file_prefix,
         ttl_seconds: float = 600.0,
     ) -> None:
         self._env = os.environ if env is None else env
         self._get_json = get_json
+        self._get_prefix = get_prefix
         self._cache = TTLCache(ttl_seconds=ttl_seconds, max_entries=256)
 
     def _kwargs(self) -> dict[str, Any]:
@@ -45,6 +47,16 @@ class CatalogClient:
             key,
             lambda: huggingface.fetch_model_info(
                 reference, token=token, **self._kwargs()
+            ),
+        )
+
+    def tensor_split(self, info: huggingface.HFModelInfo) -> huggingface.HFModelInfo:
+        """``info`` with its shard headers' tensor sizes; failures are not cached."""
+        token = self._env.get("HF_TOKEN") or None
+        return self._cache.get_or_compute(
+            ("tensor-split", info, bool(token)),
+            lambda: huggingface.fetch_tensor_split(
+                info, token=token, get_prefix=self._get_prefix
             ),
         )
 

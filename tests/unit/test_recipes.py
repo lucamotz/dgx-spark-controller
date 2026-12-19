@@ -23,14 +23,19 @@ from typing import Any
 from unittest.mock import patch
 
 from catalog_fakes import (
+    DEEPSEEK_ENGRAM_TABLE_BYTES,
     DEEPSEEK_LINK,
     DEEPSEEK_REVISION,
+    DEEPSEEK_ROUTED_EXPERT_BYTES,
+    DEEPSEEK_WEIGHT_BYTES,
     QWEN_LINK,
     deepseek_catalog,
+    deepseek_shard_headers,
     fixture_catalog,
 )
 from harness import BashExecutor, install_stubs, wait_until
 
+from controller.catalog.http import CatalogError
 from controller.config import parse_nodes_document, parse_profile_document
 from controller.domain import ModelProfile
 from controller.operations import (
@@ -1190,6 +1195,18 @@ class RecipeServiceTests(unittest.TestCase):
         installed = self.ops.files[("spark-b", document["runner"]["working_directory"])]
         self.assertEqual(template_bytes("start.sh"), installed["start.sh"])
 
+    def test_inspect_estimates_only_tensor_parallelism_for_a_dense_model(
+        self,
+    ) -> None:
+        fit = self.service.inspect_model(QWEN_LINK)["fit"]
+        self.assertEqual(
+            [("tensor", False, 1), ("tensor", False, 2)],
+            [
+                (row["placement"], row["engram_on_disk"], row["node_count"])
+                for row in fit
+            ],
+        )
+
     def test_inspect_suggests_the_settings_a_draft_is_created_with(self) -> None:
         # The recipe form starts from these and sends them back unchanged.
         suggested = self.service.inspect_model(QWEN_LINK)["suggested"]["settings"]
@@ -1889,6 +1906,64 @@ class DeepSeekEngramRecipeTests(unittest.TestCase):
                 )
                 # MOE_BACKEND is an identity variable the container must carry.
                 self.assertIn("MOE_BACKEND=marlin", argv)
+
+    def test_inspect_estimates_each_placement_up_to_six_nodes(self) -> None:
+        fit = self.service.inspect_model(DEEPSEEK_LINK)["fit"]
+        rows = {
+            (row["placement"], row["engram_on_disk"], row["node_count"]): row
+            for row in fit
+        }
+        self.assertEqual(len(fit), len(rows))
+        self.assertEqual(
+            {
+                (placement, on_disk, count)
+                for placement, fewest in (("tensor", 1), ("expert", 2))
+                for on_disk in (False, True)
+                for count in range(fewest, 7)
+            },
+            set(rows),
+        )
+        # Every rank holds the non-expert weights and a sixth of the experts.
+        expert = rows[("expert", True, 6)]
+        self.assertEqual(
+            DEEPSEEK_WEIGHT_BYTES
+            - DEEPSEEK_ENGRAM_TABLE_BYTES
+            - DEEPSEEK_ROUTED_EXPERT_BYTES
+            + -(-DEEPSEEK_ROUTED_EXPERT_BYTES // 6),
+            expert["weights_per_node_bytes"],
+        )
+        self.assertTrue(expert["fits"])
+        # Resident Engram tables are copied to every expert-parallel rank.
+        self.assertFalse(rows[("expert", False, 6)]["fits"])
+        self.assertFalse(rows[("tensor", False, 4)]["fits"])
+
+    def test_unreadable_headers_degrade_the_inspection_until_a_retry(self) -> None:
+        headers = deepseek_shard_headers()
+        first = next(iter(headers.files))
+        shard = headers.files[first]
+        headers.files[first] = CatalogError("upstream_rate_limited", "Slow down.")
+        self.service.catalog = deepseek_catalog(headers)
+
+        def expert_row(inspection: dict[str, Any]) -> dict[str, Any]:
+            return next(
+                row
+                for row in inspection["fit"]
+                if (row["placement"], row["engram_on_disk"], row["node_count"])
+                == ("expert", True, 6)
+            )
+
+        degraded = self.service.inspect_model(DEEPSEEK_LINK)
+        self.assertIn("Slow down.", " ".join(degraded["model"]["warnings"]))
+        self.assertIsNone(expert_row(degraded)["weights_per_node_bytes"])
+        self.assertTrue(
+            all(
+                row["weights_per_node_bytes"]
+                for row in degraded["fit"]
+                if row["placement"] == "tensor" and not row["engram_on_disk"]
+            )
+        )
+        headers.files[first] = shard
+        self.assertTrue(expert_row(self.service.inspect_model(DEEPSEEK_LINK))["fits"])
 
     def test_the_browser_names_a_local_image_only_by_a_configured_id(self) -> None:
         for change, code in (
