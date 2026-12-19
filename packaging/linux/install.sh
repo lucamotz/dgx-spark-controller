@@ -113,7 +113,7 @@ if [[ ! -x "$python" ]]; then
   [[ ! -e "$venv" && ! -L "$venv" ]] || die "$venv exists without a working Python; remove it and re-run"
   echo "Creating $venv"
   if command -v uv >/dev/null 2>&1; then
-    uv venv --python 3.12 "$venv"
+    uv venv --python 3.14 "$venv"
   else
     python3 -c 'import sys; sys.exit(sys.version_info < (3, 12))' 2>/dev/null ||
       die "python3 is missing or older than 3.12; install uv or a newer Python"
