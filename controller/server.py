@@ -395,6 +395,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 return recipes.list_releases(include_prereleases=include), (
                     HTTPStatus.OK
                 )
+            case ("GET", "catalog", "local-images"):
+                return recipes.list_local_images(), HTTPStatus.OK
             case ("GET", "recipes"):
                 return {"items": recipes.list_drafts()}, HTTPStatus.OK
             case ("POST", "recipes"):

@@ -10,9 +10,11 @@ from pathlib import Path
 
 from controller.config import (
     ConfigError,
+    load_local_images,
     load_nodes,
     load_profile,
     load_profiles,
+    parse_local_images_document,
     parse_nodes_document,
     parse_profile_document,
 )
@@ -23,6 +25,7 @@ NODES_PATH = ROOT / "config/examples/nodes.example.json"
 PROFILE_PATH = (
     ROOT / "config/examples/profiles/mimo-v26-flash-rl-bf16-884736-c2-shared-vllm.json"
 )
+LOCAL_IMAGES_PATH = ROOT / "config/examples/local-images.example.json"
 
 
 def _json(path: Path):
@@ -41,6 +44,9 @@ class ConfigContractTests(unittest.TestCase):
         for path in sorted((examples / "profiles").glob("*.json")):
             with self.subTest(path.name):
                 load_profile(path)
+        self.assertEqual(
+            "vllm-v0.35.0-engram-disk", load_local_images(LOCAL_IMAGES_PATH)[0].image_id
+        )
 
     def test_examples_use_documentation_addresses_only(self):
         # The examples are public; real node addresses stay in private configs.
@@ -97,6 +103,28 @@ class ConfigContractTests(unittest.TestCase):
         with self.assertRaises(ConfigError) as context:
             parse_nodes_document(data)
         self.assert_code(context, ErrorCode.CONFIG_MISSING_KEY)
+
+    def test_local_images_are_fail_closed(self):
+        self.assertEqual((), load_local_images(ROOT / "absent.json"))
+        image = _json(LOCAL_IMAGES_PATH)["images"][0]
+        for change, code in (
+            ({"command": "make"}, ErrorCode.CONFIG_UNKNOWN_KEY),
+            ({"context": "../outside"}, ErrorCode.CONFIG_INVALID_VALUE),
+            ({"context": "/etc"}, ErrorCode.CONFIG_INVALID_VALUE),
+            ({"files": {"../Dockerfile": "1" * 64}}, ErrorCode.CONFIG_INVALID_VALUE),
+            ({"files": {"Dockerfile": "unpinned"}}, ErrorCode.CONFIG_INVALID_VALUE),
+            ({"dockerfile": "Dockerfile"}, ErrorCode.CONFIG_INVALID_VALUE),
+            ({"features": ["privileged"]}, ErrorCode.CONFIG_INVALID_VALUE),
+            ({"id": "Engram Disk"}, ErrorCode.CONFIG_INVALID_VALUE),
+        ):
+            with self.subTest(change=change):
+                data = {"schema_version": 1, "images": [{**image, **change}]}
+                with self.assertRaises(ConfigError) as context:
+                    parse_local_images_document(data)
+                self.assert_code(context, code)
+        with self.assertRaises(ConfigError) as context:
+            parse_local_images_document({"schema_version": 1, "images": [image, image]})
+        self.assert_code(context, ErrorCode.DUPLICATE_ID)
 
     def test_duplicate_node_ids_are_rejected(self):
         data = _json(NODES_PATH)

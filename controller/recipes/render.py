@@ -287,7 +287,8 @@ def prepare_environment(
     required_free = int(draft.model.weight_bytes * 1.05) + 2 * GIB
     return {
         "PREPARE_ID": prepare_id,
-        "VLLM_IMAGE": draft.runtime.reference,
+        "VLLM_IMAGE": draft.runtime.image,
+        "LOCAL_IMAGE": _flag(draft.runtime.local_image is not None),
         "HF_REPO": draft.model.repo_id,
         "HF_REVISION": draft.model.revision,
         "MODEL_ROOT": model_root,
@@ -299,6 +300,8 @@ def prepare_environment(
             draft.node_count > 1 and draft.settings.parallelism == "tensor"
         ),
         "CHECK_EXPERT_PARALLEL": _flag(draft.settings.parallelism == "expert"),
+        "CHECK_MOE_BACKEND": _flag(draft.settings.moe_backend is not None),
+        "CHECK_ENGRAM": _flag(draft.settings.engram_disk_offload),
     }
 
 
@@ -337,16 +340,19 @@ def _agreed_facts(
                 "and weights.",
             )
     head_facts = facts[selected[0].node_id]
-    # Every rank pulled the same manifest digest, but the local image ID depends
-    # on the Docker image store: the containerd store reports the manifest
-    # digest, the classic overlay2 store the config digest. Pin the head and the
-    # workers separately, as reviewed cluster profiles do.
+    # Every rank pulled the same manifest digest or holds a copy of the head's
+    # local image with the same content, but the image ID depends on the Docker
+    # image store: the containerd store reports the manifest digest, the
+    # classic overlay2 store the config digest. Pin the head and the workers
+    # separately, as reviewed cluster profiles do.
     worker_image_ids = {facts[node.node_id].image_id for node in selected[1:]}
     if len(worker_image_ids) > 1:
         raise RecipeError(
             "prepare_mismatch",
             "Worker nodes report different local image IDs for the pinned runtime.",
-            "Use the same Docker image store on every worker node.",
+            "Use the same Docker image store on every worker node. A local image "
+            "copied from heads with different stores keeps their IDs: remove it "
+            "from the workers with docker image rm, then prepare again.",
         )
     return head_facts, next(iter(worker_image_ids), head_facts.image_id)
 
@@ -402,6 +408,14 @@ def _command_fragments(
         "--kv-cache-dtype",
         settings.kv_cache_dtype,
     ]
+    if settings.tokenizer_mode:
+        fragments += ["--tokenizer-mode", settings.tokenizer_mode]
+    if settings.moe_backend:
+        fragments += ["--moe-backend", settings.moe_backend]
+    if settings.engram_disk_offload:
+        # vLLM expands this to --engram-config '{"disk_offload": true}'; a JSON
+        # argv element would not survive the token-wise identity check.
+        fragments += ["--engram-config.disk_offload", "true"]
     if expert:
         # GB10 has no GPUDirect RDMA, so DeepEP and Mooncake EP cannot run.
         fragments += [
@@ -451,7 +465,7 @@ def render_recipe(
         "RECIPE_FORMAT": "1",
         "CONTAINER_NAME": container_name,
         "DEPLOYMENT_LABEL": deployment_id,
-        "VLLM_IMAGE": draft.runtime.reference,
+        "VLLM_IMAGE": draft.runtime.image,
         "VLLM_HEAD_IMAGE_ID": head_facts.image_id,
         "WORKER_VLLM_IMAGE_ID": worker_image_id,
         "MODEL_DIR": model_dir,
@@ -474,6 +488,9 @@ def render_recipe(
         "ENFORCE_EAGER": _flag(settings.enforce_eager),
         "TOOL_CALL_PARSER": settings.tool_call_parser or "none",
         "REASONING_PARSER": settings.reasoning_parser or "none",
+        "TOKENIZER_MODE": settings.tokenizer_mode or "none",
+        "MOE_BACKEND": settings.moe_backend or "none",
+        "ENGRAM_DISK_OFFLOAD": _flag(settings.engram_disk_offload),
         "CACHE_VOLUME": CACHE_VOLUME,
     }
     node_environment = {
@@ -501,22 +518,33 @@ def render_recipe(
         * min(facts[node.node_id].memory_total_bytes for node in selected)
         / MIB
     )
+    runtime = draft.runtime
+    runtime_name = f"vLLM {runtime.release_tag}"
+    provenance = {
+        "draft_id": draft.draft_id,
+        "prepare_id": prepare_id,
+        "hf_repo": draft.model.repo_id,
+        "hf_revision": draft.model.revision,
+        "vllm_release": runtime.release_tag,
+        "vllm_image": runtime.image,
+        "vllm_version": head_facts.vllm_version,
+        "template": f"{TEMPLATE_NAME}/1",
+    }
+    image_invariant = "image-digest-pinned"
+    if runtime.local_image is not None:
+        runtime_name += f", local image {runtime.local_image}"
+        provenance |= {
+            "local_image": runtime.local_image,
+            "base_image": runtime.reference,
+        }
+        image_invariant = "local-image-build-pinned"
     document: dict[str, Any] = {
         "schema_version": 1,
         "profile_id": profile_id,
         "revision": 1,
-        "display_name": f"{draft.display_name} (vLLM {draft.runtime.release_tag})",
+        "display_name": f"{draft.display_name} ({runtime_name})",
         "origin": "generated",
-        "provenance": {
-            "draft_id": draft.draft_id,
-            "prepare_id": prepare_id,
-            "hf_repo": draft.model.repo_id,
-            "hf_revision": draft.model.revision,
-            "vllm_release": draft.runtime.release_tag,
-            "vllm_image": draft.runtime.reference,
-            "vllm_version": head_facts.vllm_version,
-            "template": f"{TEMPLATE_NAME}/1",
-        },
+        "provenance": provenance,
         "artifact": {
             "artifact_id": _artifact_id(draft),
             "display_name": draft.model.repo_id,
@@ -552,7 +580,7 @@ def render_recipe(
             "project_name": container_name,
             "container_name": container_name,
             "expected_recipe_commit": recipe_revision,
-            "image_digest": draft.runtime.reference,
+            "image_digest": runtime.image,
             "launch_mode": "per-node",
             "node_environment": node_environment,
         },
@@ -594,7 +622,7 @@ def render_recipe(
             "recovery_timeout_s": 180,
             "required_invariant_ids": [
                 "generated-recipe-unqualified",
-                "image-digest-pinned",
+                image_invariant,
                 "model-revision-pinned",
                 "start-and-stop-script-sha256-pinned",
                 "per-rank-image-id-pinned",

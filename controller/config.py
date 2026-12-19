@@ -22,6 +22,8 @@ from typing import Any, NoReturn
 
 from .domain import (
     ID_RE,
+    LOCAL_IMAGE_FEATURES,
+    LOCAL_IMAGE_ID_RE,
     ArtifactFormat,
     AutoRecovery,
     Backend,
@@ -31,6 +33,7 @@ from .domain import (
     EndpointContract,
     ErrorCode,
     LaunchMode,
+    LocalImage,
     ModelArtifact,
     ModelProfile,
     NodeConfig,
@@ -49,7 +52,12 @@ from .domain import (
 
 NODE_SCHEMA_VERSION = 1
 PROFILE_SCHEMA_VERSION = 1
+LOCAL_IMAGES_SCHEMA_VERSION = 1
 _SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+# Plain names joined by "/"; no segment can be "." or "..".
+_RELATIVE_PATH_RE = re.compile(
+    r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,15}\Z"
+)
 _REQUIRED: Any = object()  # sentinel: read the key without a default
 
 
@@ -384,6 +392,106 @@ def parse_nodes_document(value: Any) -> tuple[NodeConfig, ...]:
             "at least one node is required",
         )
     return tuple(nodes)
+
+
+def _relative_path(value: Any, path: str) -> str:
+    result = _string(value, path)
+    if not _RELATIVE_PATH_RE.fullmatch(result):
+        _fail(
+            ErrorCode.CONFIG_INVALID_VALUE,
+            path,
+            "must be a relative path of plain names, none starting with '.'",
+        )
+    return result
+
+
+def _pinned_files(value: Any, path: str) -> Mapping[str, str]:
+    data = _object(value, path)
+    if not data:
+        _fail(ErrorCode.CONFIG_INVALID_VALUE, path, "at least one file is required")
+    return {
+        _relative_path(name, f"{path}.<key>"): _sha256(digest, f"{path}.{name}").lower()
+        for name, digest in data.items()
+    }
+
+
+def _local_image_feature(value: Any, path: str) -> str:
+    result = _string(value, path)
+    if result not in LOCAL_IMAGE_FEATURES:
+        choices = ", ".join(repr(item) for item in sorted(LOCAL_IMAGE_FEATURES))
+        _fail(ErrorCode.CONFIG_INVALID_VALUE, path, f"must be one of {choices}")
+    return result
+
+
+def parse_local_images_document(value: Any) -> tuple[LocalImage, ...]:
+    """Parse the operator's versioned ``local_images`` document.
+
+    Only the document's shape is checked here. The recipe builder checks the
+    release tag and base image when it pins a runtime, and the files against
+    their hashes whenever it reads them.
+    """
+    data = _object(value, "local_images")
+    _schema_version(data, "local_images", LOCAL_IMAGES_SCHEMA_VERSION)
+    _keys(
+        data,
+        "local_images",
+        required=("schema_version", "images"),
+        allowed=("schema_version", "images"),
+    )
+    images: list[LocalImage] = []
+    seen: set[str] = set()
+    for index, raw_image in enumerate(_list(data["images"], "local_images.images")):
+        path = f"local_images.images[{index}]"
+        image = _strict_object(
+            raw_image,
+            path,
+            required=(
+                "id",
+                "display_name",
+                "release_tag",
+                "base_image",
+                "context",
+                "dockerfile",
+                "files",
+            ),
+            optional=("features",),
+        )
+        image_id = image.string("id")
+        if not LOCAL_IMAGE_ID_RE.fullmatch(image_id):
+            _fail(
+                ErrorCode.CONFIG_INVALID_VALUE,
+                image.path("id"),
+                "must match [a-z0-9][a-z0-9._-]{0,63}",
+            )
+        if image_id in seen:
+            _fail(
+                ErrorCode.DUPLICATE_ID,
+                image.path("id"),
+                f"duplicate local image id {image_id!r}",
+            )
+        seen.add(image_id)
+        files = image.parse("files", _pinned_files)
+        dockerfile = image.parse("dockerfile", _relative_path)
+        if dockerfile not in files:
+            _fail(
+                ErrorCode.CONFIG_INVALID_VALUE,
+                image.path("dockerfile"),
+                "must be one of the pinned files",
+            )
+        features = image.parse("features", _items, [], parse=_local_image_feature)
+        images.append(
+            LocalImage(
+                image_id=image_id,
+                display_name=image.string("display_name"),
+                release_tag=image.string("release_tag"),
+                base_image=image.string("base_image"),
+                context=image.parse("context", _relative_path),
+                dockerfile=dockerfile,
+                files=files,
+                features=frozenset(features),
+            )
+        )
+    return tuple(images)
 
 
 def _parse_artifact(value: Any, path: str) -> ModelArtifact:
@@ -820,6 +928,14 @@ def _load_json(path: Path) -> Any:
 def load_nodes(path: str | Path) -> tuple[NodeConfig, ...]:
     """Read and validate one nodes document."""
     return parse_nodes_document(_load_json(Path(path)))
+
+
+def load_local_images(path: str | Path) -> tuple[LocalImage, ...]:
+    """Read the operator's local images; a missing file lists none."""
+    path = Path(path)
+    if not path.exists():
+        return ()
+    return parse_local_images_document(_load_json(path))
 
 
 def load_profile(path: str | Path) -> ModelProfile:

@@ -8,9 +8,11 @@ from __future__ import annotations
 import http.client
 import json
 import re
+import shutil
 import tempfile
 import threading
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 from catalog_fakes import QWEN_LINK, fixture_catalog
@@ -147,6 +149,19 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         status, releases = self.request("GET", "/api/v1/catalog/vllm-releases")
         self.assertEqual(200, status)
         self.assertIn("v0.31.0", [release["tag"] for release in releases["items"]])
+        status, local = self.request("GET", "/api/v1/catalog/local-images")
+        self.assertEqual((200, []), (status, local["items"]))
+        example = (
+            Path(__file__).parents[2] / "config/examples/local-images.example.json"
+        )
+        shutil.copy(example, self.host.paths.local_images_file)
+        status, local = self.request("GET", "/api/v1/catalog/local-images")
+        self.assertEqual(200, status)
+        # Ids and release facts only: no context paths or file hashes.
+        self.assertEqual(
+            {"id", "display_name", "release_tag", "base_image", "features"},
+            set(local["items"][0]),
+        )
 
     def wait_operation(self, operation_id: str) -> dict:
         def finished() -> dict | None:

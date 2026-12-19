@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
+import os
 import shlex
 import tempfile
+import time
 import traceback
 import unittest
 from pathlib import Path
@@ -140,6 +142,45 @@ class SSHTransportTests(unittest.TestCase):
         rendered = "".join(traceback.format_exception(caught.exception))
         self.assertIn("TimeoutExpired", rendered)
         self.assertNotIn("hunter2", rendered)
+
+    def test_pipeline_streams_between_nodes_and_stops_on_request(self) -> None:
+        key = self.root / "key"
+        key.write_text("x")
+        executor = SSHExecutor(
+            {
+                node_id: SSHNode(node_id, host, "operator", str(key), 7)
+                for node_id, host in (("head", "192.0.2.10"), ("worker", "192.0.2.11"))
+            }
+        )
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        # Run the remote command locally, as the node's login shell would.
+        (bin_dir / "ssh").write_text('#!/usr/bin/env bash\nexec bash -c "${@: -1}"\n')
+        (bin_dir / "ssh").chmod(0o755)
+        received = self.root / "received"
+        save = f"cat > {shlex.quote(str(received))}"
+        with patch.dict("os.environ", {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
+            for stages, data, expected in (
+                ((("head", "tr a-z A-Z"), ("worker", save)), b"image", (True, "IMAGE")),
+                ((("head", "exit 3"), ("worker", save)), b"", (False, "")),
+                ((("head", "cat"), ("worker", "exit 4")), b"image", (False, "")),
+                ((("head", save),), b"context", (True, "context")),
+            ):
+                received.write_text("")
+                with self.subTest(stages=stages):
+                    result = executor.pipeline(
+                        stages, data=data, timeout_seconds=10, stop=lambda: False
+                    )
+                    self.assertEqual(expected, (result.ok, received.read_text()))
+            started = time.monotonic()
+            with self.assertRaisesRegex(SSHExecutionError, "stopped"):
+                executor.pipeline(
+                    [("head", "sleep 30"), ("worker", "cat")],
+                    data=b"",
+                    timeout_seconds=60,
+                    stop=lambda: time.monotonic() - started > 0.5,
+                )
+            self.assertLess(time.monotonic() - started, 5)
 
 
 if __name__ == "__main__":

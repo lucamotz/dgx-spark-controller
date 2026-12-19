@@ -96,6 +96,7 @@ These routes also answer `409 setup_required` while no node is configured.
 | --- | --- | --- | --- |
 | POST | `/api/v1/catalog/models/inspect` | `200` | `{"model", "fit", "suggested"}` |
 | GET | `/api/v1/catalog/vllm-releases?prereleases=1` | `200` | `{"items": [...]}` |
+| GET | `/api/v1/catalog/local-images` | `200` | `{"items": [...]}` |
 | GET | `/api/v1/recipes` | `200` | `{"items": [...]}` |
 | POST | `/api/v1/recipes` | `201` | `{"recipe": {...}}` |
 | GET | `/api/v1/recipes/{id}` | `200` | `{"recipe": {...}}` |
@@ -486,7 +487,7 @@ All setup routes work in setup mode. None of them changes anything on a node.
   `license`, `architectures`, `max_position_embeddings`, `quantization`,
   `parameter_count`, `weight_format`, `weight_files`, `weight_bytes`,
   `warnings`, `requires_remote_code`, `routed_experts`, `attention_heads`,
-  `kv_heads`), `fit` (one estimate per node count up to
+  `kv_heads`, `engram_layers`), `fit` (one estimate per node count up to
   `min(configured nodes, 4)`) and `suggested` (`served_alias`, `display_name`
   and `settings`). `suggested.settings` holds every recipe setting with the
   default `POST /api/v1/recipes` applies when the placement is every configured
@@ -494,6 +495,11 @@ All setup routes work in setup mode. None of them changes anything on a node.
 - `GET /api/v1/catalog/vllm-releases` lists recent stable vLLM releases
   (`tag`, `version`, `published_at`, `prerelease`, `html_url`,
   `aarch64_wheels`). `?prereleases=1` includes release candidates.
+- `GET /api/v1/catalog/local-images` lists the operator-pinned local images
+  from `local-images.json` (`id`, `display_name`, `release_tag`,
+  `base_image`, `features`), without paths or hashes, and an empty list
+  without the file. An invalid file answers `400 local_images_invalid`. See
+  [Configuration](CONFIGURATION.md#local-images).
 
 Catalog results are cached for ten minutes. Upstream failures map to `502`
 (`upstream_unavailable`, `upstream_rate_limited`, `upstream_unauthorized`).
@@ -502,10 +508,14 @@ A missing model is `404 model_not_found`; a gated model without access is
 
 ## Recipe routes
 
-`POST /api/v1/recipes` requires `model_link`, `release_tag` and `node_ids`, and
-accepts `cuda_variant`, `head_node_id`, `served_alias`, `display_name` and
-`settings`. `POST /api/v1/recipes/{id}` accepts the same keys, all optional,
-and resets the draft to `draft`. Bounds are listed in
+`POST /api/v1/recipes` requires `model_link`, `node_ids` and either
+`release_tag` (with optional `cuda_variant`) or `local_image` (the id of an
+operator-pinned [local image](RECIPES.md#local-images)), and accepts
+`head_node_id`, `served_alias`, `display_name` and `settings`.
+`POST /api/v1/recipes/{id}` accepts the same keys, all optional, and resets
+the draft to `draft`. Naming `local_image` together with `release_tag` or
+`cuda_variant` is `400 invalid_request`; an unknown id is
+`400 local_image_unknown`. Bounds are listed in
 [Recipes](RECIPES.md#2-choose-a-runtime-placement-and-settings). A draft
 resource:
 
@@ -514,10 +524,10 @@ resource:
   "draft_id": "r-0123456789ab",
   "display_name": "Qwen3-8B",
   "served_alias": "qwen3-8b",
-  "model": {"repo_id": "Qwen/Qwen3-8B", "revision": "b968826d9c46dd6066d109eabc6255188de91218", "weight_bytes": 16381516776, "weight_files": [["model-00001-of-00005.safetensors", 3996250744]], "max_position_embeddings": 40960, "architectures": ["Qwen3ForCausalLM"], "quantization": null, "gated": false, "needs_remote_code": false, "routed_experts": null, "attention_heads": 32, "kv_heads": 8},
-  "runtime": {"release_tag": "v0.31.0", "reference": "vllm/vllm-openai@sha256:<64 hex>", "arm64_digest": "sha256:<64 hex>", "cuda_variant": "default"},
+  "model": {"repo_id": "Qwen/Qwen3-8B", "revision": "b968826d9c46dd6066d109eabc6255188de91218", "weight_bytes": 16381516776, "weight_files": [["model-00001-of-00005.safetensors", 3996250744]], "max_position_embeddings": 40960, "architectures": ["Qwen3ForCausalLM"], "quantization": null, "gated": false, "needs_remote_code": false, "routed_experts": null, "attention_heads": 32, "kv_heads": 8, "engram_layers": null},
+  "runtime": {"release_tag": "v0.31.0", "reference": "vllm/vllm-openai@sha256:<64 hex>", "arm64_digest": "sha256:<64 hex>", "cuda_variant": "default", "local_image": null, "build_sha256": null, "features": []},
   "placement": {"node_ids": ["spark-a", "spark-b"], "head_node_id": "spark-a"},
-  "settings": {"max_model_len": 32768, "max_num_seqs": 8, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.85, "kv_cache_dtype": "auto", "enable_prefix_caching": true, "trust_remote_code": false, "enforce_eager": false, "tool_call_parser": null, "reasoning_parser": null, "parallelism": "tensor", "port": 8000, "startup_timeout_s": 2400},
+  "settings": {"max_model_len": 32768, "max_num_seqs": 8, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.85, "kv_cache_dtype": "auto", "enable_prefix_caching": true, "trust_remote_code": false, "enforce_eager": false, "tool_call_parser": null, "reasoning_parser": null, "parallelism": "tensor", "tokenizer_mode": null, "moe_backend": null, "engram_disk_offload": false, "port": 8000, "startup_timeout_s": 2400},
   "status": "draft",
   "profile_id": null,
   "last_operation_id": null,
@@ -547,7 +557,8 @@ and returns a `prepare` operation (`409 setup_required` without nodes, `409
 update_in_progress` while a cluster update is queued or running). Its
 phases are `validating`, `preparing`, `committing` and `complete`; progress
 events use the codes `prepare_started`, `prepare_progress`,
-`profile_generated` and `prepare_succeeded`. A prepare fails with
+`profile_generated` and `prepare_succeeded`, and for a local image
+`local_image_building` and `local_image_copying`. A prepare fails with
 `linger_required` before touching any node whose user does not linger. On
 success, `result` is `{"profile_id": "...", "draft_id": "..."}` and the
 operation's `profile_id` names the generated profile.

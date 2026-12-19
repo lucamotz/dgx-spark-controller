@@ -23,6 +23,9 @@ multi-user access.
 - **Nodes are a remote trust boundary** reached over SSH with fixed scripts.
 - **Upstream catalogs are untrusted.** Hugging Face, GitHub and Docker Hub
   responses are parsed defensively and bounded.
+- **Local images are operator code.** `local-images.json` and the build
+  contexts it pins are trusted operator input, like hand-reviewed profiles;
+  see [Local images](#local-images).
 - **Inference endpoints** are served by the model runtime on the nodes'
   networks. The controller does not add authentication to them.
 
@@ -123,6 +126,43 @@ The setup wizard's scan cannot become a general network scanner:
   latency, completion token count and an allowlisted finish reason are
   journaled.
 
+## Local images
+
+An operator-pinned local image runs a Dockerfile on the head node, so the
+operator who writes `local-images.json` is trusted to review it
+([ADR-0011](adr/0011-operator-pinned-local-images.md)):
+
+- **Operator-only input.** Only the config file adds an entry. The browser
+  and the API select one by an id matching `[a-z0-9][a-z0-9._-]{0,63}`; they
+  never send a path, file, hash, base image or build argument.
+- **Pinned bytes.** Saving a draft and starting a prepare both re-read every
+  pinned file. A file that resolves (with symbolic links followed) outside its
+  context, a context outside the controller home, a file that is not a
+  regular file, larger than 1 MiB or with another SHA-256 is refused, and so
+  is a Dockerfile that is not plain ASCII text with `\n` line ends, has no
+  `FROM` or an `escape` directive, or whose `FROM`
+  instructions (with continuation lines joined as Docker joins them, and
+  `ARG` defaults from before the first `FROM` resolved, since prepare never
+  passes build arguments) name anything but the pinned base image or an
+  earlier stage. Files the entry does not list never leave the
+  controller. A draft also pins a hash of the entry, so a changed entry is
+  refused until the draft is saved again.
+- **Fixed build.** The head runs a fixed script: `docker pull` of the base
+  digest, then `docker build` with a tag derived from the id and the build
+  hash, reading the pinned files as one archive from its SSH session's
+  standard input. Build output is never journaled.
+- **What the pins do not cover.** The Dockerfile's own instructions run with
+  network access during the build: anything they fetch (a `RUN pip install`,
+  a `# syntax` frontend, `COPY --from` another image) is only as pinned as the
+  Dockerfile makes it. Review the Dockerfile with that in mind.
+- **One image on every node.** Workers receive the head's image through
+  `docker save` piped into `docker load` over two SSH sessions of the
+  controller; the stream never touches the controller's disk. Every worker
+  must then hold the head's image content (layer diff IDs, environment and
+  user), which unlike the image ID does not depend on the Docker image store.
+  The profile pins each node's own image ID, and readiness checks that each
+  container runs exactly that image.
+
 ## Deleting recipes
 
 Cleanup after a failed prepare and the recipe delete operation remove files
@@ -161,7 +201,7 @@ profile file:
   directory or image reference.
 - **Images by digest only.** Image removal runs `docker image rm` without
   `--force`, only on the exact pinned `vllm/vllm-openai@sha256:<64 hex>`
-  reference, and only when no container, running or stopped, was created
+  reference (local images are never removed), and only when no container, running or stopped, was created
   from that image. The `dgx-spark-controller-cache` volume is removed with
   `docker volume rm` without `--force`, only after the last generated profile
   on that node is deleted and no container uses the volume.

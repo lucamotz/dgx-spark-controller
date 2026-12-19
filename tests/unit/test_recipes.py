@@ -5,11 +5,14 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import json
 import os
 import shlex
 import shutil
 import subprocess
+import tarfile
 import tempfile
 import time
 import unittest
@@ -19,10 +22,16 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import patch
 
-from catalog_fakes import QWEN_LINK, fixture_catalog
+from catalog_fakes import (
+    DEEPSEEK_LINK,
+    DEEPSEEK_REVISION,
+    QWEN_LINK,
+    deepseek_catalog,
+    fixture_catalog,
+)
 from harness import BashExecutor, install_stubs, wait_until
 
-from controller.config import parse_nodes_document
+from controller.config import parse_nodes_document, parse_profile_document
 from controller.domain import ModelProfile
 from controller.operations import (
     DeploymentRecord,
@@ -33,6 +42,7 @@ from controller.operations import (
     utc_now,
 )
 from controller.persistence import OperationJournal
+from controller.recipes.local_images import LocalImageCatalog
 from controller.recipes.nodeops import (
     FakeRecipeNodeOps,
     SSHRecipeNodeOps,
@@ -87,6 +97,34 @@ NODES_DOCUMENT = {
     ],
 }
 NODES = {node.node_id: node for node in parse_nodes_document(NODES_DOCUMENT)}
+SIX_NODES = {
+    node.node_id: node
+    for node in parse_nodes_document(
+        {
+            "schema_version": 1,
+            "nodes": [
+                {
+                    "id": f"spark-{index}",
+                    "display_name": f"DGX Spark {index}",
+                    "ssh": {
+                        "address": f"192.0.2.{10 + index}",
+                        "user": "spark",
+                        "key_path": "~/.ssh/k",
+                    },
+                    "management_address": f"192.0.2.{10 + index}",
+                    "cluster_addresses": [f"198.51.100.{index}"],
+                    "model_roots": ["/home/spark/models"],
+                    "endpoint_ports": {"start": 8000, "end": 8999},
+                }
+                for index in range(1, 7)
+            ],
+        }
+    )
+}
+BASE_IMAGE = f"vllm/vllm-openai@{DIGEST}"
+LOCAL_IMAGE = "vllm-v0.35.0-engram-disk"
+DOCKERFILE = "runtime/Dockerfile.overlay"
+PATCH = "patches/0001-engram-disk-offload.patch"
 
 
 def make_draft(**changes) -> RecipeDraft:
@@ -121,6 +159,47 @@ def expert_draft(node_ids: tuple[str, ...] = ("spark-a", "spark-b")) -> RecipeDr
         placement=RecipePlacement(node_ids=node_ids, head_node_id=node_ids[0]),
         settings=RecipeSettings(parallelism="expert"),
     )
+
+
+def write_local_image(
+    home: Path, dockerfile: str | None = None, **changes: Any
+) -> LocalImageCatalog:
+    """Pin a build context below ``home`` in ``<home>/config/local-images.json``."""
+    context = home / "deploy" / "deepseek-v4.1-flash"
+    if dockerfile is None:
+        dockerfile = (
+            f"ARG BASE_IMAGE={BASE_IMAGE}\n"
+            "FROM ${BASE_IMAGE} AS patched\n"
+            f"COPY {PATCH} /tmp/engram.patch\n"
+            "FROM ${BASE_IMAGE}\n"
+            "COPY --from=patched /tmp/engram.patch /tmp/engram.patch\n"
+        )
+    files = {
+        DOCKERFILE: dockerfile.encode(),
+        PATCH: b"--- a/vllm/config/engram.py\n+++ b/vllm/config/engram.py\n",
+        "README.md": b"Not pinned, so never shipped.\n",
+    }
+    for name, data in files.items():
+        (context / name).parent.mkdir(parents=True, exist_ok=True)
+        (context / name).write_bytes(data)
+    entry = {
+        "id": LOCAL_IMAGE,
+        "display_name": "vLLM v0.35.0 with Engram disk offload",
+        "release_tag": "v0.35.0",
+        "base_image": BASE_IMAGE,
+        "context": "deploy/deepseek-v4.1-flash",
+        "dockerfile": DOCKERFILE,
+        "files": {
+            name: hashlib.sha256(files[name]).hexdigest()
+            for name in (DOCKERFILE, PATCH)
+        },
+        "features": ["engram-disk-offload"],
+        **changes,
+    }
+    path = home / "config" / "local-images.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema_version": 1, "images": [entry]}))
+    return LocalImageCatalog(path, home)
 
 
 def facts(node_id: str) -> NodeFacts:
@@ -193,10 +272,61 @@ class RecipeSpecTests(unittest.TestCase):
         self.assertEqual(6, expert_draft(six).node_count)
         self.assertEqual(6, tensor_on_six(96, 3).node_count)
 
+    def test_runtime_and_backend_must_support_the_chosen_settings(self) -> None:
+        engram_model = replace(make_draft().model, engram_layers=2)
+        engram_runtime = replace(
+            make_draft().runtime,
+            local_image=LOCAL_IMAGE,
+            build_sha256="d" * 64,
+            features=("engram-disk-offload",),
+        )
+        offload = RecipeSettings(engram_disk_offload=True)
+        for case, code, build in (
+            (
+                "model without engram_layer_ids",
+                "invalid_setting",
+                lambda: make_draft(runtime=engram_runtime, settings=offload),
+            ),
+            (
+                "release runtime",
+                "runtime_feature_missing",
+                lambda: make_draft(model=engram_model, settings=offload),
+            ),
+            *(
+                (
+                    f"{backend} with expert parallelism",
+                    "invalid_setting",
+                    lambda backend=backend: replace(
+                        expert_draft(),
+                        settings=RecipeSettings(
+                            parallelism="expert", moe_backend=backend
+                        ),
+                    ),
+                )
+                for backend in ("b12x", "flashinfer_b12x")
+            ),
+        ):
+            with self.subTest(case), self.assertRaises(RecipeError) as raised:
+                build()
+            self.assertEqual(code, raised.exception.code)
+        make_draft(model=engram_model, runtime=engram_runtime, settings=offload)
+        make_draft(settings=RecipeSettings(moe_backend="b12x"))
+
     def test_draft_round_trips_through_json(self) -> None:
         draft = expert_draft()
         self.assertEqual(
             draft, RecipeDraft.from_dict(json.loads(json.dumps(draft.to_dict())))
+        )
+        local = make_draft(
+            runtime=replace(
+                draft.runtime,
+                local_image=LOCAL_IMAGE,
+                build_sha256="d" * 64,
+                features=("engram-disk-offload",),
+            )
+        )
+        self.assertEqual(
+            local, RecipeDraft.from_dict(json.loads(json.dumps(local.to_dict())))
         )
         # A draft saved before parallelism existed loads as tensor-parallel.
         legacy = make_draft().to_dict()
@@ -300,13 +430,23 @@ class RecipeRenderTests(unittest.TestCase):
     def test_head_and_worker_image_ids_may_differ_by_image_store(self) -> None:
         # The containerd store reports the manifest digest as the image ID and
         # the classic overlay2 store the config digest, for the same pull.
-        worker_id = "sha256:" + "b" * 64
+        worker_id = "sha256:" + "e" * 64
         mixed = {
             "spark-a": facts("spark-a"),
             "spark-b": replace(facts("spark-b"), image_id=worker_id),
         }
         rendered = render_recipe(make_draft(), NODES, mixed, prepare_id="00aa11bb22")
         self.assertEqual(IMAGE_ID, rendered.base_environment["VLLM_HEAD_IMAGE_ID"])
+        self.assertEqual(worker_id, rendered.base_environment["WORKER_VLLM_IMAGE_ID"])
+        # A copied local image keeps its content but not its ID across stores.
+        local = replace(
+            make_draft().runtime,
+            local_image=LOCAL_IMAGE,
+            build_sha256="d" * 64,
+        )
+        rendered = render_recipe(
+            make_draft(runtime=local), NODES, mixed, prepare_id="00aa11bb22"
+        )
         self.assertEqual(worker_id, rendered.base_environment["WORKER_VLLM_IMAGE_ID"])
 
     def test_environment_values_outside_the_allowlist_are_rejected(self) -> None:
@@ -515,6 +655,12 @@ class PrepareScriptContractTests(unittest.TestCase):
         check_multinode: str = "0",
         all2all: str = "1",
         check_expert_parallel: str = "0",
+        moe_backend: str = "1",
+        check_moe_backend: str = "0",
+        engram: str = "1",
+        check_engram: str = "0",
+        local_image: str = "0",
+        image_absent: str = "",
         df_output: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], dict[str, str], str]:
         """Run prepare.sh against a stub docker; return its result and status."""
@@ -524,12 +670,13 @@ class PrepareScriptContractTests(unittest.TestCase):
         bin_dir = _stub_bin(
             root,
             "docker",
+            'echo "$1" >> "$DOCKER_CALLS"\n'
             'case "$1" in\n'
             "  pull) exit 0 ;;\n"
-            f"  image) echo {IMAGE_ID} ;;\n"
+            f'  image) [ -z "$IMAGE_ABSENT" ] || exit 1; echo {IMAGE_ID} ;;\n'
             '  run) if [[ "$*" == *"importlib.metadata"* ]]; then '
             f"printf 'VERSION=0.31.0\\nNNODES={nnodes}\\nALL2ALL={all2all}\\n"
-            "CLI=1\\n'; else "
+            f"MOE_BACKEND={moe_backend}\\nENGRAM={engram}\\nCLI=1\\n'; else "
             f"mkdir -p {target}; printf x > {target}/model.safetensors; "
             f"echo '{{}}' > {target}/config.json; fi ;;\n"
             "esac\n",
@@ -546,8 +693,17 @@ class PrepareScriptContractTests(unittest.TestCase):
             f"STATUS_FILE={status}\nEXPECTED_FILES={expected}\n"
             f"REQUIRED_FREE_BYTES=1\nCHECK_MULTINODE={check_multinode}\n"
             f"CHECK_EXPERT_PARALLEL={check_expert_parallel}\n"
+            f"CHECK_MOE_BACKEND={check_moe_backend}\nCHECK_ENGRAM={check_engram}\n"
+            f"LOCAL_IMAGE={local_image}\n"
         )
-        result = _run_template(root, "prepare.sh", bin_dir, PREPARE_ENV=str(env_file))
+        result = _run_template(
+            root,
+            "prepare.sh",
+            bin_dir,
+            PREPARE_ENV=str(env_file),
+            DOCKER_CALLS=str(root / "docker-calls"),
+            IMAGE_ABSENT=image_absent,
+        )
         return result, *parse_status(status.read_text())
 
     def test_reports_pinned_facts_after_verifying_weights(self) -> None:
@@ -597,6 +753,35 @@ class PrepareScriptContractTests(unittest.TestCase):
                     Path(directory), all2all=all2all, check_expert_parallel="1"
                 )
                 self.assertEqual(expected, state, values.get("MESSAGE"))
+
+    def test_moe_backend_and_engram_need_their_engine_arguments(self) -> None:
+        for check, fact in (
+            ("check_moe_backend", "moe_backend"),
+            ("check_engram", "engram"),
+        ):
+            for present, expected in (("1", "succeeded"), ("0", "failed")):
+                with (
+                    self.subTest(check=check, present=present),
+                    tempfile.TemporaryDirectory() as directory,
+                ):
+                    _result, values, state = self._prepare(
+                        Path(directory), **{check: "1", fact: present}
+                    )
+                    self.assertEqual(expected, state, values.get("MESSAGE"))
+
+    def test_a_local_image_is_never_pulled_and_must_be_present(self) -> None:
+        for absent, expected in (("", "succeeded"), ("1", "failed")):
+            with (
+                self.subTest(absent=absent),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                _result, values, state = self._prepare(
+                    root, local_image="1", image_absent=absent
+                )
+                self.assertEqual(expected, state, values.get("MESSAGE"))
+                calls = (root / "docker-calls").read_text().split()
+                self.assertNotIn("pull", calls)
 
     def test_unreadable_free_space_fails_closed(self) -> None:
         for df_output in ("Avail", "Avail\n-1"):
@@ -842,6 +1027,16 @@ class RemovalScriptContractTests(unittest.TestCase):
         self.assertEqual("removed", result.state)
         self.assertFalse((self.models / name).exists())
         self.assertTrue((self.models / "Other--Model-01234567").exists())
+
+    def test_image_content_digests_what_docker_prints_or_is_none(self) -> None:
+        if not shutil.which("sha256sum", path=self.environment["PATH"]):
+            # macOS ships shasum, which prints the same "<hex>  -" line.
+            _stub_bin(self.root, "sha256sum", 'exec shasum -a 256 "$@"\n')
+        ops, _executor = self.ops(IMAGE_PRESENT="1")
+        expected = "sha256:" + hashlib.sha256(IMAGE_ID.encode()).hexdigest()
+        self.assertEqual(expected, ops.image_content("spark-a", self.IMAGE))
+        ops, _executor = self.ops()
+        self.assertIsNone(ops.image_content("spark-a", self.IMAGE))
 
     def test_image_is_removed_only_by_its_pinned_reference_when_unused(self) -> None:
         ops, _executor = self.ops(IMAGE_PRESENT="1", USERS="abc123\\n")
@@ -1429,6 +1624,351 @@ class RecipeServiceTests(unittest.TestCase):
 
     def test_model_directory_name_matches_the_removal_shape(self) -> None:
         self.assertEqual("Qwen--Qwen3-8B-b968826d", model_dir_for(make_draft()))
+
+
+class LocalImageCatalogTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.home = Path(self.directory.name) / "home"
+        self.context = self.home / "deploy" / "deepseek-v4.1-flash"
+
+    def tearDown(self) -> None:
+        self.directory.cleanup()
+
+    def test_only_the_pinned_files_are_packed_deterministically(self) -> None:
+        catalog = write_local_image(self.home)
+        runtime = catalog.runtime(LOCAL_IMAGE)
+        self.assertRegex(
+            runtime.image,
+            r"^dgx-spark-controller/vllm-local:vllm-v0\.35\.0-engram-disk-[0-9a-f]{16}$",
+        )
+        self.assertEqual(
+            (BASE_IMAGE, ("engram-disk-offload",)),
+            (runtime.reference, runtime.features),
+        )
+        build = catalog.build(runtime)
+        self.assertEqual(build, catalog.build(runtime))
+        with tarfile.open(fileobj=io.BytesIO(build.archive)) as archive:
+            self.assertEqual(sorted([DOCKERFILE, PATCH]), archive.getnames())
+
+    def test_entries_that_cannot_be_verified_are_refused(self) -> None:
+        outside = Path(self.directory.name) / "outside"
+
+        def move_outside(path: Path) -> None:
+            path.rename(outside)
+            path.symlink_to(outside)
+
+        for case, code, change, image_id in (
+            ("unknown id", "local_image_unknown", lambda: None, "other"),
+            (
+                "file changed",
+                "local_image_changed",
+                lambda: (self.context / PATCH).write_bytes(b"edited"),
+                LOCAL_IMAGE,
+            ),
+            (
+                "file outside its context",
+                "local_image_invalid",
+                lambda: move_outside(self.context / PATCH),
+                LOCAL_IMAGE,
+            ),
+            (
+                "context outside the home",
+                "local_image_invalid",
+                lambda: move_outside(self.context),
+                LOCAL_IMAGE,
+            ),
+            (
+                "another base image",
+                "local_image_invalid",
+                lambda: write_local_image(
+                    self.home, base_image="vllm/vllm-openai@sha256:" + "e" * 64
+                ),
+                LOCAL_IMAGE,
+            ),
+            (
+                "another base behind a line continuation",
+                "local_image_invalid",
+                lambda: write_local_image(
+                    self.home,
+                    dockerfile=f"FROM {BASE_IMAGE}\nFR\\\nOM ubuntu:24.04\n",
+                ),
+                LOCAL_IMAGE,
+            ),
+            (
+                "another base after a carriage return",
+                "local_image_invalid",
+                lambda: write_local_image(
+                    self.home,
+                    dockerfile=f"FROM {BASE_IMAGE}\nRUN true \\\r#\nFROM ubuntu\n",
+                ),
+                LOCAL_IMAGE,
+            ),
+            (
+                "malformed file",
+                "local_images_invalid",
+                lambda: (self.home / "config" / "local-images.json").write_text("{"),
+                LOCAL_IMAGE,
+            ),
+        ):
+            with self.subTest(case):
+                shutil.rmtree(self.home, ignore_errors=True)
+                shutil.rmtree(outside, ignore_errors=True)
+                outside.unlink(missing_ok=True)
+                catalog = write_local_image(self.home)
+                change()
+                with self.assertRaises(RecipeError) as raised:
+                    catalog.runtime(image_id)
+                self.assertEqual(code, raised.exception.code)
+
+    def test_a_draft_cannot_build_an_entry_that_changed_after_it_was_saved(
+        self,
+    ) -> None:
+        runtime = write_local_image(self.home).runtime(LOCAL_IMAGE)
+        catalog = write_local_image(self.home, features=[])
+        with self.assertRaises(RecipeError) as raised:
+            catalog.build(runtime)
+        self.assertEqual("local_image_changed", raised.exception.code)
+
+
+DEEPSEEK_DRAFT = {
+    "model_link": DEEPSEEK_LINK,
+    "local_image": LOCAL_IMAGE,
+    "node_ids": list(SIX_NODES),
+    "head_node_id": "spark-1",
+    "settings": {
+        "parallelism": "expert",
+        "tokenizer_mode": "deepseek_v41",
+        "tool_call_parser": "deepseek_v41",
+        "reasoning_parser": "deepseek_v41",
+        "moe_backend": "marlin",
+        "engram_disk_offload": True,
+        "enable_prefix_caching": True,
+    },
+}
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is required")
+class DeepSeekEngramRecipeTests(unittest.TestCase):
+    """DeepSeek V4.1 Flash on six Sparks: one expert-parallel rank per node, and
+    Engram tables read from each node's NVMe through an operator-pinned image."""
+
+    def setUp(self) -> None:
+        self.directory = tempfile.TemporaryDirectory()
+        self.root = Path(self.directory.name)
+        self.journal = OperationJournal()
+        self.ops = FakeRecipeNodeOps(list(SIX_NODES))
+        self.catalog = write_local_image(self.root / "home")
+        self.service = RecipeService(
+            store=RecipeStore(self.root / "recipes"),
+            journal=self.journal,
+            catalog=deepseek_catalog(),
+            nodes_provider=lambda: SIX_NODES,
+            node_ops_provider=lambda: self.ops,
+            generated_profiles_dir=self.root / "profiles",
+            local_images=self.catalog,
+            poll_interval_seconds=0,
+            progress_interval_seconds=0,
+        )
+
+    def tearDown(self) -> None:
+        self.service.close(wait=True)
+        self.journal.close()
+        self.directory.cleanup()
+
+    def _prepared_profile(self) -> ModelProfile:
+        draft = self.service.create_draft(DEEPSEEK_DRAFT)
+        operation = self.service.submit_prepare(
+            draft["draft_id"], idempotency_key="prepare-deepseek"
+        )
+
+        def finished() -> Any:
+            record = self.journal.get_operation(operation.id)
+            return record if record.state.terminal else None
+
+        record = wait_until(self, finished, message="prepare did not finish")
+        events = [event.message for event in self.journal.events(operation.id)]
+        self.assertEqual(OperationState.SUCCEEDED, record.state, events)
+        profile_id = self.service.get_draft(draft["draft_id"])["profile_id"]
+        path = self.root / "profiles" / f"{profile_id}.json"
+        return parse_profile_document(json.loads(path.read_text()))
+
+    def _launch(self, profile: ModelProfile, node_id: str) -> list[str]:
+        """Run the installed start.sh for one rank; return its docker run argv."""
+        model_dir = (
+            self.root
+            / "models"
+            / f"deepseek-ai--DeepSeek-V4.1-Flash-{DEEPSEEK_REVISION[:8]}"
+        )
+        model_dir.mkdir(parents=True, exist_ok=True)
+        (model_dir / "config.json").write_text("{}")
+        bin_dir = _stub_bin(
+            self.root,
+            "docker",
+            'case "$1" in\n'
+            "  container) exit 1 ;;\n"
+            '  image) echo "$STUB_IMAGE_ID" ;;\n'
+            '  run) printf "%s\\n" "$@" > "$DOCKER_LOG" ;;\n'
+            "esac\n",
+        )
+        _stub_bin(
+            self.root,
+            "ip",
+            "for index in 1 2 3 4 5 6; do\n"
+            '  echo "$((index + 2)): enp1s0f0np0    inet 198.51.100.$index/24"\n'
+            "done\n",
+        )
+        environment = {
+            **profile.runner.required_environment,
+            **profile.runner.node_environment[node_id],
+            "MODEL_ROOT": str(self.root / "models"),
+        }
+        env_file = self.root / "recipe.env"
+        env_file.write_text(environment_text(environment))
+        log = self.root / "docker.log"
+        result = _run_template(
+            self.root,
+            "start.sh",
+            bin_dir,
+            ENV_FILE=str(env_file),
+            DOCKER_LOG=str(log),
+            STUB_IMAGE_ID=environment["VLLM_HEAD_IMAGE_ID"],
+        )
+        self.assertEqual(0, result.returncode, result.stderr)
+        return log.read_text().splitlines()
+
+    def test_six_sparks_serve_one_expert_rank_each_with_engram_on_nvme(self) -> None:
+        profile = self._prepared_profile()
+        image = profile.runner.image_digest
+        self.assertTrue(
+            image.startswith(f"dgx-spark-controller/vllm-local:{LOCAL_IMAGE}-")
+        )
+        # Built once on the head from the pinned files, then copied to each worker.
+        self.assertEqual([("spark-1", BASE_IMAGE, image, DOCKERFILE)], self.ops.builds)
+        self.assertEqual(
+            [("spark-1", f"spark-{index}", image) for index in range(2, 7)],
+            self.ops.copies,
+        )
+        model_dir = f"deepseek-ai--DeepSeek-V4.1-Flash-{DEEPSEEK_REVISION[:8]}"
+        vllm = [
+            "/usr/local/bin/vllm", "serve", f"/models/{model_dir}",
+            "--served-model-name", "deepseek-v4.1-flash",
+            "--host", "0.0.0.0", "--port", "8000",
+            "--tensor-parallel-size", "1",
+            "--max-model-len", "32768",
+            "--max-num-seqs", "8",
+            "--max-num-batched-tokens", "16384",
+            "--gpu-memory-utilization", "0.85",
+            "--kv-cache-dtype", "auto",
+            "--enable-prefix-caching",
+            "--enable-auto-tool-choice", "--tool-call-parser", "deepseek_v41",
+            "--reasoning-parser", "deepseek_v41",
+            "--tokenizer-mode", "deepseek_v41",
+            "--moe-backend", "marlin",
+            "--engram-config.disk_offload", "true",
+            "--enable-expert-parallel",
+            "--data-parallel-size", "6",
+            "--data-parallel-size-local", "1",
+            "--data-parallel-address", "198.51.100.1",
+            "--data-parallel-rpc-port", "29501",
+            "--all2all-backend", "allgather_reducescatter",
+        ]  # fmt: skip
+        for node_id, expected in (
+            ("spark-1", vllm),
+            ("spark-4", [*vllm, "--data-parallel-start-rank", "3", "--headless"]),
+        ):
+            with self.subTest(node_id):
+                argv = self._launch(profile, node_id)
+                command = argv[argv.index(image) + 1 :]
+                self.assertEqual(expected, command)
+                self.assertTrue(
+                    command_has_exact_tokens(
+                        json.dumps(command),
+                        profile.readiness.process.required_command_fragments,
+                    )
+                )
+                # MOE_BACKEND is an identity variable the container must carry.
+                self.assertIn("MOE_BACKEND=marlin", argv)
+
+    def test_the_browser_names_a_local_image_only_by_a_configured_id(self) -> None:
+        for change, code in (
+            ({"local_image": "../deploy"}, "local_image_unknown"),
+            ({"local_image": "missing"}, "local_image_unknown"),
+            ({"release_tag": "v0.35.0"}, "invalid_request"),
+        ):
+            with self.subTest(change=change), self.assertRaises(RecipeError) as raised:
+                self.service.create_draft({**DEEPSEEK_DRAFT, **change})
+            self.assertEqual(code, raised.exception.code)
+        # A CUDA build alone must not swap the local image for its release.
+        draft_id = self.service.create_draft(DEEPSEEK_DRAFT)["draft_id"]
+        with self.assertRaises(RecipeError) as raised:
+            self.service.update_draft(draft_id, {"cuda_variant": "cu129"})
+        self.assertEqual("invalid_request", raised.exception.code)
+
+    def test_every_rank_must_end_up_with_the_heads_image_content(self) -> None:
+        draft = self.service.create_draft(DEEPSEEK_DRAFT)
+        image = self.catalog.runtime(LOCAL_IMAGE).image
+        self.ops.images.add(("spark-2", image))
+        fake_content = self.ops.image_content
+
+        def image_content(node_id: str, image: str) -> str | None:
+            # spark-3's copy came out different.
+            value = fake_content(node_id, image)
+            return "sha256:" + "f" * 64 if value and node_id == "spark-3" else value
+
+        self.ops.image_content = image_content  # type: ignore[method-assign]
+        operation = self.service.submit_prepare(
+            draft["draft_id"], idempotency_key="prepare-mismatch"
+        )
+        record = wait_until(
+            self,
+            lambda: (
+                self.journal.get_operation(operation.id)
+                if self.journal.get_operation(operation.id).state.terminal
+                else None
+            ),
+        )
+        self.assertEqual(OperationState.FAILED, record.state)
+        self.assertEqual("prepare_mismatch", record.error_code)
+        self.assertEqual([("spark-1", "spark-3", image)], self.ops.copies)
+
+    def test_cancel_stops_the_copy_in_flight_and_copies_no_further(self) -> None:
+        draft = self.service.create_draft(DEEPSEEK_DRAFT)
+        fake_copy = self.ops.copy_image
+        operation_ids: list[str] = []
+
+        def copy_until_cancelled(
+            source: str, target: str, image: str, stop: Callable[[], bool]
+        ) -> Any:
+            self.service.cancel_operation(operation_ids[0])
+            wait_until(self, stop, message="the copy was not told to stop")
+            return fake_copy(source, target, image, stop)
+
+        self.ops.copy_image = copy_until_cancelled  # type: ignore[method-assign]
+        operation_ids.append(
+            self.service.submit_prepare(
+                draft["draft_id"], idempotency_key="prepare-cancel"
+            ).id
+        )
+        record = wait_until(
+            self,
+            lambda: (
+                self.journal.get_operation(operation_ids[0])
+                if self.journal.get_operation(operation_ids[0]).state.terminal
+                else None
+            ),
+        )
+        self.assertEqual(OperationState.CANCELLED, record.state)
+        self.assertEqual(1, len(self.ops.copies))
+
+    def test_prepare_refuses_pinned_files_that_changed_since_save(self) -> None:
+        draft = self.service.create_draft(DEEPSEEK_DRAFT)
+        context = self.root / "home" / "deploy" / "deepseek-v4.1-flash"
+        (context / PATCH).write_bytes(b"edited after review")
+        with self.assertRaises(RecipeError) as raised:
+            self.service.submit_prepare(draft["draft_id"], idempotency_key="prepare")
+        self.assertEqual("local_image_changed", raised.exception.code)
+        self.assertEqual([], self.ops.builds)
 
 
 if __name__ == "__main__":
