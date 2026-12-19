@@ -485,7 +485,8 @@ All setup routes work in setup mode. None of them changes anything on a node.
   returns `model` (repository, resolved 40-character `revision`, `gated`,
   `license`, `architectures`, `max_position_embeddings`, `quantization`,
   `parameter_count`, `weight_format`, `weight_files`, `weight_bytes`,
-  `warnings`, `requires_remote_code`), `fit` (one estimate per node count up to
+  `warnings`, `requires_remote_code`, `routed_experts`, `attention_heads`,
+  `kv_heads`), `fit` (one estimate per node count up to
   `min(configured nodes, 4)`) and `suggested` (`served_alias`, `display_name`
   and `settings`). `suggested.settings` holds every recipe setting with the
   default `POST /api/v1/recipes` applies when the placement is every configured
@@ -513,10 +514,10 @@ resource:
   "draft_id": "r-0123456789ab",
   "display_name": "Qwen3-8B",
   "served_alias": "qwen3-8b",
-  "model": {"repo_id": "Qwen/Qwen3-8B", "revision": "b968826d9c46dd6066d109eabc6255188de91218", "weight_bytes": 16381516776, "weight_files": [["model-00001-of-00005.safetensors", 3996250744]], "max_position_embeddings": 40960, "architectures": ["Qwen3ForCausalLM"], "quantization": null, "gated": false, "needs_remote_code": false},
+  "model": {"repo_id": "Qwen/Qwen3-8B", "revision": "b968826d9c46dd6066d109eabc6255188de91218", "weight_bytes": 16381516776, "weight_files": [["model-00001-of-00005.safetensors", 3996250744]], "max_position_embeddings": 40960, "architectures": ["Qwen3ForCausalLM"], "quantization": null, "gated": false, "needs_remote_code": false, "routed_experts": null, "attention_heads": 32, "kv_heads": 8},
   "runtime": {"release_tag": "v0.31.0", "reference": "vllm/vllm-openai@sha256:<64 hex>", "arm64_digest": "sha256:<64 hex>", "cuda_variant": "default"},
   "placement": {"node_ids": ["spark-a", "spark-b"], "head_node_id": "spark-a"},
-  "settings": {"max_model_len": 32768, "max_num_seqs": 8, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.85, "kv_cache_dtype": "auto", "enable_prefix_caching": true, "trust_remote_code": false, "enforce_eager": false, "tool_call_parser": null, "reasoning_parser": null, "port": 8000, "startup_timeout_s": 2400},
+  "settings": {"max_model_len": 32768, "max_num_seqs": 8, "max_num_batched_tokens": 16384, "gpu_memory_utilization": 0.85, "kv_cache_dtype": "auto", "enable_prefix_caching": true, "trust_remote_code": false, "enforce_eager": false, "tool_call_parser": null, "reasoning_parser": null, "parallelism": "tensor", "port": 8000, "startup_timeout_s": 2400},
   "status": "draft",
   "profile_id": null,
   "last_operation_id": null,

@@ -29,11 +29,15 @@ Paste a model link and press **Inspect**. Accepted forms:
 The controller resolves the revision to its 40-character commit and pins the
 draft to it. It reads the model API document and `config.json` at that commit
 and shows the weight size and format, quantization, parameter count, maximum
-context, architecture, license, and whether the repository is gated. It also
-estimates the fit for one node up to the number of configured nodes (at most
-four): weights split evenly across nodes must leave at least 5% of 85% of
-128 GiB per node for KV cache and activations. The estimate is
-arithmetic, not a qualification.
+context, architecture, license, whether the repository is gated, and, from
+`config.json`, the attention and KV heads and the routed experts. It also
+estimates the
+fit for one node up to the number of configured nodes (at most four): weights
+split evenly across nodes must leave at least 5% of 85% of 128 GiB per node
+for KV cache and activations. The estimate is arithmetic, not a
+qualification. It assumes tensor parallelism; with expert parallelism every
+node also holds a full copy of the non-expert weights, so each node needs
+more than the estimate shows.
 
 For gated or private repositories, set `HF_TOKEN` in the controller's
 environment so it can read `config.json`, and run `hf auth login` on every
@@ -50,9 +54,10 @@ node for the download. See [Configuration](CONFIGURATION.md#environment-variable
 - **CUDA build.** `default` or `cu129` in the UI; the API also accepts
   `cu130`. These map to the image tags `vX.Y.Z`, `vX.Y.Z-cu129` and
   `vX.Y.Z-cu130`.
-- **Nodes.** One to eight configured nodes, used as one tensor-parallel group.
-  The head node (rank 0) serves the endpoint. All selected nodes must report
-  the same home directory and have the same first model root.
+- **Nodes.** One to eight configured nodes, one rank per node; the
+  `parallelism` setting chooses how the model is split across them. The head
+  node (rank 0) serves the endpoint. All selected nodes must report the same
+  home directory and have the same first model root.
 - **Served model name.** The exact alias clients use and readiness checks,
   `[a-z0-9][a-z0-9._-]{0,63}`. The default is derived from the model name.
 
@@ -71,11 +76,33 @@ defaults the inspect response suggests:
 | `trust_remote_code` | `true` only if the repository ships custom code | boolean; required for such repositories |
 | `tool_call_parser` | none | a vLLM parser name, `[a-z0-9_]{1,40}`; also enables auto tool choice |
 | `reasoning_parser` | none | a vLLM parser name, `[a-z0-9_]{1,40}` |
+| `parallelism` | `tensor` | `tensor` or `expert`; see below |
 | `port` | 8000, 8888 or 8080, whichever every node allows | 1,024–65,535, inside every selected node's `endpoint_ports` |
 | `startup_timeout_s` | 2,400 | 120–14,400 (API only) |
 
 Enable `trust_remote_code` only after reviewing the repository's code: vLLM
 then runs that code on every node.
+
+`parallelism` decides how the selected nodes share the model:
+
+- `tensor` (default): the nodes form one tensor-parallel group of the node
+  count. When `config.json` names the attention heads, the node count must
+  divide them, and must divide or be a multiple of the KV heads; for example,
+  a model with 64 heads cannot run on six nodes. vLLM would refuse such a
+  split only at load, after the serving model was stopped.
+- `expert`: one data-parallel and expert-parallel rank per node, for
+  mixture-of-experts models. Attention and other non-expert weights are
+  replicated on every node and the routed experts are split across them. It
+  needs at least two nodes, and the routed experts named in `config.json`
+  (the first of `num_experts`, `moe_num_experts`, `n_routed_experts` and
+  `num_local_experts`, as vLLM reads them) must divide by the node count; for
+  example, 384 experts on six nodes gives 64 per node. vLLM would accept an
+  uneven split, but every step would then wait for the rank holding the most
+  experts. `max_num_seqs` and `max_num_batched_tokens` apply to each rank.
+
+A draft that breaks these rules is refused when it is saved
+(`invalid_placement`, or `invalid_setting` for an expert-parallel draft of a
+model without routed experts).
 
 **Save recipe** stores the draft as `<data dir>/recipes/r-<id>.json`. Editing a
 prepared draft resets it to `draft`; **Edit as new** copies it. Deleting a
@@ -119,8 +146,9 @@ On each selected node the controller then:
    run: recent releases detect the GPU while building their argument parser,
    and prepare never claims the GPU, so it cannot disturb a model that is
    still serving.
-4. For more than one node, checks that the release's engine arguments include
-   `--nnodes`, and fails otherwise.
+4. For a tensor-parallel placement of more than one node, checks that the
+   release's engine arguments include `--nnodes`; for an expert-parallel
+   placement, that they include `--all2all-backend`. It fails otherwise.
 5. Downloads the pinned revision with `huggingface_hub.snapshot_download`
    inside the pinned image (capped at 4 GiB of memory), as the node user, into
    `<model root>/<org>--<name>-<commit[:8]>`. The node's token file is mounted
@@ -207,10 +235,15 @@ Each rank runs as a Docker container named `dgxc-<profile-id>` with host
 networking, `--ipc host`, `--gpus all`, the model root mounted read-only at
 `/models`, and the Docker volume `dgx-spark-controller-cache` at
 `/root/.cache`. The command is `vllm serve /models/<model dir>` with the saved
-settings. With several nodes, the ranks use vLLM's multiprocessing backend
-(`--nnodes`, `--node-rank`, `--master-addr`, master port 29501, workers
-`--headless`). Collective traffic is bound to the interface that owns the
-rank's cluster address. The controller prefers a /24 shared by a head cluster
+settings. With several tensor-parallel nodes, the ranks use vLLM's
+multiprocessing backend (`--nnodes`, `--node-rank`, `--master-addr`, master
+port 29501, workers `--headless`). Expert-parallel ranks run
+`--tensor-parallel-size 1 --enable-expert-parallel --data-parallel-size <nodes>
+--data-parallel-size-local 1` with the head's address as
+`--data-parallel-address`, RPC port 29501 and
+`--all2all-backend allgather_reducescatter`; the other ranks add
+`--data-parallel-start-rank <rank> --headless`. Collective traffic is bound to
+the interface that owns the rank's cluster address. The controller prefers a /24 shared by a head cluster
 address and a cluster address on every worker, and otherwise uses management
 addresses. `/dev/infiniband` is passed through when present.
 
@@ -287,7 +320,11 @@ The exact boundaries of what a node may remove are in
   carry the `generated-recipe-unqualified` invariant. A successful load proves
   readiness and one completion for that load only.
 - **Multi-node needs `--nnodes`.** Releases whose `vllm serve` lacks
-  `--nnodes` fail during prepare for placements with more than one node.
+  `--nnodes` fail during prepare for tensor-parallel placements with more than
+  one node, and releases without `--all2all-backend` fail for expert-parallel
+  placements.
+- **Expert parallelism uses `allgather_reducescatter` only.** GB10 has no
+  GPUDirect RDMA, so the DeepEP and Mooncake all-to-all backends cannot run.
 - **Same user and model root.** Multi-node placements need the same home
   directory and first model root on every node.
 - **Cleanup is explicit.** A failed prepare removes only its own directory.

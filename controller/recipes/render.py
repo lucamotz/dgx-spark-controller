@@ -295,7 +295,10 @@ def prepare_environment(
         "STATUS_FILE": status_file,
         "EXPECTED_FILES": expected_files,
         "REQUIRED_FREE_BYTES": str(required_free),
-        "CHECK_MULTINODE": _flag(draft.node_count > 1),
+        "CHECK_MULTINODE": _flag(
+            draft.node_count > 1 and draft.settings.parallelism == "tensor"
+        ),
+        "CHECK_EXPERT_PARALLEL": _flag(draft.settings.parallelism == "expert"),
     }
 
 
@@ -366,11 +369,17 @@ def _recipe_revision(
 
 
 def _command_fragments(
-    draft: RecipeDraft, model_dir: str, node_count: int
+    draft: RecipeDraft, model_dir: str, node_count: int, master_address: str
 ) -> list[str]:
-    """The ``vllm serve`` argv that readiness requires in the running process."""
+    """The ``vllm serve`` argv that readiness requires in the running process.
+
+    Expert parallelism runs one data-parallel rank per node; only the head
+    serves the API and the others add ``--data-parallel-start-rank`` and
+    ``--headless``, which the shared fragments leave out.
+    """
     settings = draft.settings
-    return [
+    expert = settings.parallelism == "expert"
+    fragments = [
         VLLM_EXECUTABLE,
         "serve",
         f"/models/{model_dir}",
@@ -381,7 +390,7 @@ def _command_fragments(
         "--port",
         str(settings.port),
         "--tensor-parallel-size",
-        str(node_count),
+        "1" if expert else str(node_count),
         "--max-model-len",
         str(settings.max_model_len),
         "--max-num-seqs",
@@ -393,6 +402,22 @@ def _command_fragments(
         "--kv-cache-dtype",
         settings.kv_cache_dtype,
     ]
+    if expert:
+        # GB10 has no GPUDirect RDMA, so DeepEP and Mooncake EP cannot run.
+        fragments += [
+            "--enable-expert-parallel",
+            "--data-parallel-size",
+            str(node_count),
+            "--data-parallel-size-local",
+            "1",
+            "--data-parallel-address",
+            master_address,
+            "--data-parallel-rpc-port",
+            MASTER_PORT,
+            "--all2all-backend",
+            "allgather_reducescatter",
+        ]
+    return fragments
 
 
 def _artifact_id(draft: RecipeDraft) -> str:
@@ -432,7 +457,10 @@ def render_recipe(
         "MODEL_DIR": model_dir,
         "SERVED_MODEL_NAME": draft.served_alias,
         "PORT": str(settings.port),
-        "TENSOR_PARALLEL_SIZE": str(node_count),
+        "PARALLELISM": settings.parallelism,
+        "TENSOR_PARALLEL_SIZE": str(
+            1 if settings.parallelism == "expert" else node_count
+        ),
         "NNODES": str(node_count),
         "MASTER_ADDR": master_address,
         "MASTER_PORT": MASTER_PORT,
@@ -533,7 +561,7 @@ def render_recipe(
             "process_identity": {
                 "executable_path": VLLM_EXECUTABLE,
                 "required_command_fragments": _command_fragments(
-                    draft, model_dir, node_count
+                    draft, model_dir, node_count, master_address
                 ),
             },
             "expected_alias": draft.served_alias,
@@ -553,7 +581,10 @@ def render_recipe(
             "executable_path": VLLM_EXECUTABLE,
             "build_revision": head_facts.vllm_version,
             "architecture": "linux/arm64",
-            "required_features": ["generated-recipe", f"tensor-parallel-{node_count}"],
+            "required_features": [
+                "generated-recipe",
+                f"{settings.parallelism}-parallel-{node_count}",
+            ],
         },
         "safety": {
             "require_script_hash": True,

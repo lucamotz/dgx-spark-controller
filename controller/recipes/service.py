@@ -580,6 +580,9 @@ class RecipeService:
             quantization=info.quantization,
             gated=bool(info.gated),
             needs_remote_code=info.requires_remote_code,
+            routed_experts=info.routed_experts,
+            attention_heads=info.attention_heads,
+            kv_heads=info.kv_heads,
         )
         return model, info
 

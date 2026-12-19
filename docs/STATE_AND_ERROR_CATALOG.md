@@ -254,9 +254,9 @@ errors: `auth_failed`, `host_key_untrusted`, `host_key_changed`,
 | `unsupported_weight_format` | the revision has no safetensors weights for vLLM |
 | `invalid_model`, `model_revision_unpinned`, `model_has_no_weights` | model facts unusable |
 | `invalid_release`, `runtime_unpinned` | release or image digest unusable |
-| `invalid_setting`, `context_exceeds_model`, `remote_code_required` | settings out of bounds, context above the model maximum, custom code not opted in |
+| `invalid_setting`, `context_exceeds_model`, `remote_code_required` | settings out of bounds or expert parallelism for a model without routed experts, context above the model maximum, custom code not opted in |
 | `invalid_alias`, `invalid_recipe`, `invalid_recipe_id`, `unsupported_recipe` | draft fields or stored file invalid |
-| `invalid_placement`, `node_not_configured`, `port_not_allowed`, `model_root_mismatch` | placement does not fit the configured nodes |
+| `invalid_placement`, `node_not_configured`, `port_not_allowed`, `model_root_mismatch` | placement does not fit the configured nodes, or the node count does not split the attention or KV heads (tensor) or divide the routed experts (expert parallelism) |
 | `recipe_not_found`, `recipe_busy` | unknown draft; draft is being prepared or deleted |
 | `recipe_prepared` | `DELETE /api/v1/recipes/{id}` on a draft with generated profiles or `node_files_left`; use the journaled delete |
 | `profile_in_use` | a deployment of one of the recipe's profiles is not stopped, or a lifecycle operation for one of them is queued or running (also raised inside a delete when a lifecycle operation holds a node lease) |
@@ -266,7 +266,7 @@ errors: `auth_failed`, `host_key_untrusted`, `host_key_changed`,
 
 A failed `prepare` operation finishes with event code `prepare_failed` and one
 of these `error.code` values: `prepare_failed` (a node reported failure, for
-example disk space, image pull, download or `--nnodes` support),
+example disk space, image pull, download, or `--nnodes` or `--all2all-backend` support),
 `prepare_timeout`, `prepare_unobservable`, `prepare_incomplete`,
 `prepare_mismatch` (nodes disagree on image, version or weights),
 `home_directory_mismatch`, `model_root_mismatch`, `port_not_allowed`,
