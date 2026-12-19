@@ -7,7 +7,7 @@ contact a DGX Spark, run SSH against a real host, or change a remote model.
 ## Set up
 
 ```bash
-uv venv --python 3.14 .venv            # or: python3 -m venv .venv
+uv venv --python 3.14 .venv
 uv pip install --python .venv/bin/python -e '.[dev]'
 .venv/bin/pre-commit install
 ```
@@ -31,8 +31,9 @@ exported helpers that need no DOM. Without a system Node.js, the runtime that
 pre-commit provisions for the ESLint and markdownlint hooks works too, for
 example `~/.cache/pre-commit/repo*/node_env-lts/bin/node`.
 
-One recipe test runs `prepare.sh` and needs GNU coreutils; it is skipped
-elsewhere, for example on macOS.
+The `prepare.sh` contract tests in `test_recipes.py` need GNU coreutils and run
+only on Linux. The PyObjC launcher test runs only on macOS with the `desktop`
+extra.
 
 ## What the tests cover
 

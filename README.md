@@ -42,9 +42,10 @@ macOS machine, talks to the Sparks over SSH, and serves a browser UI on
 
 ## Quick start
 
-Requirements: Python 3.12+, an OpenSSH client, and SSH key access to your Sparks
-(the wizard helps you set this up). On the Sparks: Docker usable by your user,
-the NVIDIA Container Toolkit, and `loginctl enable-linger` for that user.
+Requirements: Python 3.12+, [uv](https://docs.astral.sh/uv/), an OpenSSH
+client, and SSH key access to your Sparks (the wizard helps you set this up).
+On the Sparks: Docker usable by your user, the NVIDIA Container Toolkit, and
+`loginctl enable-linger` for that user.
 
 ```bash
 git clone https://github.com/lucamotz/dgx-spark-controller.git
