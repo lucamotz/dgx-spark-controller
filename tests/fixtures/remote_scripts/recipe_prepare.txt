@@ -44,11 +44,21 @@ if [ -r "$status" ]; then
 fi
 ### call 6: node=spark-1 timeout=60 check=False
 set -u
-systemctl --user stop dgx-prepare-00aa11bb22.service >/dev/null 2>&1 || true
+unit=dgx-prepare-00aa11bb22.service
 container=dgxc-prepare-00aa11bb22
-for _ in $(seq 1 30); do
-  docker container inspect "$container" >/dev/null 2>&1 || exit 0
+systemctl --user stop --no-block "$unit" >/dev/null 2>&1 || true
+deadline=$((SECONDS + 30))
+gone=0
+while [ "$SECONDS" -lt "$deadline" ]; do
   docker rm --force "$container" >/dev/null 2>&1 || true
+  active=$(systemctl --user show "$unit" -p ActiveState --value \
+    2>/dev/null || printf inactive)
+  case "$active" in
+    inactive|failed) gone=$((gone + 1)) ;;
+    *) gone=0 ;;
+  esac
+  if docker container inspect "$container" >/dev/null 2>&1; then gone=0; fi
+  if [ "$gone" -ge 2 ]; then exit 0; fi
   sleep 1
 done
 exit 1

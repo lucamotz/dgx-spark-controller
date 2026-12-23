@@ -12,7 +12,7 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from harness import BashExecutor
 from recipe_fakes import DIGEST, IMAGE_ID, stub_bin
@@ -86,44 +86,88 @@ class PrepareStatusTests(unittest.TestCase):
 
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
 class StopPrepareScriptContractTests(unittest.TestCase):
-    """Stopping a prepare returns only once its download container is gone."""
+    """Stopping a prepare ends its download and leaves no container behind.
 
-    def run_stop(self, inspections_while_present: int) -> tuple[bool, list[str]]:
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            log = root / "docker.log"
-            # ``container inspect`` succeeds while the container still exists.
-            stub_bin(
-                root,
-                "docker",
-                'echo "$*" >> "$DOCKER_LOG"\n'
-                'if [ "$1 $2" = "container inspect" ]; then\n'
-                '  n=$(grep -c "^container inspect" "$DOCKER_LOG")\n'
-                '  [ "$n" -le "$PRESENT" ]\n'
-                "fi\n",
-            )
-            stub_bin(root, "systemctl", "exit 0\n")
-            bin_dir = stub_bin(root, "sleep", "exit 0\n")
-            executor = BashExecutor(
-                {
-                    "PATH": f"{bin_dir}:/usr/bin:/bin",
-                    "DOCKER_LOG": str(log),
-                    "PRESENT": str(inspections_while_present),
-                }
-            )
-            result = SSHRecipeNodeOps(executor).stop_prepare("spark-a", "00aa11bb22")
-            return result.ok, log.read_text().splitlines()
+    On the stub node, the files ``client`` and ``container`` stand for a running
+    ``docker run`` and its container. The container ignores SIGTERM, so the unit
+    stops only once the container is removed.
+    """
+
+    CONTAINER = "dgxc-prepare-00aa11bb22"
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.log = self.root / "docker.log"
+        self.client = self.root / "client"
+        self.container = self.root / "container"
+
+    def _stop(self, *, on_remove: str = "", on_inspect: str = "") -> bool:
+        """Run the stop script; the arguments are what else happens on the node."""
+        # Give each hook the number of its call, starting at 1.
+        count = 'n=$(grep -c "^$1 " docker.log); '
+        stub_bin(
+            self.root,
+            "docker",
+            f'cd {self.root}; echo "$*" >> docker.log; {count}\n'
+            'case "$1 $2" in\n'
+            f'  "rm --force") {on_remove or "rm -f client container"} ;;\n'
+            f'  "container inspect") {on_inspect or ":"}; [ -e container ] ;;\n'
+            "esac\n",
+        )
+        stub_bin(
+            self.root,
+            "systemctl",
+            f"cd {self.root}\n"
+            'case "$*" in\n'
+            '  *"stop --no-block"*) ;;\n'
+            "  *stop*) while [ -e client ]; do /bin/sleep 0.1; done ;;\n"
+            "  *show*) if [ -e client ]; then echo deactivating;"
+            " else echo inactive; fi ;;\n"
+            "esac\n",
+        )
+        bin_dir = stub_bin(self.root, "sleep", "exit 0\n")
+        executor = BashExecutor({"PATH": f"{bin_dir}:/usr/bin:/bin"})
+        ops = SSHRecipeNodeOps(executor)
+        return ops.stop_prepare("spark-a", "00aa11bb22").ok
+
+    def test_ends_a_download_that_ignores_sigterm(self) -> None:
+        self.client.touch()
+        self.container.touch()
+        self.assertTrue(self._stop())
+        self.assertFalse(self.container.exists())
+        self.assertIn(f"rm --force {self.CONTAINER}", self.log.read_text())
+
+    def test_removes_a_container_that_starts_after_the_stop(self) -> None:
+        for client_is_alive in (True, False):
+            with self.subTest(client_is_alive=client_is_alive):
+                self.log.unlink(missing_ok=True)
+                if client_is_alive:
+                    self.client.touch()
+                # Docker creates the container just after the first look for it.
+                self.assertTrue(
+                    self._stop(
+                        on_remove="[ $n = 1 ] || rm -f client container",
+                        on_inspect='[ $n != 1 ] || { trap "touch container" EXIT; }',
+                    )
+                )
+                self.assertFalse(self.container.exists())
 
     def test_waits_for_an_asynchronous_container_removal(self) -> None:
-        ok, calls = self.run_stop(inspections_while_present=3)
-        self.assertTrue(ok)
-        self.assertEqual(4, sum(c.startswith("container inspect") for c in calls))
-        self.assertIn("rm --force dgxc-prepare-00aa11bb22", calls)
+        self.client.touch()
+        self.container.touch()
+        self.assertTrue(self._stop(on_remove="[ $n -lt 4 ] || rm -f client container"))
+        self.assertFalse(self.container.exists())
+
+    def test_waits_until_the_unit_has_stopped(self) -> None:
+        # The container that inspects the image has no name and ends by itself.
+        self.client.touch()
+        self.assertTrue(self._stop(on_remove="[ $n -lt 4 ] || rm -f client"))
+        self.assertFalse(self.client.exists())
 
     def test_reports_a_container_that_never_goes_away(self) -> None:
-        ok, calls = self.run_stop(inspections_while_present=1000)
-        self.assertFalse(ok)
-        self.assertEqual(30, sum(c.startswith("container inspect") for c in calls))
+        self.container.touch()
+        with patch("controller.recipes.nodeops.PREPARE_STOP_SECONDS", 1):
+            self.assertFalse(self._stop(on_remove="false"))
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
