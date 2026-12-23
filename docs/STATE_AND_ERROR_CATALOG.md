@@ -28,7 +28,7 @@ progress; there is no separate deployment transition table.
 
 | Observed state | Written when |
 | --- | --- |
-| `starting` | a load or a maintenance restore is about to start the ranks |
+| `starting` | a load, its rollback or a maintenance restore is about to start the ranks |
 | `ready` | readiness is proven: a load commits or finds the placement already ready, a restore or rollback restarts it, or reconciliation observes it |
 | `stopped` | release is proven on every node: unload, recovery, a load that takes all of its nodes, a maintenance stop, or a failed restore whose ranks were stopped; reconciliation also records an absent deployment |
 | `failed` | a load was rolled back, a crash report confirmed a crash, or a quality report found the output degraded; after either report the desired state stays `ready` |

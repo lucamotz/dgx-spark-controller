@@ -803,6 +803,9 @@ class OperationOrchestrator:
                 # A rank that may still run must keep the ranks it needs.
                 self._verifier.wait_idle(operation_id, spec, [node_id])
             self._verifier.wait_idle(operation_id, spec, spec.node_ids)
+            self._save_deployment(
+                operation_id, spec, desired="ready", observed="starting"
+            )
             for assignment in sorted(
                 spec.assignments, key=lambda item: (not item.is_worker, item.node_id)
             ):
