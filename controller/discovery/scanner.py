@@ -173,7 +173,6 @@ def classify(
     open_ports: Iterable[int],
     served_models: Iterable[str],
     mdns_names: Iterable[str] = (),
-    ssh_open: bool | None = None,
 ) -> Candidate:
     """Score one host from already-collected raw evidence; performs no I/O.
 
@@ -183,8 +182,7 @@ def classify(
     ip = ipaddress.IPv4Address(str(address).strip())
     ports = tuple(sorted({p for p in open_ports if type(p) is int and 0 < p < 65536}))
     banner = sanitize_banner(ssh_banner)
-    if ssh_open is None:
-        ssh_open = SSH_PORT in ports or banner is not None
+    ssh_open = SSH_PORT in ports or banner is not None
     models = _clean_model_ids(served_models)
     names = _clean_hostnames([hostname or "", *mdns_names])
 
@@ -440,7 +438,6 @@ def scan(
             open_ports=[SSH_PORT, *found.model_ports],
             served_models=found.models,
             mdns_names=names.get(host, ()),
-            ssh_open=True,
         )
         for host, found in evidence.items()
     ]

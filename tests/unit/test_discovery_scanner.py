@@ -97,8 +97,6 @@ class ClassifyTests(unittest.TestCase):
         self.assertEqual(result.confidence, "low")
         self.assertFalse(result.likely_spark)
         self.assertIn("onboarding needs SSH", result.reasons[-1])
-        forced = candidate(hostname="spark-1a2b", open_ports=(22,), ssh_open=False)
-        self.assertEqual(forced.confidence, "low")
         from_banner = candidate(
             hostname="spark-1a2b", open_ports=(), ssh_banner="SSH-2.0-x"
         )
