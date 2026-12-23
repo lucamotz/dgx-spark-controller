@@ -410,7 +410,7 @@ class ClusterUpdateEngine:
         try:
             status = self.node_ops.start_run(node_id, mode)
         except UpdateNodeError as error:
-            status = self._adopt_lost_start(node_id, mode)
+            status = self._adopt_lost_start(node_id, mode, error)
             if status.state == "failed":
                 self.journal.advance(
                     update.operation_id,
@@ -423,25 +423,37 @@ class ClusterUpdateEngine:
             return RunStatus(state="failed", mode=mode, failed_step="conflict")
         return status
 
-    def _adopt_lost_start(self, node_id: str, mode: str) -> RunStatus:
-        """The run behind a start call whose answer was lost.
+    def _adopt_lost_start(
+        self, node_id: str, mode: str, start_error: UpdateNodeError
+    ) -> RunStatus:
+        """The run behind a start call that failed or whose answer was lost.
+
+        A download is never adopted: it changes nothing a retry would not redo.
+        """
+        if mode != "apply":
+            return _not_started(mode)
+        try:
+            return self._read_run(node_id, mode)
+        except UpdateNodeError:
+            if start_error.code != "node_unreachable":
+                return _not_started(mode)
+            # The install may be running, so it is polled like one that went silent.
+            return RunStatus(state="unknown", mode=mode, step="starting")
+
+    def _read_run(self, node_id: str, mode: str) -> RunStatus:
+        """The node's ``mode`` run, failed if the helper finished another run last.
 
         The download that precedes an apply rewrote the helper's state, so an
-        apply in that state is this operation's own. A download is never
-        adopted: it changes nothing a retry would not redo.
+        apply in that state is this operation's own.
         """
-        failed = RunStatus(state="failed", mode=mode, failed_step="starting")
-        if mode != "apply":
-            return failed
-        try:
+        status = self.node_ops.run_status(node_id)
+        if status.mode != mode or status.state == "interrupted":
+            # The helper may still be about to save its state or start its unit.
+            self._sleep(self._poll)
             status = self.node_ops.run_status(node_id)
-            if status.mode != mode or status.state == "interrupted":
-                # The helper may still be about to save its state or start its unit.
-                self._sleep(self._poll)
-                status = self.node_ops.run_status(node_id)
-        except UpdateNodeError:
-            return failed
-        return status if status.mode == mode else failed
+        if status.finished and status.mode != mode:
+            return _not_started(mode)
+        return status
 
     def _await_runs(
         self, update: _Update, mode: str, statuses: dict[str, RunStatus]
@@ -453,7 +465,7 @@ class ClusterUpdateEngine:
             for node_id, status in statuses.items():
                 if not status.finished:
                     with contextlib.suppress(UpdateNodeError):
-                        statuses[node_id] = self.node_ops.run_status(node_id)
+                        statuses[node_id] = self._read_run(node_id, mode)
             current = {
                 node_id: (status.state, status.step)
                 for node_id, status in statuses.items()
@@ -605,6 +617,10 @@ class ClusterUpdateEngine:
             message=message,
             result={**_result(update), "up_to_date": True},
         )
+
+
+def _not_started(mode: str) -> RunStatus:
+    return RunStatus(state="failed", mode=mode, step="starting", failed_step="starting")
 
 
 def _result(update: _Update) -> dict[str, Any]:
