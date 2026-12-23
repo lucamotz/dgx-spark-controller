@@ -14,7 +14,7 @@ import unittest
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 from harness import raises_code, wait_until
 
@@ -143,14 +143,21 @@ class ControllerApplicationTests(unittest.TestCase):
     ) -> None:
         self.build(MIMO_PROFILE, SINGLE_PROFILE)
         self._load_mimo()
+        self._wait_until(self.app.lifecycle_idle)
 
-        switch = self.app.submit_load(
-            {"profile_id": SINGLE_PROFILE.profile_id, "node_ids": [FIRST]},
-            idempotency_key="switch-to-one",
-        )
+        with patch.object(
+            self.transport, "observe", wraps=self.transport.observe
+        ) as observe:
+            switch = self.app.submit_load(
+                {"profile_id": SINGLE_PROFILE.profile_id, "node_ids": [FIRST]},
+                idempotency_key="switch-to-one",
+            )
+            self._wait_until(self.app.lifecycle_idle)
 
-        self.assertEqual("succeeded", self._wait_terminal(switch["id"])["state"])
-        self._wait_until(lambda: self.app.get_node(SECOND)["state"] == "idle")
+        self.assertEqual("succeeded", self.app.get_operation(switch["id"])["state"])
+        self.assertEqual("idle", self.app.get_node(SECOND)["state"])
+        # The page waits only for the operation's own nodes, so they come last.
+        self.assertEqual([call(SECOND), call(FIRST)], observe.call_args_list[-2:])
 
     def test_each_model_record_names_the_profile_it_describes(self) -> None:
         # Profiles that share weights share a model id; the UI tells them apart

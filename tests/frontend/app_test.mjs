@@ -169,3 +169,16 @@ test("an operation that begins on another page while a load runs is shown and fo
   await pass(15000);
   assert.equal(shown(), "fourth", "on the page, the user's choice counts");
 });
+
+test("after an operation the page asks again until its nodes were read", async () => {
+  openPageNamed("dashboard");
+  Object.assign(find("fourth"), { action: "unload", state: "succeeded", phase: "complete", updated_at: "2099-01-01T00:00:10Z" });
+  const node = (nodeState, last_refresh_at) => () => ({ ...bootstrap(), nodes: [nodeResource("spark-a", { state: nodeState, last_refresh_at })] });
+  routes["GET /bootstrap"] = node("ready", "2099-01-01T00:00:09Z");
+  await pass(1800);
+  assert.match(page.querySelector("#node-grid").textContent, /Ready/);
+  routes["GET /bootstrap"] = node("idle", "2099-01-01T00:00:11Z");
+  await pass(1800);
+  assert.match(page.querySelector("#node-grid").textContent, /Idle/);
+  routes["GET /bootstrap"] = bootstrap;
+});

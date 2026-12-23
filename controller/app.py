@@ -825,19 +825,17 @@ class ControllerApplication:
         )
 
     def _affected_node_ids(self, record: OperationRecord) -> tuple[str, ...]:
-        """Requested nodes plus configured nodes a switch stopped outside them."""
-        node_ids = list(record.node_ids)
-        placement = record.previous_placement or {}
-        observed = placement.get("observed_node_ids")
-        if isinstance(observed, list):
-            node_ids.extend(
-                node_id
-                for node_id in observed
-                if isinstance(node_id, str)
-                and node_id in self.nodes
-                and node_id not in node_ids
-            )
-        return tuple(node_ids)
+        """Configured nodes a switch stopped elsewhere, then the requested nodes.
+
+        The page shows the outcome once it finds the requested nodes read again.
+        """
+        observed = (record.previous_placement or {}).get("observed_node_ids")
+        elsewhere = [
+            node_id
+            for node_id in (observed if isinstance(observed, list) else ())
+            if node_id in self.nodes and node_id not in record.node_ids
+        ]
+        return (*elsewhere, *record.node_ids)
 
     def _run_reconcile(self, operation_id: str) -> None:
         operation, claimed = self.journal.claim_operation(operation_id)
