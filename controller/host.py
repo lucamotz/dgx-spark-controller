@@ -14,15 +14,14 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any, NamedTuple, NoReturn
+from typing import Any, NamedTuple
 
 from controller.app import ControllerApplication
 from controller.config import ConfigError, load_nodes, load_profiles
 from controller.discovery.hostkeys import ssh_known_hosts_options
 from controller.discovery.setup import (
-    DiscoveryBackend,
     FakeDiscoveryBackend,
     RealDiscoveryBackend,
     SetupService,
@@ -65,11 +64,6 @@ from controller.watchdog import DeploymentWatchdog
 
 logger = logging.getLogger(__name__)
 
-TransportFactory = Callable[
-    [tuple[NodeConfig, ...], tuple[ModelProfile, ...], AppPaths],
-    tuple[NodeTransport, RecipeNodeOps, UpdateNodeOps],
-]
-
 
 class ServiceHost:
     """Owns the long-lived services and the current application."""
@@ -83,11 +77,8 @@ class ServiceHost:
         profile_dirs: tuple[Path, ...] | None = None,
         database_path: Path | None = None,
         start_reconciliation: bool = True,
-        transport_factory: TransportFactory | None = None,
-        discovery_backend: DiscoveryBackend | None = None,
         catalog: CatalogClient | None = None,
         recipe_poll_interval_seconds: float = 5.0,
-        journal: OperationJournal | None = None,
     ) -> None:
         if mode not in {"live", "fake"}:
             raise ValueError("mode must be either 'live' or 'fake'")
@@ -98,12 +89,7 @@ class ServiceHost:
             paths.profiles_dir,
             paths.generated_profiles_dir,
         )
-        self._transport_factory = transport_factory or (
-            fake_transport_factory if mode == "fake" else live_transport_factory
-        )
-        self.journal = journal or OperationJournal(
-            str(database_path or paths.database_path)
-        )
+        self.journal = OperationJournal(str(database_path or paths.database_path))
         self._mutex = threading.RLock()
         self._app: ControllerApplication | None = None
         self._node_ops: RecipeNodeOps | None = None
@@ -113,8 +99,9 @@ class ServiceHost:
         self._closed = False
         self.setup = SetupService(
             paths=paths,
-            backend=discovery_backend
-            or (FakeDiscoveryBackend() if mode == "fake" else RealDiscoveryBackend()),
+            backend=FakeDiscoveryBackend()
+            if mode == "fake"
+            else RealDiscoveryBackend(),
             on_nodes_saved=self.request_reload,
         )
         self.recipes = RecipeService(
@@ -146,29 +133,6 @@ class ServiceHost:
         self.recipes.recover_interrupted()
         self.updates.start()
         self.watchdog.start()
-
-    @classmethod
-    def wrap(
-        cls,
-        application: ControllerApplication,
-        *,
-        paths: AppPaths,
-        catalog: CatalogClient | None = None,
-    ) -> ServiceHost:
-        """Serve an already-built application (tests and embedding).
-
-        The wrapped application is never rebuilt from configuration files.
-        """
-        host = cls(
-            paths=paths,
-            mode="fake",
-            nodes_path=paths.config_dir / "wrapped-nodes-absent.json",
-            journal=application.journal,
-            catalog=catalog,
-            transport_factory=_refuse_rebuild,
-        )
-        host._app = application
-        return host
 
     @property
     def app(self) -> ControllerApplication | None:
@@ -245,8 +209,10 @@ class ServiceHost:
         try:
             nodes = load_nodes(self.nodes_path)
             profiles = load_profiles(*self.profile_dirs, allow_empty=True)
-            transport, node_ops, update_ops = self._transport_factory(
-                nodes, profiles, self.paths
+            transport, node_ops, update_ops = (
+                build_fake_transport(nodes)
+                if self.mode == "fake"
+                else build_live_transport(nodes, profiles, self.paths)
             )
             app = ControllerApplication(
                 nodes=nodes,
@@ -283,16 +249,9 @@ class ServiceHost:
             ).start()
 
 
-def _refuse_rebuild(*_args: object) -> NoReturn:
-    raise RuntimeError("wrapped host cannot rebuild")
-
-
-def fake_transport_factory(
-    nodes: tuple[NodeConfig, ...],
-    profiles: tuple[ModelProfile, ...],
-    paths: AppPaths,
+def build_fake_transport(
+    nodes: Sequence[NodeConfig],
 ) -> tuple[NodeTransport, RecipeNodeOps, UpdateNodeOps]:
-    del profiles, paths
     transport = FakeNodeTransport(
         {
             node.node_id: FakeNode(
@@ -305,10 +264,8 @@ def fake_transport_factory(
     return transport, FakeRecipeNodeOps(node_ids), FakeUpdateNodeOps(node_ids)
 
 
-def live_transport_factory(
-    nodes: tuple[NodeConfig, ...],
-    profiles: tuple[ModelProfile, ...],
-    paths: AppPaths,
+def build_live_transport(
+    nodes: Sequence[NodeConfig], profiles: Sequence[ModelProfile], paths: AppPaths
 ) -> tuple[NodeTransport, RecipeNodeOps, UpdateNodeOps]:
     """Build the SSH transport and node operations from configuration alone."""
     endpoints = {node.node_id: _observed_endpoint(node, profiles) for node in nodes}

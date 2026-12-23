@@ -23,7 +23,6 @@ def start_parent_watchdog(
     server: Any,
     shutdown_started: threading.Event,
     *,
-    enabled: bool | None = None,
     getppid: Callable[[], int] = os.getppid,
     interval_seconds: float = 1.0,
 ) -> threading.Thread | None:
@@ -31,15 +30,8 @@ def start_parent_watchdog(
 
     The launcher opts in through ``DGX_CONTROLLER_EXIT_WITH_PARENT=1``.
     """
-    requested = (
-        os.environ.get("DGX_CONTROLLER_EXIT_WITH_PARENT") == "1"
-        if enabled is None
-        else enabled
-    )
-    if not requested:
+    if os.environ.get("DGX_CONTROLLER_EXIT_WITH_PARENT") != "1":
         return None
-    if interval_seconds <= 0:
-        raise ValueError("parent watchdog interval must be positive")
     expected_parent = getppid()
     if expected_parent <= 1:
         return None
