@@ -180,12 +180,16 @@ async function identify(entry) {
       user: entry.user,
       key_id: entry.keyId,
     });
-    entry.identity = identity.ok ? identity : null;
-    entry.error = identity.ok ? null : identity;
-    if (!identity.ok) return;
-    entry.nodeId ||= identity.suggested.id;
-    entry.displayName ||= identity.suggested.display_name;
-    entry.modelRoot ||= identity.suggested.model_roots[0];
+    if (identity.ok) {
+      entry.identity = identity;
+      entry.error = null;
+      entry.nodeId ||= identity.suggested.id;
+      entry.displayName ||= identity.suggested.display_name;
+      entry.modelRoot ||= identity.suggested.model_roots[0];
+    } else {
+      entry.identity = null;
+      entry.error = identity;
+    }
   });
 }
 
@@ -277,8 +281,9 @@ function updateNodeField({ dataset, value }) {
   }
 }
 
-function copyableCommand(command, label) {
-  return `<div class="setup-command"><code>${escapeHTML(command)}</code><button class="text-button" type="button" data-setup-action="copy" data-copy="${escapeHTML(command)}">${label}</button></div>`;
+// A command or public key with a button that copies it.
+function copyableText(text, buttonLabel) {
+  return `<div class="setup-command"><code>${escapeHTML(text)}</code><button class="text-button" type="button" data-setup-action="copy" data-copy="${escapeHTML(text)}">${escapeHTML(buttonLabel)}</button></div>`;
 }
 
 function renderCandidate(candidate) {
@@ -318,7 +323,7 @@ function nodeInput(entry, field, label, attributes = "") {
 function renderIdentifyError({ message, copy_id_command: command }) {
   return `<div class="setup-error"><strong>${escapeHTML(message)}</strong>${command ? `
     <p>Authorise the key by running this in your own terminal (it asks for the node password there, never here):</p>
-    ${copyableCommand(command, "Copy")}` : ""}</div>`;
+    ${copyableText(command, "Copy")}` : ""}</div>`;
 }
 
 function renderIdentity(entry) {
@@ -413,7 +418,7 @@ function renderConnectStep() {
     <section class="diagnostics-card setup-section">
       ${cardHeading("Step 2", "Connect and identify", `<button class="button button-secondary" type="button" data-setup-action="keygen" ${wizard.busy.has("keygen") ? "disabled" : ""}>Create a controller SSH key</button>`)}
       <p class="card-copy">Use the key NVIDIA Sync created, your own SSH key, or a dedicated controller key. The controller authenticates with keys only.</p>
-      ${wizard.generatedPublicKey ? copyableCommand(wizard.generatedPublicKey, "Copy public key") : ""}
+      ${wizard.generatedPublicKey ? copyableText(wizard.generatedPublicKey, "Copy public key") : ""}
       ${nodes.map(renderNode).join("") || emptyState("No nodes selected", "Select scan results or add a host above.")}
     </section>`;
 }

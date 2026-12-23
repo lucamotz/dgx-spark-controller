@@ -183,14 +183,12 @@ async function saveRecipe() {
 
 async function prepare(recipe) {
   const { local_image: localImage, release_tag: releaseTag } = recipe.runtime;
-  const nodes = `${recipe.node_count} node(s)`;
-  const image = localImage
-    ? `The head node builds local image ${localImage} and copies it to the other nodes; each of ${nodes}`
-    : `Each of ${nodes} pulls vLLM ${releaseTag} and`;
   const gib = (recipe.model.weight_bytes / 1024 ** 3).toFixed(1);
   const confirmed = await ctx.requestConfirmation({
     title: `Prepare ${recipe.display_name}?`,
-    message: `${image} downloads ${gib} GiB of weights into its model root. The running model is not touched.`,
+    message: localImage
+      ? `The head node builds local image ${localImage} and copies it to the other nodes; each of ${recipe.node_count} node(s) downloads ${gib} GiB of weights into its model root. The running model is not touched.`
+      : `Each of ${recipe.node_count} node(s) pulls vLLM ${releaseTag} and downloads ${gib} GiB of weights into its model root. The running model is not touched.`,
     confirmLabel: "Start preparation",
   });
   if (!confirmed) return;
@@ -381,6 +379,7 @@ function formSelect(binding, values, selected) {
   return `<select class="select-input" ${binding}>${values.map((value) => selectOption(value, value, value === selected)).join("")}</select>`;
 }
 
+// `attributes` is fixed markup.
 function formInput(binding, value, attributes = "") {
   return `<input class="select-input" ${binding} value="${escapeHTML(value)}" ${attributes} />`;
 }
@@ -418,7 +417,8 @@ function renderForm(form) {
   return `
     <div class="recipe-form" id="recipe-form">
       <div class="setup-grid">
-        ${labelledField("vLLM runtime", `<select class="select-input" data-recipe-runtime>${runtimeOptions(form)}</select>${runtimeHelp(form)}`)}
+        <label class="field-group"><span class="field-label">vLLM runtime</span>
+          <select class="select-input" data-recipe-runtime>${runtimeOptions(form)}</select>${runtimeHelp(form)}</label>
         ${form.local_image ? "" : labelledField("CUDA build", formSelect(`data-recipe-field="cuda_variant"`, CUDA_VARIANTS, form.cuda_variant))}
         ${labelledField("Served model name", formInput(`data-recipe-field="served_alias"`, form.served_alias))}
         ${labelledField("Recipe name", formInput(`data-recipe-field="display_name"`, form.display_name))}

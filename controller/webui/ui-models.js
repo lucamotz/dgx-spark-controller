@@ -136,10 +136,12 @@ export function compatibleTargetNodes(state, profileId) {
 export function conflictWarning(conflicts) {
   const names = conflicts.map(({ node }) => node.name);
   const outside = conflicts.filter((entry) => entry.outsideSelection).map(({ node }) => node.name);
-  const [is, runs] = outside.length === 1 ? ["is", "runs"] : ["are", "run"];
-  const extra = outside.length
-    ? ` ${outside.join(", ")} ${is} not selected but ${runs} part of the same deployment, which cannot keep running on only some of its nodes.`
-    : "";
+  let extra = "";
+  if (outside.length === 1) {
+    extra = ` ${outside[0]} is not selected but runs part of the same deployment, which cannot keep running on only some of its nodes.`;
+  } else if (outside.length) {
+    extra = ` ${outside.join(", ")} are not selected but run part of the same deployment, which cannot keep running on only some of its nodes.`;
+  }
   return `This will stop the active model on ${names.join(", ")}.${extra} I have reviewed the affected placement and want to continue.`;
 }
 

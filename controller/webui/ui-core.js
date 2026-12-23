@@ -277,8 +277,8 @@ export function isNodeOnline(node) {
   return !["offline", "unknown"].includes(node.state);
 }
 
-/* Markup builders. Each escapes every value it inserts, so callers can pass
- * remote text straight through. */
+/* Markup builders. Each escapes the text it inserts, so callers can pass remote
+ * text straight through. A comment names the one argument that is markup. */
 
 export function statusBadge(label, tone) {
   return `<span class="status-badge" data-tone="${escapeHTML(tone)}">${escapeHTML(label)}</span>`;
@@ -315,18 +315,18 @@ export function operationProgress(operation, name, tone) {
     <progress class="progress-track" data-tone="${escapeHTML(tone)}" max="100" value="${escapeHTML(operation.progress_percent)}" aria-label="${escapeHTML(name)} ${percent} complete">${percent}</progress>`;
 }
 
-/* The next three take one argument (`aside`, `control`, `input`) that is markup:
- * the caller escapes what it puts there. */
-
+// `aside` is markup: the caller escapes it.
 export function cardHeading(eyebrow, title, aside = "") {
   return `<div class="card-heading-row"><div><p class="eyebrow">${escapeHTML(eyebrow)}</p><h2>${escapeHTML(title)}</h2></div>${aside}</div>`;
 }
 
+// `control` is markup: the caller escapes it.
 export function labelledField(label, control, help = "") {
   return `<label class="field-group"><span class="field-label">${escapeHTML(label)}</span>
     ${control}${help && `<span class="field-help">${escapeHTML(help)}</span>`}</label>`;
 }
 
+// `input` is markup: the caller escapes it.
 export function targetOption(input, name, detail = "") {
   return `<label class="target-option">${input}
     <span class="target-copy"><span class="target-name">${escapeHTML(name)}</span>${detail && `<span class="target-detail">${escapeHTML(detail)}</span>`}</span></label>`;
