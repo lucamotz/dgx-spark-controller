@@ -272,8 +272,9 @@ every node it installed files on (event `prepare_directory_removed`). If a
 node is unreachable or the unit still runs, the directory is kept, the
 event `prepare_cleanup_incomplete` names the node, and the recipe reports
 `node_files_left`; deleting the recipe removes that directory later.
-Stopping a prepare waits until its download container is gone, because
-Docker removes it asynchronously. Downloaded weights and the
+Stopping a prepare removes its download container, because the download ignores
+the stop signal, and waits up to 30 seconds until the unit and the container are
+gone. Downloaded weights and the
 pulled image are kept on purpose: the next prepare resumes the download, and
 recipes of the same model revision and release share them. To free that
 space, delete the recipe with **Also remove weights and image**

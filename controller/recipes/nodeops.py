@@ -44,7 +44,8 @@ from controller.transport.ssh import (
     SSHExecutor,
 )
 
-PREPARE_CONTAINER_WAIT_SECONDS = 30
+# Leaves time for a slow last "docker rm" within the script's SSH limit of 60 seconds.
+PREPARE_STOP_SECONDS = 30
 # Pulling the base release and copying the built image move many gigabytes.
 IMAGE_TRANSFER_TIMEOUT_SECONDS = 2 * 3600
 USER_RE = re.compile(r"[a-z_][a-z0-9_.-]{0,31}\Z")
@@ -302,14 +303,28 @@ fi
 
     def stop_prepare(self, node_id: str, prepare_id: str) -> CommandResult:
         unit = prepare_unit_name(prepare_id)
-        # Docker removes a stopped "docker run --rm" container asynchronously,
-        # so wait until it is gone: cleanup refuses while it still exists.
+        # The download ignores SIGTERM and "docker run" waits for it, so a blocking
+        # stop would last until systemd kills the unit after 90 seconds. Removing
+        # the container ends both. Look twice: a "docker run" that was just killed
+        # may have asked Docker for a container that appears a moment later. Docker or
+        # systemd not answering is no proof that anything is gone.
         script = f"""set -u
-systemctl --user stop {shlex.quote(unit)} >/dev/null 2>&1 || true
+unit={shlex.quote(unit)}
 container={shlex.quote(f"dgxc-prepare-{prepare_id}")}
-for _ in $(seq 1 {PREPARE_CONTAINER_WAIT_SECONDS}); do
-  docker container inspect "$container" >/dev/null 2>&1 || exit 0
+systemctl --user stop --no-block "$unit" >/dev/null 2>&1 || true
+deadline=$((SECONDS + {PREPARE_STOP_SECONDS}))
+gone=0
+while [ "$SECONDS" -lt "$deadline" ]; do
   docker rm --force "$container" >/dev/null 2>&1 || true
+  active=$(systemctl --user show "$unit" -p ActiveState --value 2>/dev/null)
+  case "$active" in
+    inactive|failed) gone=$((gone + 1)) ;;
+    *) gone=0 ;;
+  esac
+  found=$(docker ps --all --quiet --filter "name=^/$container\\$" 2>/dev/null) \\
+    || gone=0
+  if [ -n "$found" ]; then gone=0; fi
+  if [ "$gone" -ge 2 ]; then exit 0; fi
   sleep 1
 done
 exit 1
@@ -319,7 +334,7 @@ exit 1
             script,
             timeout_seconds=60,
             code="prepare_stop_failed",
-            failure="prepare container is still present",
+            failure="prepare unit or its container is still present",
             success="prepare unit stopped",
             report_stderr=False,
         )
