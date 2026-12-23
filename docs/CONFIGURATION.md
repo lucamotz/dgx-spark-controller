@@ -160,8 +160,8 @@ accepts `quantization`, `architecture`, `size_bytes`, `primary_size_bytes` and
 | `launch_mode` | `head-script` | `head-script` or `per-node` |
 | `node_environment` | `{}` | per-node overlays; only with `per-node`, exactly one per allowed node, and no key may repeat a `required_environment` key |
 
-SHA-256 values here, in `artifact` and in `local-images.json` may be written in
-upper or lower case.
+SHA-256 values here, in `artifact` and in `local-images.json` and a full git
+commit in `expected_recipe_commit` may be written in upper or lower case.
 
 With `head-script`, `environment_path` is an operator-owned file on the control
 node; the controller writes a mode-`0600` overlay next to it that changes only

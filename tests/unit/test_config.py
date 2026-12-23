@@ -239,6 +239,19 @@ class ConfigContractTests(unittest.TestCase):
         image = parse_local_images_document(images)[0]
         self.assertEqual({dockerfile: "ab" * 32}, image.files)
 
+    def test_a_git_commit_in_upper_case_is_the_same_commit(self):
+        # The nodes compare it with the lower-case output of git rev-parse.
+        data = _json(PROFILE_PATH)
+        for value, expected in (
+            ("AB" * 20, "ab" * 20),
+            ("AB" * 32, "ab" * 32),
+            ("Release-A", "Release-A"),  # the text of a recipe commit marker
+        ):
+            with self.subTest(value=value):
+                data["runner"]["expected_recipe_commit"] = value
+                runner = parse_profile_document(data).runner
+                self.assertEqual(expected, runner.expected_recipe_commit)
+
 
 if __name__ == "__main__":
     unittest.main()

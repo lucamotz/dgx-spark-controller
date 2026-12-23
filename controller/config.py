@@ -53,6 +53,7 @@ PROFILE_SCHEMA_VERSION = 1
 LOCAL_IMAGES_SCHEMA_VERSION = 1
 # Unlike domain.SHA256_RE, this accepts upper case too.
 _SHA256_RE = re.compile(r"[0-9a-fA-F]{64}")
+_GIT_COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 # Plain names joined by "/"; no segment can be "." or "..".
 _RELATIVE_PATH_RE = re.compile(
     r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,15}\Z"
@@ -170,6 +171,15 @@ def _sha256(value: Any, path: str) -> str:
     """Return the digest in lower case, as ``sha256sum`` prints it on the nodes."""
     message = "must be a 64-character SHA-256 hex digest"
     return _matching_string(value, path, _SHA256_RE, message).lower()
+
+
+def _recipe_commit(value: Any, path: str) -> str:
+    """Return a git commit in lower case, as ``git rev-parse`` prints it.
+
+    Any other text can only match a recipe commit marker and stays as it is.
+    """
+    text = _string(value, path)
+    return text.lower() if _GIT_COMMIT_RE.fullmatch(text) else text
 
 
 def _relative_path(value: Any, path: str) -> str:
@@ -539,7 +549,9 @@ def _parse_runner(value: Any, path: str) -> ScriptRunner:
             control_node_id=runner.nullable("control_node_id", _id),
             project_name=runner.nullable("project_name", _string),
             container_name=runner.nullable("container_name", _string),
-            expected_recipe_commit=runner.nullable("expected_recipe_commit", _string),
+            expected_recipe_commit=runner.nullable(
+                "expected_recipe_commit", _recipe_commit
+            ),
             image_digest=runner.nullable("image_digest", _string),
             launch_mode=runner.enum(
                 "launch_mode", LaunchMode, LaunchMode.HEAD_SCRIPT.value
