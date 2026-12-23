@@ -87,6 +87,29 @@ class PrepareStatusTests(unittest.TestCase):
                 self.assertEqual("running", status.state)
                 self.assertEqual(expected, status.downloaded_bytes)
 
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_systemd_that_does_not_answer_says_nothing_about_the_unit(self) -> None:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        status_file = root / "prepare-00aa11bb22.status"
+        no_answer = "echo 'Failed to connect to bus' >&2; exit 1"
+        for unit, reported, expected in (
+            (no_answer, "STATE=running\nSTEP=downloading\n", "unknown"),
+            (no_answer, "", "unknown"),
+            (no_answer, "STATE=running\nSTATE=succeeded\n", "succeeded"),
+            (no_answer, "STATE=running\nSTATE=failed\n", "failed"),
+            ("echo active", "STATE=running\n", "running"),
+            ("echo inactive", "STATE=running\n", "failed"),
+            ("echo inactive", "", "absent"),
+        ):
+            with self.subTest(unit, reported=reported):
+                bin_dir = stub_bin(root, "systemctl", unit)
+                status_file.write_text(reported)
+                executor = BashExecutor({"PATH": f"{bin_dir}:/usr/bin:/bin"})
+                status = SSHRecipeNodeOps(executor).prepare_status(
+                    "spark-a", str(root), "00aa11bb22", "/models/weights"
+                )
+                self.assertEqual(expected, status.state)
+
     def test_progress_is_bounded_to_known_nodes_and_fields(self) -> None:
         progress = bounded_node_progress(
             {

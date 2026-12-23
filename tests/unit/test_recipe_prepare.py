@@ -128,6 +128,25 @@ class RecipePrepareTests(RecipeServiceTestCase):
             self.assertEqual(OperationState.NEEDS_ATTENTION, self._wait(operation_id))
         self._assert_saved_without_the_token(draft_id)
 
+    def test_a_node_may_miss_five_polls_in_a_row(self) -> None:
+        for missed, expected, error_code in (
+            (5, OperationState.SUCCEEDED, None),
+            (6, OperationState.FAILED, "prepare_unobservable"),
+        ):
+            with self.subTest(missed=missed):
+                answer = self.ops.prepare_status
+                silent = [PrepareStatus("unknown")] * missed
+
+                def poll(*args: Any, silent: Any = silent, answer: Any = answer) -> Any:
+                    return silent.pop() if silent else answer(*args)
+
+                with patch.object(self.ops, "prepare_status", poll):
+                    _draft_id, operation_id = self._submit_prepare(
+                        node_ids=["spark-a"], served_alias=f"missed-{missed}"
+                    )
+                    self.assertEqual(expected, self._wait(operation_id))
+                self.assertEqual(error_code, self._error_code(operation_id))
+
     def test_cancelled_prepare_removes_its_directory_and_keeps_downloads(self) -> None:
         service = self._slow_service()
         draft_id, operation_id = self._submit_prepare(service)

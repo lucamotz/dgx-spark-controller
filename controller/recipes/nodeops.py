@@ -266,8 +266,7 @@ systemd-run --user --unit "$unit" --collect \\
         unit = prepare_unit_name(prepare_id)
         script = f"""set -u
 status={shlex.quote(f"{directory}/prepare-{prepare_id}.status")}
-active=$(systemctl --user show {shlex.quote(unit)} -p ActiveState --value \\
-  2>/dev/null || printf inactive)
+active=$(systemctl --user show {shlex.quote(unit)} -p ActiveState --value 2>/dev/null)
 printf 'UNIT_ACTIVE=%s\\n' "$active"
 printf 'DOWNLOADED=%s\\n' \\
   "$(du -sb {shlex.quote(model_path)} 2>/dev/null | awk '{{print $1}}')"
@@ -284,8 +283,11 @@ fi
         fields = parse_fields(result.stdout)
         status_text = decode_b64(fields.get("STATUS_B64", ""))
         values, state = parse_status(status_text)
-        unit_active = fields.get("UNIT_ACTIVE") in {"active", "activating"}
-        if not status_text:
+        unit_state = fields.get("UNIT_ACTIVE", "")
+        unit_active = unit_state in {"active", "activating"}
+        if not unit_state and state not in {"succeeded", "failed"}:
+            state = "unknown"  # systemd did not answer, so the unit may still run
+        elif not status_text:
             state = "running" if unit_active else "absent"
         elif state == "running" and not unit_active:
             state = "failed"
