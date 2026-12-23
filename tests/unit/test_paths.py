@@ -133,16 +133,6 @@ class EnsureTests(unittest.TestCase):
         previous = os.umask(0o022)
         self.addCleanup(os.umask, previous)
 
-    def _created(self, paths: AppPaths) -> list[Path]:
-        return [
-            paths.config_dir,
-            paths.data_dir,
-            paths.log_dir,
-            paths.profiles_dir,
-            paths.generated_profiles_dir,
-            paths.recipe_drafts_dir,
-        ]
-
     def test_ensure_creates_private_directories_under_temp_home(self):
         for platform in ("linux", "darwin"):
             with self.subTest(platform=platform):
@@ -150,7 +140,14 @@ class EnsureTests(unittest.TestCase):
                     env={}, platform=platform, home=self.home / platform
                 )
                 self.assertIs(paths.ensure(), paths)
-                for directory in self._created(paths):
+                for directory in (
+                    paths.config_dir,
+                    paths.data_dir,
+                    paths.log_dir,
+                    paths.profiles_dir,
+                    paths.generated_profiles_dir,
+                    paths.recipe_drafts_dir,
+                ):
                     self.assertTrue(directory.is_dir(), directory)
                     self.assertEqual(
                         stat.S_IMODE(directory.stat().st_mode), 0o700, directory

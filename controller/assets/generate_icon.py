@@ -3,13 +3,10 @@
 
 """Render the application icon with the standard library only.
 
-The mark mirrors the web UI's ``▦`` wordmark glyph: a rounded square with an
-orthogonal grid in the palette of ``controller/webui/styles.css`` (``--moss``
-to ``--moss-dark`` tile, ``--moss-soft`` grid, ``--amber`` centre cell).
-Shapes are signed-distance fields, so every size is anti-aliased analytically
-and the output is reproducible.
-
-Regenerate the committed PNG files after a design change::
+The mark is the web UI's ``▦`` wordmark glyph in the palette of
+``controller/webui/styles.css``. Shapes are signed-distance fields, so every size is
+anti-aliased and the output is reproducible. After a design change, regenerate the
+committed PNG files::
 
     python -m controller.assets.generate_icon
 """
@@ -45,19 +42,7 @@ CELL_GAP = 16.0
 
 
 def rounded_box(px: float, py: float, half_w: float, half_h: float, r: float) -> float:
-    """Return the signed distance to a rounded box centred at the origin.
-
-    Args:
-        px: Sample x coordinate.
-        py: Sample y coordinate.
-        half_w: Half of the box width.
-        half_h: Half of the box height.
-        r: Corner radius.
-
-    Returns:
-        Negative inside the box, positive outside.
-
-    """
+    """Return the distance to a box centred at the origin, negative inside it."""
     qx = abs(px) - half_w + r
     qy = abs(py) - half_h + r
     outside = math.hypot(max(qx, 0.0), max(qy, 0.0))
@@ -66,10 +51,11 @@ def rounded_box(px: float, py: float, half_w: float, half_h: float, r: float) ->
 
 
 def _coverage(distance_px: float) -> float:
+    """Return how much of a pixel at this distance from an edge the shape covers."""
     return min(max(0.5 - distance_px, 0.0), 1.0)
 
 
-def _over(dst: list[float], color: Color, alpha: float) -> None:
+def _blend_over(dst: list[float], color: Color, alpha: float) -> None:
     if alpha <= 0.0:
         return
     dst_alpha = dst[3]
@@ -81,7 +67,7 @@ def _over(dst: list[float], color: Color, alpha: float) -> None:
     dst[3] = out_alpha
 
 
-def _lerp(a: Color, b: Color, t: float) -> Color:
+def _mix(a: Color, b: Color, t: float) -> Color:
     return (
         round(a[0] + (b[0] - a[0]) * t),
         round(a[1] + (b[1] - a[1]) * t),
@@ -107,27 +93,19 @@ def _pixel(ux: float, uy: float, scale: float, tile_color: Color) -> list[float]
         ux, uy - SHADOW_OFFSET, TILE_HALF, TILE_HALF, TILE_RADIUS
     )
     falloff = max(shadow_distance, 0.0) / SHADOW_SIGMA
-    _over(pixel, BLACK, SHADOW_ALPHA * math.exp(-0.5 * falloff**2))
+    _blend_over(pixel, BLACK, SHADOW_ALPHA * math.exp(-0.5 * falloff**2))
     tile = _coverage(rounded_box(ux, uy, TILE_HALF, TILE_HALF, TILE_RADIUS) * scale)
-    _over(pixel, tile_color, tile)
+    _blend_over(pixel, tile_color, tile)
     if max(abs(ux), abs(uy)) <= GLYPH_HALF + STROKE + 1.0 / scale:
         cell_half = GLYPH_HALF / 3.0 - STROKE / 2.0 - CELL_GAP
         accent = rounded_box(ux, uy, cell_half, cell_half, 10.0)
-        _over(pixel, AMBER, _coverage(accent * scale) * tile)
-        _over(pixel, MOSS_SOFT, _coverage(_glyph_distance(ux, uy) * scale) * tile)
+        _blend_over(pixel, AMBER, _coverage(accent * scale) * tile)
+        _blend_over(pixel, MOSS_SOFT, _coverage(_glyph_distance(ux, uy) * scale) * tile)
     return pixel
 
 
 def render_rgba(size: int) -> list[bytes]:
-    """Rasterise the icon.
-
-    Args:
-        size: Edge length in pixels.
-
-    Returns:
-        ``size`` rows of 8-bit straight-alpha RGBA pixels.
-
-    """
+    """Return the icon as ``size`` rows of 8-bit straight-alpha RGBA pixels."""
     scale = size / 1024.0
     centre = size / 2.0
     reach = TILE_HALF + SHADOW_OFFSET + 4.0 * SHADOW_SIGMA
@@ -135,7 +113,7 @@ def render_rgba(size: int) -> list[bytes]:
     for y in range(size):
         uy = (y + 0.5 - centre) / scale
         depth = min(max((uy + TILE_HALF) / (2.0 * TILE_HALF), 0.0), 1.0)
-        tile_color = _lerp(MOSS, MOSS_DARK, depth)
+        tile_color = _mix(MOSS, MOSS_DARK, depth)
         row = bytearray()
         for x in range(size):
             ux = (x + 0.5 - centre) / scale
@@ -149,22 +127,13 @@ def render_rgba(size: int) -> list[bytes]:
 
 
 def encode_png(rows: list[bytes]) -> bytes:
-    """Encode RGBA rows as a deterministic PNG.
-
-    Args:
-        rows: Equal-length rows of 8-bit RGBA pixels.
-
-    Returns:
-        The PNG file contents.
-
-    """
-    height = len(rows)
-    width = len(rows[0]) // 4 if rows else 0
+    """Encode equal-length rows of 8-bit RGBA pixels as a PNG file."""
 
     def chunk(tag: bytes, data: bytes) -> bytes:
-        checksum = zlib.crc32(tag + data) & 0xFFFFFFFF
+        checksum = zlib.crc32(tag + data)
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", checksum)
 
+    width, height = len(rows[0]) // 4, len(rows)
     header = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
     raw = b"".join(b"\x00" + row for row in rows)
     return (
