@@ -36,9 +36,9 @@ from controller.paths import AppPaths
 from controller.persistence import OperationJournal
 from controller.projection import shared_deployment_id
 from controller.recipes.catalog_client import CatalogClient
+from controller.recipes.fake import FakeRecipeNodeOps
 from controller.recipes.local_images import LocalImageCatalog
 from controller.recipes.nodeops import (
-    FakeRecipeNodeOps,
     RecipeNodeOps,
     SSHRecipeNodeOps,
 )

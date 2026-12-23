@@ -24,8 +24,8 @@ from controller.config import parse_nodes_document
 from controller.domain import NodeConfig
 from controller.operations import OperationState
 from controller.persistence import OperationJournal
+from controller.recipes.fake import FakeRecipeNodeOps
 from controller.recipes.local_images import LocalImageCatalog
-from controller.recipes.nodeops import FakeRecipeNodeOps
 from controller.recipes.render import (
     NodeFacts,
     RenderedRecipe,

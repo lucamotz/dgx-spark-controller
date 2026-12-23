@@ -9,14 +9,12 @@ reconciliation rebuilds them after a restart.
 
 from __future__ import annotations
 
-import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
 
-from controller.domain import ID_RE
 from controller.errors import ControllerError
 
 
@@ -472,102 +470,3 @@ class DeploymentRecord:
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
-
-
-PROGRESS_STATES = frozenset({"running", "succeeded", "failed", "absent", "unknown"})
-ARTIFACT_KINDS = frozenset({"weights", "image", "cache-volume"})
-ARTIFACT_STATES = frozenset({"removed", "absent", "in-use", "refused", "failed"})
-_PROGRESS_STEP_RE = re.compile(r"[a-z][a-z-]{0,23}\Z")
-_VERSION_RE = re.compile(r"[A-Za-z0-9 ._:()+~-]{0,80}\Z")
-_MAX_PROGRESS_BYTES = 2**53
-
-
-def bounded_node_progress(
-    value: object, node_ids: Sequence[str]
-) -> dict[str, dict[str, object]]:
-    """Restrict journaled ``progress_by_node`` to known nodes and fields.
-
-    The browser shows the result, so it can never carry a path or free-form
-    remote text.
-    """
-    if not isinstance(value, Mapping):
-        return {}
-    progress: dict[str, dict[str, object]] = {}
-    for node_id in node_ids:
-        item = value.get(node_id)
-        if not isinstance(item, Mapping):
-            continue
-        state = item.get("state")
-        step = item.get("step")
-        progress[node_id] = {
-            "state": state
-            if isinstance(state, str) and state in PROGRESS_STATES
-            else "unknown",
-            "step": step
-            if isinstance(step, str) and _PROGRESS_STEP_RE.fullmatch(step)
-            else "unknown",
-            "downloaded_bytes": _progress_bytes(item.get("downloaded_bytes")),
-            "total_bytes": _progress_bytes(item.get("total_bytes")),
-        }
-    return progress
-
-
-def bounded_artifact_report(value: object) -> list[dict[str, str]]:
-    """A recipe deletion's artifact report with known values only."""
-    if not isinstance(value, (list, tuple)):
-        return []
-    report: list[dict[str, str]] = []
-    for item in value[:64]:
-        if not isinstance(item, Mapping):
-            continue
-        node_id, kind, state = item.get("node_id"), item.get("kind"), item.get("state")
-        if (
-            isinstance(node_id, str)
-            and ID_RE.fullmatch(node_id)
-            and isinstance(kind, str)
-            and kind in ARTIFACT_KINDS
-            and isinstance(state, str)
-            and state in ARTIFACT_STATES
-        ):
-            report.append({"node_id": node_id, "kind": kind, "state": state})
-    return report
-
-
-def bounded_update_report(value: object) -> list[dict[str, object]]:
-    """A cluster update's per-node report with known fields and types only."""
-    if not isinstance(value, (list, tuple)):
-        return []
-    report: list[dict[str, object]] = []
-    for item in value[:64]:
-        if not isinstance(item, Mapping):
-            continue
-        node_id = item.get("node_id")
-        if not isinstance(node_id, str) or not ID_RE.fullmatch(node_id):
-            continue
-        entry: dict[str, object] = {"node_id": node_id}
-        for name in ("packages", "firmware"):
-            count = item.get(name)
-            entry[name] = count if isinstance(count, int) else None
-        entry["rebooted"] = item.get("rebooted") is True
-        for name in ("kernel_before", "kernel_after", "driver_before", "driver_after"):
-            text = item.get(name)
-            if isinstance(text, str) and _VERSION_RE.fullmatch(text):
-                entry[name] = text
-        report.append(entry)
-    return report
-
-
-def latest_node_progress(
-    events: Sequence[OperationEvent], node_ids: Sequence[str]
-) -> dict[str, dict[str, object]]:
-    """The newest ``progress_by_node`` in ``events``, bounded for the browser."""
-    for event in reversed(events):
-        if "progress_by_node" in event.details:
-            return bounded_node_progress(event.details["progress_by_node"], node_ids)
-    return {}
-
-
-def _progress_bytes(value: object) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value if 0 <= value < _MAX_PROGRESS_BYTES else None

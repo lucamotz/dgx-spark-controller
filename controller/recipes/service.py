@@ -31,7 +31,6 @@ from controller.operations import (
     OperationAction,
     OperationRecord,
     OperationState,
-    latest_node_progress,
 )
 from controller.persistence import OperationJournal
 from controller.recipes.catalog_client import CatalogClient
@@ -57,6 +56,7 @@ from controller.recipes.spec import (
     settings_from_mapping,
 )
 from controller.recipes.store import RecipeStore
+from controller.resources import latest_node_progress
 
 DRAFT_KEYS = frozenset(
     {

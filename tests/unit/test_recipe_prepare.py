@@ -15,10 +15,11 @@ from unittest.mock import patch
 from harness import wait_until
 from recipe_fakes import NODES, RecipeServiceTestCase
 
-from controller.operations import OperationAction, OperationState, latest_node_progress
+from controller.operations import OperationAction, OperationState
 from controller.recipes.nodeops import PrepareStatus
 from controller.recipes.render import template_bytes
 from controller.recipes.spec import RecipeDraft
+from controller.resources import latest_node_progress
 from controller.transport.base import CommandResult
 
 HF_TOKEN = "hf_" + "a" * 24

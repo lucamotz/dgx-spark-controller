@@ -31,7 +31,6 @@ from controller.operations import (
     OperationError,
     OperationPhase,
     OperationState,
-    bounded_node_progress,
 )
 from controller.persistence import OperationJournal
 from controller.recipes.generated import GeneratedProfileStore
@@ -61,6 +60,7 @@ from controller.recipes.render import (
 )
 from controller.recipes.spec import RecipeDraft, RecipeError, RecipeRuntime
 from controller.recipes.store import RecipeStore
+from controller.resources import bounded_node_progress
 from controller.transport.base import CommandResult
 
 VERSION_RE = re.compile(r"[A-Za-z0-9._+-]{1,64}\Z")
