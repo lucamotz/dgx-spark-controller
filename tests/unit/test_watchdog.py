@@ -632,8 +632,16 @@ class CrashDetectionTests(WatchdogTestCase):
         self.crash()
 
         self.assertEqual(
-            [OperationState.FAILED],
-            [report.state for report in self.operations(CRASH_REPORT)],
+            [
+                (
+                    OperationState.FAILED,
+                    f"The state of {HEAD} could not be read: simulated SSH loss.",
+                )
+            ],
+            [
+                (report.state, report.error_message)
+                for report in self.operations(CRASH_REPORT)
+            ],
         )
 
     def test_a_shutdown_ends_a_recovery_and_the_next_start_repeats_it(self) -> None:
