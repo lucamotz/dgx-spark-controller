@@ -95,11 +95,15 @@ class AppPaths:
 def list_json_files(directory: Path) -> list[Path]:
     """The JSON files in ``directory``, sorted.
 
-    Raises ``OSError`` if it is missing or cannot be listed, which ``Path.glob``
-    would hide.
+    Hidden files are left out: a process killed in ``write_private_file`` leaves
+    one. Raises ``OSError`` if the directory is missing or cannot be listed, which
+    ``Path.glob`` would hide.
     """
-    names = sorted(os.listdir(directory))
-    return [directory / name for name in names if name.endswith(".json")]
+    return [
+        directory / name
+        for name in sorted(os.listdir(directory))
+        if name.endswith(".json") and not name.startswith(".")
+    ]
 
 
 def write_private_file(path: Path, payload: str) -> None:

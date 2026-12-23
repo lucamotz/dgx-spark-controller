@@ -170,6 +170,29 @@ class ConfigContractTests(unittest.TestCase):
 
             self.assert_rejected(load_profiles, root, ErrorCode.DUPLICATE_ID)
 
+    def test_the_leftover_of_a_killed_write_is_no_profile(self):
+        payload = PROFILE_PATH.read_text(encoding="utf-8")
+        for leftover in ("", payload[:900], payload):
+            with (
+                self.subTest(size=len(leftover)),
+                tempfile.TemporaryDirectory() as directory,
+            ):
+                root = Path(directory)
+                (root / "a.json").write_text(payload, encoding="utf-8")
+                (root / ".a-x1y2z3.json").write_text(leftover, encoding="utf-8")
+                self.assertEqual((load_profile(PROFILE_PATH),), load_profiles(root))
+
+    def test_a_profile_directory_that_cannot_be_listed_is_named(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / "profiles"
+            root.mkdir(mode=0o300)
+            with self.assertRaises(ConfigError) as context:
+                load_profiles(root, allow_empty=True)
+        self.assertEqual(ErrorCode.CONFIG_FILE_NOT_FOUND, context.exception.code)
+        self.assertIn(
+            f"{root}: profile directory cannot be read", str(context.exception)
+        )
+
     def test_ssh_port_is_optional_and_bounded(self):
         data = _json(NODES_PATH)
         ssh = data["nodes"][0]["ssh"]

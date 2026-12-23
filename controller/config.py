@@ -48,6 +48,7 @@ from controller.domain import (
     ScriptRunner,
     SSHConfig,
 )
+from controller.paths import list_json_files
 
 NODE_SCHEMA_VERSION = 1
 PROFILE_SCHEMA_VERSION = 1
@@ -910,10 +911,10 @@ def load_profiles(
     """
     paths: list[Path] = []
     for root in map(Path, (directory, *more)):
-        if allow_empty and not root.exists():
-            continue
         try:
-            paths.extend(sorted(root.glob("*.json")))
+            paths.extend(list_json_files(root))
+        except FileNotFoundError:
+            continue
         except OSError as exc:
             raise _file_error(root, f"profile directory cannot be read: {exc}") from exc
     if not paths and not allow_empty:
