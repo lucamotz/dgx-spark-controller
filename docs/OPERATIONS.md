@@ -373,7 +373,7 @@ are in [Recipes](RECIPES.md#5-delete) and [Security](SECURITY.md#deleting-recipe
 4. Delete a profile file only after all its directories are gone, and reload
    the profile registry.
 5. Optionally remove unreferenced weights and images, and the cache volume
-   on a node whose last generated profile was deleted.
+   on a node that has no generated profile left.
 6. Delete the draft, release the leases, and report every artifact outcome.
 
 ## Reconciliation

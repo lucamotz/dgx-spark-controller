@@ -474,6 +474,25 @@ class RecipeDeleteTests(RecipeServiceTestCase):
         self._delete(draft_id, OperationState.SUCCEEDED)
         self.assertFalse((self.profiles_dir / f"{profile_id}.json").exists())
 
+    def test_repeating_a_delete_that_lost_its_profile_removes_the_cache(self) -> None:
+        draft_id, profile_id = self._prepared()
+        with patch.object(
+            self.ops, "remove_model_directory", side_effect=OSError("connection lost")
+        ):
+            self._delete(draft_id, OperationState.FAILED, remove_artifacts=True)
+        self.assertFalse((self.profiles_dir / f"{profile_id}.json").exists())
+        self.assertEqual({"spark-a", "spark-b"}, self.ops.volumes)
+
+        repeated = self._delete(
+            draft_id, OperationState.SUCCEEDED, remove_artifacts=True
+        )
+        self.assertEqual([], repeated.result["deleted_profiles"])
+        self.assertIn(
+            {"node_id": "spark-a", "kind": "cache-volume", "state": "removed"},
+            repeated.result["artifacts"],
+        )
+        self.assertEqual(set(), self.ops.volumes)
+
     def test_queued_delete_can_be_cancelled_behind_a_prepare(self) -> None:
         draft_id, profile_id = self._prepared()
         service = self._slow_service()

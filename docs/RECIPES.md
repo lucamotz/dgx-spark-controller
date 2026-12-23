@@ -392,14 +392,13 @@ Otherwise the delete also removes, on each node:
 - The pinned image `vllm/vllm-openai@sha256:<digest>`, unless another profile,
   prepared or preparing recipe or deployment on that node uses the same
   reference, or any container (running or stopped) was created from it.
-- The `dgx-spark-controller-cache` Docker volume, when this delete removed the
-  last generated profile on that node and no container uses the volume.
+- The `dgx-spark-controller-cache` Docker volume, when no generated profile is
+  left on that node and no container uses the volume.
 
 If such a file breaks or such a folder goes missing only while the delete runs,
 the weights, the images and the cache volume are kept (`refused`), and an event
-names the file or the folder. To remove the weights and the images afterwards,
-create the recipe again and delete it with the option. The cache volume goes too
-only if you prepare the recipe before you delete it.
+names the file or the folder. To remove them afterwards, create the recipe again
+and delete it with the option.
 
 A local image is never removed: for a local-image recipe the option removes
 only the base image reference. Remove the built image with
