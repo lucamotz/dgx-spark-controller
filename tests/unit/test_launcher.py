@@ -128,6 +128,16 @@ class FakePopen:
         return self.process
 
 
+class FullDisk(io.RawIOBase):
+    """A file on a disk without free space."""
+
+    def writable(self) -> bool:
+        return True
+
+    def write(self, _data) -> int:
+        raise OSError("No space left on device")
+
+
 def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
@@ -643,6 +653,23 @@ class WindowModeTests(TempHomeTestCase):
         self.assertEqual(kind, "html")
         self.assertIn("exited with code 4", content)
         self.assertIn("Remote models were not touched", content)
+
+    def test_full_disk_is_shown_in_window_and_starts_nothing(self):
+        popen = FakePopen()
+        service = self.make_service(DOWN, popen=popen)
+        webview = FakeWebview()
+        log = io.TextIOWrapper(io.BufferedWriter(FullDisk()), line_buffering=True)
+        with (
+            mock.patch.object(launcher_service, "_open_private_log", return_value=log),
+            mock.patch("sys.stderr", io.StringIO()),
+        ):
+            code = launcher_window.run_window(
+                service, webview=webview, platform="linux"
+            )
+        self.assertEqual(code, 1)
+        self.assertIn("No space left on device", webview.window.loaded[0][1])
+        self.assertEqual(popen.calls, [])
+        self.assertTrue(log.closed)
 
     def test_gui_backend_failure_before_boot_allows_browser_fallback(self):
         popen = FakePopen()

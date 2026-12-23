@@ -290,16 +290,12 @@ class LocalService:
             if self.cancelled.is_set():
                 return None
             try:
-                log = _open_private_log(self._paths.ensure().app_log_file)
+                log = self._open_log()
             except OSError as error:
                 raise LaunchError(
-                    f"Could not prepare the local log directory: {error}"
+                    f"Could not prepare the local log {self.log_path}: {error}. "
+                    "Check the free disk space and the folder permissions."
                 ) from error
-            stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-            log.write(
-                f"\n--- {stamp} launcher pid {os.getpid()} starting: "
-                f"{shlex.join(self.command)}\n"
-            )
             try:
                 process = self._popen(
                     self.command,
@@ -318,6 +314,22 @@ class LocalService:
             self._process = process
             self._log_stream = log
             return process
+
+    def _open_log(self) -> IO[str]:
+        """Open the log and write the line that marks a new start."""
+        log = _open_private_log(self._paths.ensure().app_log_file)
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%S%z")
+        try:
+            log.write(
+                f"\n--- {stamp} launcher pid {os.getpid()} starting: "
+                f"{shlex.join(self.command)}\n"
+            )
+        except OSError:
+            # Closing tries to write the line again.
+            with contextlib.suppress(OSError):
+                log.close()
+            raise
+        return log
 
     def _detach_child(self) -> tuple[ChildProcess | None, IO[str] | None]:
         """Give up ownership of the child and its log stream, and return both."""
