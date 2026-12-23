@@ -171,9 +171,7 @@ class UpdateSettingsTests(unittest.TestCase):
 
 class ParseRequestTests(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
 
     def test_refuses_fields_the_browser_may_not_set(self) -> None:
         for body in (
@@ -250,9 +248,8 @@ class ParseRequestTests(unittest.TestCase):
 
 class SettingsStoreTests(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.path = Path(temporary.name) / "data" / "update-settings.json"
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.path = Path(directory, "data", "update-settings.json")
 
     def test_missing_file_loads_the_disabled_defaults(self) -> None:
         self.assertEqual(UpdateSettings(), SettingsStore(self.path).load())

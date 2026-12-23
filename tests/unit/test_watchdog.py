@@ -29,6 +29,7 @@ from controller.domain import (
     QualityWatch,
 )
 from controller.operations import (
+    DeploymentRecord,
     DeploymentSpec,
     NodeAssignment,
     OperationAction,
@@ -49,6 +50,10 @@ ROOT = Path(__file__).resolve().parents[2]
 NODES = load_nodes(ROOT / "config" / "examples" / "nodes.cluster.example.json")
 MIMO = next(iter(load_profiles(ROOT / "config" / "examples" / "profiles")))
 HEAD, WORKER = "spark-a", "spark-b"
+LOAD, RECOVER = OperationAction.LOAD, OperationAction.RECOVER
+CRASH_REPORT = OperationAction.CRASH_REPORT
+QUALITY_REPORT = OperationAction.QUALITY_REPORT
+AUTO_RECOVER = AutoRecovery(enabled=True)
 DEPLOYMENT = "dep-" + MIMO.profile_id
 OTHER = replace(
     MIMO,
@@ -68,6 +73,7 @@ WATCH = QualityWatch(
     min_draft_tokens=1_000,
 )
 RECOVERING = replace(WATCH, recover=True, hold_s=0)
+HOLDING = replace(RECOVERING, hold_s=3_600)
 XID = "kernel: NVRM: Xid (PCI:0000:01:00): 31, pid=7, name=VLLM::Worker"
 BAD_READ = (
     "kernel: NVRM: Possible bad register read: addr: 0x1000, regvalue: 0xbadf5600"
@@ -97,7 +103,9 @@ def exit_container(transport: FakeNodeTransport, node_id: str) -> None:
     node.endpoint_healthy = False
 
 
-class WatchdogTests(unittest.TestCase):
+class WatchdogTestCase(unittest.TestCase):
+    """One served deployment, a watchdog and a clock that each tick advances."""
+
     def build(
         self,
         policy: AutoRecovery | None = None,
@@ -118,9 +126,7 @@ class WatchdogTests(unittest.TestCase):
                 for node in NODES
             }
         )
-        home = tempfile.TemporaryDirectory()
-        self.addCleanup(home.cleanup)
-        self.home = Path(home.name)
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.app = self.application(self.profile, *extra)
         self.clock = 0.0
         self.notes: list[str] = []
@@ -171,7 +177,22 @@ class WatchdogTests(unittest.TestCase):
 
     def confirm(self) -> OperationRecord:
         self.tick(CONFIRM_PROBES)
-        return self.operations(OperationAction.CRASH_REPORT)[0]
+        return self.latest(CRASH_REPORT)
+
+    def serve(self, *node_ids: str, managed: bool = True) -> None:
+        """Run the deployment's ranks without the controller's help."""
+        for node_id in node_ids:
+            self.transport.seed_deployment(
+                node_id, deployment_id=DEPLOYMENT, alias=MIMO.api_alias, managed=managed
+            )
+
+    def crash_into_foreign_workload(self) -> OperationRecord:
+        """Let another model take the head after the crash."""
+        exit_container(self.transport, HEAD)
+        self.transport.seed_deployment(
+            HEAD, deployment_id="tts", alias="tts", managed=False
+        )
+        return self.confirm()
 
     def operations(self, action: OperationAction) -> list[OperationRecord]:
         return [
@@ -180,82 +201,33 @@ class WatchdogTests(unittest.TestCase):
             if operation.action is action
         ]
 
-    def watch(
-        self, quality: QualityWatch = WATCH, policy: AutoRecovery | None = None
-    ) -> None:
-        """Serve with the quality watch on and take its first counter reading."""
-        self.build(policy, quality=quality)
-        self.transport.node(HEAD).metrics.update(
-            {STARTED: 1.0, ACCEPTED: 0.0, DRAFTED: 0.0}
-        )
-        self.tick()
+    def latest(self, action: OperationAction) -> OperationRecord:
+        return self.operations(action)[0]
 
-    def window(self, accepted: int, drafted: int) -> None:
-        """Generate one window's draft tokens on the head and close the window."""
-        metrics = self.transport.node(HEAD).metrics
-        metrics[ACCEPTED] += accepted
-        metrics[DRAFTED] += drafted
-        self.tick(2)
+    def outcome(self, operation: OperationRecord) -> str:
+        return self.journal.events(operation.id)[-1].code
 
-    def degrade(self) -> None:
-        """Close two windows below the floor, which trips the watch."""
-        self.window(50, 1_000)
-        self.window(20, 1_000)
+    def deployment(self) -> DeploymentRecord:
+        record = self.journal.get_deployment(DEPLOYMENT)
+        assert record is not None
+        return record
 
-    def copies(self, *replies: str | None) -> None:
-        """Answer one copy probe per reply (None copies faithfully)."""
-        for reply in replies:
-            self.transport.node(HEAD).copy_reply = reply
-            self.tick(2)
+    def watched(self) -> dict:
+        return self.watchdog.overview()["deployments"][0]
 
-    def quality(self) -> dict:
-        return self.watchdog.overview()["deployments"][0]["quality_watch"]
-
-    def test_failed_probes_that_do_not_last_are_not_a_crash(self) -> None:
-        self.build(AutoRecovery(enabled=True))
-        exit_container(self.transport, HEAD)
-        self.tick(CONFIRM_PROBES - 1)
-        self.transport.seed_deployment(
-            HEAD, deployment_id=DEPLOYMENT, alias=MIMO.api_alias
-        )
-        self.tick()
-        exit_container(self.transport, HEAD)
-        self.tick(CONFIRM_PROBES - 1)
-
-        self.assertEqual([], self.operations(OperationAction.CRASH_REPORT))
+    def assert_notified(self, *events: str) -> None:
         self.assertEqual(
-            "ready", self.journal.get_deployment(DEPLOYMENT).observed_state
+            [f"{MIMO.display_name} {event}" for event in events], self.notes
         )
 
-    def test_failed_probes_must_span_a_minute(self) -> None:
-        self.build(AutoRecovery(enabled=True))
-        exit_container(self.transport, HEAD)
-        for _probe in range(4):
-            self.watchdog.tick()
-            self.clock += 15
-        self.assertEqual([], self.operations(OperationAction.CRASH_REPORT))
-        self.watchdog.tick()
-        self.settle()
-
-        self.assertEqual(1, len(self.operations(OperationAction.CRASH_REPORT)))
-
-    def test_an_unreachable_node_is_not_counted_as_a_crash(self) -> None:
-        self.build(AutoRecovery(enabled=True))
-        self.transport.node(HEAD).reachable = False
-        self.tick(CONFIRM_PROBES + 2)
-
-        self.assertEqual([], self.operations(OperationAction.CRASH_REPORT))
-
-    def test_crash_without_auto_recover_is_reported_and_left_alone(self) -> None:
-        self.build()
-        report = self.crash()
-        self.tick(2)
-
-        self.assertIs(OperationState.NEEDS_ATTENTION, report.state)
-        self.assertEqual("deployment_crashed", report.error_code)
-        self.assertEqual([], self.operations(OperationAction.RECOVER))
-        self.assertEqual(1, len(self.operations(OperationAction.LOAD)))
-        deployment = self.journal.get_deployment(DEPLOYMENT)
+    def assert_left_to_the_operator(self, report: OperationRecord, code: str) -> None:
+        """The report recorded the failure and the watchdog did nothing more."""
+        self.assertEqual(
+            (OperationState.NEEDS_ATTENTION, code), (report.state, report.error_code)
+        )
+        self.assertEqual([], self.operations(RECOVER))
+        self.assertEqual(1, len(self.operations(LOAD)))
+        deployment = self.deployment()
         self.assertEqual(
             ("ready", "failed", report.id),
             (
@@ -264,7 +236,66 @@ class WatchdogTests(unittest.TestCase):
                 deployment.owning_operation_id,
             ),
         )
-        self.assertEqual([f"{MIMO.display_name} needs attention"], self.notes)
+        self.assert_notified("needs attention")
+
+    def assert_recovered_after(self, report: OperationRecord) -> None:
+        """The report's one attempt ran recover and load, and serves again."""
+        load = self.latest(LOAD)
+        self.assertEqual(
+            [
+                ("watchdog", f"watchdog:{report.id}:recover", OperationState.SUCCEEDED),
+                ("watchdog", f"watchdog:{report.id}:load", OperationState.SUCCEEDED),
+            ],
+            [
+                (operation.requester, operation.idempotency_key, operation.state)
+                for operation in (self.latest(RECOVER), load)
+            ],
+        )
+        deployment = self.deployment()
+        self.assertEqual(
+            ("ready", load.id),
+            (deployment.observed_state, deployment.owning_operation_id),
+        )
+
+
+class CrashDetectionTests(WatchdogTestCase):
+    def test_failed_probes_that_do_not_last_are_not_a_crash(self) -> None:
+        self.build(AUTO_RECOVER)
+        exit_container(self.transport, HEAD)
+        self.tick(CONFIRM_PROBES - 1)
+        self.serve(HEAD)
+        self.tick()
+        exit_container(self.transport, HEAD)
+        self.tick(CONFIRM_PROBES - 1)
+
+        self.assertEqual([], self.operations(CRASH_REPORT))
+        self.assertEqual("ready", self.deployment().observed_state)
+
+    def test_failed_probes_must_span_a_minute(self) -> None:
+        self.build(AUTO_RECOVER)
+        exit_container(self.transport, HEAD)
+        for _probe in range(4):
+            self.watchdog.tick()
+            self.clock += 15
+        self.assertEqual([], self.operations(CRASH_REPORT))
+        self.watchdog.tick()
+        self.settle()
+
+        self.assertEqual(1, len(self.operations(CRASH_REPORT)))
+
+    def test_an_unreachable_node_is_not_counted_as_a_crash(self) -> None:
+        self.build(AUTO_RECOVER)
+        self.transport.node(HEAD).reachable = False
+        self.tick(CONFIRM_PROBES + 2)
+
+        self.assertEqual([], self.operations(CRASH_REPORT))
+
+    def test_crash_without_auto_recover_is_reported_and_left_alone(self) -> None:
+        self.build()
+        report = self.crash()
+        self.tick(2)
+
+        self.assert_left_to_the_operator(report, "deployment_crashed")
 
     def test_crash_report_keeps_every_rank_with_redacted_log_lines(self) -> None:
         self.build()
@@ -306,56 +337,41 @@ class WatchdogTests(unittest.TestCase):
         self.assertNotIn("abc123", text)
 
     def test_a_foreign_workload_is_reported_and_nothing_is_stopped(self) -> None:
-        self.build(AutoRecovery(enabled=True))
-        exit_container(self.transport, HEAD)
-        self.transport.seed_deployment(
-            HEAD, deployment_id="tts", alias="tts", managed=False
-        )
-        report = self.confirm()
+        self.build(AUTO_RECOVER)
+        report = self.crash_into_foreign_workload()
         self.tick(2)
 
         self.assertEqual("deployment_unrecognized", report.error_code)
-        self.assertEqual([], self.operations(OperationAction.RECOVER))
+        self.assertEqual([], self.operations(RECOVER))
         self.assertEqual("tts", self.transport.node(HEAD).active_deployment_id)
 
     def test_a_crash_is_recovered_once_the_foreign_workload_is_gone(self) -> None:
-        self.build(AutoRecovery(enabled=True))
-        exit_container(self.transport, HEAD)
-        self.transport.seed_deployment(
-            HEAD, deployment_id="tts", alias="tts", managed=False
-        )
-        unrecognized = self.confirm()
+        self.build(AUTO_RECOVER)
+        unrecognized = self.crash_into_foreign_workload()
         exit_container(self.transport, HEAD)
         self.tick()
-        self.assertEqual(1, len(self.operations(OperationAction.CRASH_REPORT)))
+        self.assertEqual(1, len(self.operations(CRASH_REPORT)))
         with mock.patch("controller.watchdog.REPORT_RETRY_SECONDS", 0):
             self.tick(2)
 
-        report = self.operations(OperationAction.CRASH_REPORT)[0]
-        load = self.operations(OperationAction.LOAD)[0]
+        report = self.latest(CRASH_REPORT)
         self.assertEqual(unrecognized.id, report.request["after_operation_id"])
-        self.assertEqual(
-            (f"watchdog:{report.id}:load", OperationState.SUCCEEDED),
-            (load.idempotency_key, load.state),
-        )
-        self.assertEqual(
-            load.id, self.journal.get_deployment(DEPLOYMENT).owning_operation_id
-        )
+        self.assert_recovered_after(report)
 
     def test_a_running_but_unhealthy_deployment_is_not_stopped(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         self.transport.node(HEAD).endpoint_healthy = False
         report = self.confirm()
         self.tick(2)
 
         self.assertEqual("deployment_unhealthy", report.error_code)
-        self.assertEqual([], self.operations(OperationAction.RECOVER))
+        self.assertEqual([], self.operations(RECOVER))
 
     def test_a_gpu_fault_is_reported_at_once_and_not_recovered(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         self.transport.node(WORKER).kernel_log.extend((BAD_READ, RESET_REQUIRED))
         self.tick()
-        [report] = self.operations(OperationAction.CRASH_REPORT)
+        [report] = self.operations(CRASH_REPORT)
         self.tick(2)
 
         self.assertEqual("gpu_fault", report.error_code)
@@ -363,17 +379,11 @@ class WatchdogTests(unittest.TestCase):
             ["", "GPU fault (bad register read, Xid 154)"],
             [rank["problem"] for rank in report.result["ranks"]],
         )
-        self.assertEqual([], self.operations(OperationAction.RECOVER))
-        self.assertEqual(
-            [
-                f"{MIMO.display_name} has a GPU fault",
-                f"{MIMO.display_name} needs attention",
-            ],
-            self.notes,
-        )
+        self.assertEqual([], self.operations(RECOVER))
+        self.assert_notified("has a GPU fault", "needs attention")
 
     def test_a_gpu_fault_is_reported_until_a_report_records_it(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         self.transport.node(WORKER).kernel_log.append(RESET_REQUIRED)
         self.transport.node(HEAD).reachable = False
         self.tick()
@@ -388,19 +398,13 @@ class WatchdogTests(unittest.TestCase):
             ],
             [
                 (report.state, report.error_code)
-                for report in self.operations(OperationAction.CRASH_REPORT)
+                for report in self.operations(CRASH_REPORT)
             ],
         )
-        self.assertEqual(
-            [
-                f"{MIMO.display_name} has a GPU fault",
-                f"{MIMO.display_name} needs attention",
-            ],
-            self.notes,
-        )
+        self.assert_notified("has a GPU fault", "needs attention")
 
     def test_a_gpu_fault_is_recorded_while_its_rank_cannot_be_observed(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         observe = self.transport.observe
         self.transport.observe = lambda node_id: (
             NodeObservation(node_id, reachable=False, free_memory_bytes=0)
@@ -410,19 +414,17 @@ class WatchdogTests(unittest.TestCase):
         self.transport.node(WORKER).kernel_log.append(RESET_REQUIRED)
         self.tick()
 
-        [report] = self.operations(OperationAction.CRASH_REPORT)
+        [report] = self.operations(CRASH_REPORT)
         self.assertEqual("gpu_fault", report.error_code)
 
     def test_a_gpu_fault_from_before_the_load_does_not_count(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         self.transport.node(HEAD).kernel_log.append(
             f"2020-01-01T00:00:00+00:00 {RESET_REQUIRED}"
         )
         report = self.crash()
 
-        self.assertEqual(
-            "crash_recovery_scheduled", self.journal.events(report.id)[-1].code
-        )
+        self.assertEqual("crash_recovery_scheduled", self.outcome(report))
 
     def test_a_recovery_that_meets_a_gpu_fault_is_not_retried(self) -> None:
         self.build(AutoRecovery(enabled=True, backoff_s=0))
@@ -431,10 +433,8 @@ class WatchdogTests(unittest.TestCase):
         self.transport.node(HEAD).kernel_log.append(GSP_TIMEOUT)
         self.tick(3)
 
-        self.assertEqual(
-            "gpu_fault", self.operations(OperationAction.CRASH_REPORT)[0].error_code
-        )
-        self.assertEqual(1, len(self.operations(OperationAction.RECOVER)))
+        self.assertEqual("gpu_fault", self.latest(CRASH_REPORT).error_code)
+        self.assertEqual(1, len(self.operations(RECOVER)))
 
     def test_only_faults_that_need_a_gpu_reset_count(self) -> None:
         recovered = (
@@ -448,41 +448,17 @@ class WatchdogTests(unittest.TestCase):
         )
 
     def test_crash_is_recovered_with_recover_and_load_of_the_profile(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         report = self.crash()
-        self.assertEqual(
-            "crash_recovery_scheduled", self.journal.events(report.id)[-1].code
-        )
+        self.assertEqual("crash_recovery_scheduled", self.outcome(report))
         self.tick(2)
 
-        recover = self.operations(OperationAction.RECOVER)[0]
-        load = self.operations(OperationAction.LOAD)[0]
-        self.assertEqual(
-            [
-                ("watchdog", f"watchdog:{report.id}:recover", OperationState.SUCCEEDED),
-                ("watchdog", f"watchdog:{report.id}:load", OperationState.SUCCEEDED),
-            ],
-            [
-                (operation.requester, operation.idempotency_key, operation.state)
-                for operation in (recover, load)
-            ],
-        )
-        self.assertTrue(load.result["completion_canary"]["passed"])
-        deployment = self.journal.get_deployment(DEPLOYMENT)
-        self.assertEqual(
-            ("ready", load.id),
-            (deployment.observed_state, deployment.owning_operation_id),
-        )
-        self.assertEqual(
-            [
-                f"{MIMO.display_name} stopped serving",
-                f"{MIMO.display_name} is serving again",
-            ],
-            self.notes,
-        )
+        self.assert_recovered_after(report)
+        self.assertTrue(self.latest(LOAD).result["completion_canary"]["passed"])
+        self.assert_notified("stopped serving", "is serving again")
 
     def test_a_deployment_restored_by_a_rollback_is_watched(self) -> None:
-        self.build(AutoRecovery(enabled=True), OTHER)
+        self.build(AUTO_RECOVER, OTHER)
         start = self.transport.start
         self.transport.start = lambda node_id, spec, assignment: (
             CommandResult(False, "simulated start failure", "start_failed")
@@ -490,12 +466,12 @@ class WatchdogTests(unittest.TestCase):
             else start(node_id, spec, assignment)
         )
         self.load(OTHER.profile_id, "failed-switch")
-        switch = self.operations(OperationAction.LOAD)[0]
+        switch = self.latest(LOAD)
         self.assertEqual(
             ("ready", switch.id),
             (
-                self.journal.get_deployment(DEPLOYMENT).observed_state,
-                self.journal.get_deployment(DEPLOYMENT).owning_operation_id,
+                self.deployment().observed_state,
+                self.deployment().owning_operation_id,
             ),
         )
         report = self.crash()
@@ -504,23 +480,20 @@ class WatchdogTests(unittest.TestCase):
         self.assertIs(OperationState.SUCCEEDED, report.state)
 
     def test_a_model_reconciled_ready_after_an_unload_is_not_watched(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         self.app.submit_unload(DEPLOYMENT, idempotency_key="operator-unload")
         self.settle()
-        for node_id in (HEAD, WORKER):
-            self.transport.seed_deployment(
-                node_id, deployment_id=DEPLOYMENT, alias=MIMO.api_alias
-            )
+        self.serve(HEAD, WORKER)
         self.app.submit_reconcile(idempotency_key="operator-reconcile")
         self.settle()
-        self.assertEqual("ready", self.journal.get_deployment(DEPLOYMENT).desired_state)
+        self.assertEqual("ready", self.deployment().desired_state)
         exit_container(self.transport, HEAD)
         self.tick(CONFIRM_PROBES + 1)
 
-        self.assertEqual([], self.operations(OperationAction.CRASH_REPORT))
+        self.assertEqual([], self.operations(CRASH_REPORT))
 
     def test_pausing_during_a_recovery_skips_its_load(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         recover = self.transport.recover
 
         def pause_then_recover(spec: DeploymentSpec) -> CommandResult:
@@ -531,114 +504,88 @@ class WatchdogTests(unittest.TestCase):
         self.crash()
         self.tick(2)
 
-        self.assertIs(
-            OperationState.SUCCEEDED, self.operations(OperationAction.RECOVER)[0].state
-        )
-        self.assertEqual(1, len(self.operations(OperationAction.LOAD)))
+        self.assertIs(OperationState.SUCCEEDED, self.latest(RECOVER).state)
+        self.assertEqual(1, len(self.operations(LOAD)))
 
     def test_recovery_does_not_start_once_an_operator_unloaded(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         report = self.crash()
         self.app.submit_unload(DEPLOYMENT, idempotency_key="operator-unload")
         self.settle()
         self.app.submit_recovery(report.id, lambda: True)
         self.settle()
 
-        self.assertIs(
-            OperationState.CANCELLED, self.operations(OperationAction.RECOVER)[0].state
-        )
-        self.assertEqual(
-            "stopped", self.journal.get_deployment(DEPLOYMENT).desired_state
-        )
+        self.assertIs(OperationState.CANCELLED, self.latest(RECOVER).state)
+        self.assertEqual("stopped", self.deployment().desired_state)
 
     def test_a_deployment_ready_again_is_not_recovered(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         self.crash()
-        self.transport.seed_deployment(
-            HEAD, deployment_id=DEPLOYMENT, alias=MIMO.api_alias
-        )
+        self.serve(HEAD)
         self.tick(2)
 
-        self.assertIs(
-            OperationState.CANCELLED, self.operations(OperationAction.RECOVER)[0].state
-        )
-        self.assertEqual(1, len(self.operations(OperationAction.LOAD)))
-        self.assertEqual(
-            "watching", self.watchdog.overview()["deployments"][0]["state"]
-        )
+        self.assertIs(OperationState.CANCELLED, self.latest(RECOVER).state)
+        self.assertEqual(1, len(self.operations(LOAD)))
+        self.assertEqual("watching", self.watched()["state"])
 
     def test_a_model_started_by_hand_during_the_backoff_is_not_stopped(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         self.crash()
-        for node_id in (HEAD, WORKER):
-            self.transport.seed_deployment(
-                node_id, deployment_id=DEPLOYMENT, alias=MIMO.api_alias, managed=False
-            )
+        self.serve(HEAD, WORKER, managed=False)
         self.tick(2)
 
-        self.assertIs(
-            OperationState.CANCELLED, self.operations(OperationAction.RECOVER)[0].state
-        )
+        self.assertIs(OperationState.CANCELLED, self.latest(RECOVER).state)
         self.assertEqual(
             "deployment_unrecognized",
-            self.operations(OperationAction.CRASH_REPORT)[0].error_code,
+            self.latest(CRASH_REPORT).error_code,
         )
         self.assertEqual(DEPLOYMENT, self.transport.node(HEAD).active_deployment_id)
 
     def test_recovery_does_not_start_while_paused(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         report = self.crash()
         self.app.submit_recovery(report.id, lambda: False)
         self.settle()
 
-        self.assertIs(
-            OperationState.CANCELLED, self.operations(OperationAction.RECOVER)[0].state
-        )
+        self.assertIs(OperationState.CANCELLED, self.latest(RECOVER).state)
 
     def test_probes_that_fail_while_reports_find_it_ready_end_the_watch(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         for _report in range(3):
-            owner = self.journal.get_deployment(DEPLOYMENT).owning_operation_id
-            self.app.submit_report(OperationAction.CRASH_REPORT, DEPLOYMENT, owner, {})
+            owner = self.deployment().owning_operation_id
+            self.app.submit_report(CRASH_REPORT, DEPLOYMENT, owner, {})
             self.settle()
 
         self.assertEqual(
             [None, None, "deployment_flapping"],
-            [
-                report.error_code
-                for report in reversed(self.operations(OperationAction.CRASH_REPORT))
-            ],
+            [report.error_code for report in reversed(self.operations(CRASH_REPORT))],
         )
-        self.assertEqual(
-            "needs-attention", self.watchdog.overview()["deployments"][0]["state"]
-        )
+        self.assertEqual("needs-attention", self.watched()["state"])
 
     def test_a_failed_report_is_not_repeated_at_once(self) -> None:
-        self.build(AutoRecovery(enabled=True))
-        owner = self.journal.get_deployment(DEPLOYMENT).owning_operation_id
+        self.build(AUTO_RECOVER)
+        owner = self.deployment().owning_operation_id
         self.transport.node(HEAD).reachable = False
-        self.app.submit_report(OperationAction.CRASH_REPORT, DEPLOYMENT, owner, {})
+        self.app.submit_report(CRASH_REPORT, DEPLOYMENT, owner, {})
         self.settle()
         self.transport.node(HEAD).reachable = True
         self.crash()
 
         self.assertEqual(
             [OperationState.FAILED],
-            [report.state for report in self.operations(OperationAction.CRASH_REPORT)],
+            [report.state for report in self.operations(CRASH_REPORT)],
         )
 
     def test_an_unreachable_node_holds_back_the_next_report(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         self.crash()
         self.transport.node(HEAD).fail_start = True
         self.tick()
         self.transport.node(WORKER).reachable = False
         self.tick(5)
 
-        self.assertIs(
-            OperationState.FAILED, self.operations(OperationAction.LOAD)[0].state
-        )
-        self.assertEqual(1, len(self.operations(OperationAction.CRASH_REPORT)))
+        self.assertIs(OperationState.FAILED, self.latest(LOAD).state)
+        self.assertEqual(1, len(self.operations(CRASH_REPORT)))
 
     def test_failed_load_is_retried_within_the_budget(self) -> None:
         self.build(AutoRecovery(enabled=True, backoff_s=0))
@@ -650,12 +597,10 @@ class WatchdogTests(unittest.TestCase):
 
         self.assertEqual(
             [OperationState.SUCCEEDED, OperationState.FAILED, OperationState.SUCCEEDED],
-            [load.state for load in self.operations(OperationAction.LOAD)][:3],
+            [load.state for load in self.operations(LOAD)][:3],
         )
-        self.assertEqual(2, len(self.operations(OperationAction.CRASH_REPORT)))
-        self.assertEqual(
-            "ready", self.journal.get_deployment(DEPLOYMENT).observed_state
-        )
+        self.assertEqual(2, len(self.operations(CRASH_REPORT)))
+        self.assertEqual("ready", self.deployment().observed_state)
 
     def test_repeated_crashes_end_in_needs_attention(self) -> None:
         self.build(AutoRecovery(enabled=True, max_attempts=2, backoff_s=0))
@@ -667,10 +612,8 @@ class WatchdogTests(unittest.TestCase):
 
         self.assertIs(OperationState.NEEDS_ATTENTION, report.state)
         self.assertEqual("crash_loop_detected", report.error_code)
-        self.assertEqual(2, len(self.operations(OperationAction.RECOVER)))
-        self.assertEqual(
-            "failed", self.journal.get_deployment(DEPLOYMENT).observed_state
-        )
+        self.assertEqual(2, len(self.operations(RECOVER)))
+        self.assertEqual("failed", self.deployment().observed_state)
 
     def test_second_attempt_waits_for_the_backoff(self) -> None:
         self.build(AutoRecovery(enabled=True, backoff_s=3600))
@@ -683,31 +626,29 @@ class WatchdogTests(unittest.TestCase):
             report.result["auto_recovery"]["not_before"]
         )
         self.assertGreater((not_before - datetime.now(UTC)).total_seconds(), 3500)
-        self.assertEqual(1, len(self.operations(OperationAction.RECOVER)))
-        self.assertEqual(
-            "recovery-scheduled", self.watchdog.overview()["deployments"][0]["state"]
-        )
+        self.assertEqual(1, len(self.operations(RECOVER)))
+        self.assertEqual("recovery-scheduled", self.watched()["state"])
 
     def test_a_schedule_is_decided_again_after_a_catalog_change(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         self.crash()
         self.app = self.application(replace(self.profile, revision=MIMO.revision + 1))
         self.tick()
 
         self.assertEqual(
             "profile_revision_changed",
-            self.operations(OperationAction.CRASH_REPORT)[0].error_code,
+            self.latest(CRASH_REPORT).error_code,
         )
-        self.assertEqual([], self.operations(OperationAction.RECOVER))
+        self.assertEqual([], self.operations(RECOVER))
 
     def test_operator_work_on_the_nodes_after_a_report_stops_the_watchdog(self) -> None:
-        self.build(AutoRecovery(enabled=True), OTHER)
+        self.build(AUTO_RECOVER, OTHER)
         exit_container(self.transport, WORKER)
         self.crash()
         self.load(OTHER.profile_id, "operator-load")
         self.tick(2)
 
-        self.assertEqual([], self.operations(OperationAction.RECOVER))
+        self.assertEqual([], self.operations(RECOVER))
         self.assertEqual(
             "superseded",
             next(
@@ -718,18 +659,18 @@ class WatchdogTests(unittest.TestCase):
         )
 
     def test_nothing_is_queued_while_paused_and_the_pause_persists(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         self.watchdog.save({"paused": True})
         exit_container(self.transport, HEAD)
         self.tick(CONFIRM_PROBES + 1)
 
-        self.assertEqual([], self.operations(OperationAction.CRASH_REPORT))
+        self.assertEqual([], self.operations(CRASH_REPORT))
         self.assertTrue(self.make_watchdog().paused())
 
     def test_nothing_is_queued_while_another_operation_holds_a_lease(self) -> None:
-        self.build(AutoRecovery(enabled=True))
+        self.build(AUTO_RECOVER)
         other, _ = self.journal.create_or_get_operation(
-            action=OperationAction.LOAD,
+            action=LOAD,
             idempotency_key="other-tool",
             request={},
             node_ids=(HEAD,),
@@ -746,14 +687,64 @@ class WatchdogTests(unittest.TestCase):
             self.watchdog.tick()
             self.clock += PROBE_SECONDS
 
-        self.assertEqual([], self.operations(OperationAction.CRASH_REPORT))
+        self.assertEqual([], self.operations(CRASH_REPORT))
+
+    def test_an_exited_container_is_reported_with_its_exit_code(self) -> None:
+        spec = DeploymentSpec(
+            DEPLOYMENT, MIMO.profile_id, MIMO.api_alias, (NodeAssignment(HEAD, "head"),)
+        )
+        observation = NodeObservation(
+            HEAD,
+            reachable=True,
+            free_memory_bytes=0,
+            unit_state=UnitState.STOPPED,
+            facts={"container_status": "exited", "container_exit_code": 137},
+        )
+
+        self.assertEqual(
+            "container exited with exit code 137",
+            rank_problem(observation, spec.assignments[0], spec),
+        )
+
+
+class QualityWatchTests(WatchdogTestCase):
+    def watch(
+        self, quality: QualityWatch = WATCH, policy: AutoRecovery | None = None
+    ) -> None:
+        """Serve with the quality watch on and take its first counter reading."""
+        self.build(policy, quality=quality)
+        self.transport.node(HEAD).metrics.update(
+            {STARTED: 1.0, ACCEPTED: 0.0, DRAFTED: 0.0}
+        )
+        self.tick()
+
+    def window(self, accepted: int, drafted: int) -> None:
+        """Generate one window's draft tokens on the head and close the window."""
+        metrics = self.transport.node(HEAD).metrics
+        metrics[ACCEPTED] += accepted
+        metrics[DRAFTED] += drafted
+        self.tick(2)
+
+    def degrade(self) -> None:
+        """Close two windows below the floor, which trips the watch."""
+        self.window(50, 1_000)
+        self.window(20, 1_000)
+
+    def copies(self, *replies: str | None) -> None:
+        """Answer one copy probe per reply (None copies faithfully)."""
+        for reply in replies:
+            self.transport.node(HEAD).copy_reply = reply
+            self.tick(2)
+
+    def quality(self) -> dict:
+        return self.watched()["quality_watch"]
 
     def test_acceptance_above_the_floor_is_not_reported(self) -> None:
         self.watch()
         for _window in range(3):
             self.window(300, 1_000)
 
-        self.assertEqual([], self.operations(OperationAction.QUALITY_REPORT))
+        self.assertEqual([], self.operations(QUALITY_REPORT))
         self.assertEqual(
             {
                 "min_acceptance_percent": 12,
@@ -773,27 +764,14 @@ class WatchdogTests(unittest.TestCase):
         self.window(20, 1_000)
         self.tick()
 
-        report = self.operations(OperationAction.QUALITY_REPORT)[0]
-        self.assertEqual(
-            ("watchdog", OperationState.NEEDS_ATTENTION, "output_degraded"),
-            (report.requester, report.state, report.error_code),
-        )
+        report = self.latest(QUALITY_REPORT)
+        self.assertEqual("watchdog", report.requester)
         self.assertIn(
             "below 12 % for 2 windows in a row (5 %, 2 %)", report.error_message
         )
-        self.assertEqual([], self.operations(OperationAction.RECOVER))
-        deployment = self.journal.get_deployment(DEPLOYMENT)
-        self.assertEqual(
-            ("ready", "failed", report.id),
-            (
-                deployment.desired_state,
-                deployment.observed_state,
-                deployment.owning_operation_id,
-            ),
-        )
-        item = self.watchdog.overview()["deployments"][0]
+        self.assert_left_to_the_operator(report, "output_degraded")
+        item = self.watched()
         self.assertEqual(("needs-attention", True), (item["state"], item["degraded"]))
-        self.assertEqual([f"{MIMO.display_name} needs attention"], self.notes)
 
     def test_a_quality_report_keeps_the_windows_metrics_and_kernel_faults(
         self,
@@ -802,7 +780,7 @@ class WatchdogTests(unittest.TestCase):
         self.transport.node(HEAD).kernel_log.append(XID)
         self.degrade()
 
-        report = self.operations(OperationAction.QUALITY_REPORT)[0]
+        report = self.latest(QUALITY_REPORT)
         bundle = json.loads(
             (self.home / "logs" / report.result["support_bundle"]).read_text()
         )
@@ -830,7 +808,7 @@ class WatchdogTests(unittest.TestCase):
         metrics.update(counters)
         self.window(20, 1_000)
 
-        self.assertEqual(1, len(self.operations(OperationAction.QUALITY_REPORT)))
+        self.assertEqual(1, len(self.operations(QUALITY_REPORT)))
 
     def test_a_load_starts_the_windows_over(self) -> None:
         self.watch()
@@ -839,7 +817,7 @@ class WatchdogTests(unittest.TestCase):
         self.window(20, 1_000)
         self.window(20, 1_000)
 
-        self.assertEqual([], self.operations(OperationAction.QUALITY_REPORT))
+        self.assertEqual([], self.operations(QUALITY_REPORT))
         self.assertEqual(1, self.quality()["low_windows"])
 
     def test_a_window_above_the_floor_clears_the_low_count(self) -> None:
@@ -848,7 +826,7 @@ class WatchdogTests(unittest.TestCase):
         self.window(300, 1_000)
         self.window(50, 1_000)
 
-        self.assertEqual([], self.operations(OperationAction.QUALITY_REPORT))
+        self.assertEqual([], self.operations(QUALITY_REPORT))
         self.assertEqual(1, self.quality()["low_windows"])
 
     def test_windows_with_few_drafted_tokens_are_not_counted(self) -> None:
@@ -856,10 +834,10 @@ class WatchdogTests(unittest.TestCase):
         self.window(50, 1_000)
         self.window(5, 999)
         self.window(900, 999)
-        self.assertEqual([], self.operations(OperationAction.QUALITY_REPORT))
+        self.assertEqual([], self.operations(QUALITY_REPORT))
         self.window(20, 1_000)
 
-        self.assertEqual(1, len(self.operations(OperationAction.QUALITY_REPORT)))
+        self.assertEqual(1, len(self.operations(QUALITY_REPORT)))
 
     def test_a_restarted_server_starts_the_windows_over(self) -> None:
         for name, restart in (
@@ -873,14 +851,14 @@ class WatchdogTests(unittest.TestCase):
                 self.tick(2)
                 self.window(20, 1_000)
 
-                self.assertEqual([], self.operations(OperationAction.QUALITY_REPORT))
+                self.assertEqual([], self.operations(QUALITY_REPORT))
                 self.assertEqual(1, self.quality()["low_windows"])
 
     def test_a_server_without_draft_counters_is_never_reported(self) -> None:
         self.build(quality=WATCH)
         self.tick(6)
 
-        self.assertEqual([], self.operations(OperationAction.QUALITY_REPORT))
+        self.assertEqual([], self.operations(QUALITY_REPORT))
         self.assertIsNone(self.quality()["acceptance_percent"])
 
     def test_nothing_is_read_while_paused_and_resuming_starts_over(self) -> None:
@@ -896,56 +874,32 @@ class WatchdogTests(unittest.TestCase):
         self.tick()
         self.window(20, 1_000)
 
-        self.assertEqual([], self.operations(OperationAction.QUALITY_REPORT))
+        self.assertEqual([], self.operations(QUALITY_REPORT))
         self.assertEqual(1, self.quality()["low_windows"])
 
     def test_degraded_output_is_recovered_with_recover_and_load(self) -> None:
-        self.watch(RECOVERING, AutoRecovery(enabled=True))
+        self.watch(RECOVERING, AUTO_RECOVER)
         self.degrade()
-        report = self.operations(OperationAction.QUALITY_REPORT)[0]
-        self.assertEqual(
-            "quality_recovery_scheduled", self.journal.events(report.id)[-1].code
-        )
+        report = self.latest(QUALITY_REPORT)
+        self.assertEqual("quality_recovery_scheduled", self.outcome(report))
         self.tick(2)
 
-        recover = self.operations(OperationAction.RECOVER)[0]
-        load = self.operations(OperationAction.LOAD)[0]
-        self.assertEqual(
-            [
-                ("watchdog", f"watchdog:{report.id}:recover", OperationState.SUCCEEDED),
-                ("watchdog", f"watchdog:{report.id}:load", OperationState.SUCCEEDED),
-            ],
-            [
-                (operation.requester, operation.idempotency_key, operation.state)
-                for operation in (recover, load)
-            ],
-        )
-        deployment = self.journal.get_deployment(DEPLOYMENT)
-        self.assertEqual(
-            ("ready", load.id),
-            (deployment.observed_state, deployment.owning_operation_id),
-        )
-        self.assertEqual(
-            [
-                f"{MIMO.display_name} output is degraded",
-                f"{MIMO.display_name} is serving again",
-            ],
-            self.notes,
-        )
+        self.assert_recovered_after(report)
+        self.assert_notified("output is degraded", "is serving again")
 
     def test_the_hold_keeps_the_degraded_server_running(self) -> None:
-        self.watch(replace(RECOVERING, hold_s=3_600), AutoRecovery(enabled=True))
+        self.watch(HOLDING, AUTO_RECOVER)
         self.degrade()
         self.tick(2)
 
-        report = self.operations(OperationAction.QUALITY_REPORT)[0]
+        report = self.latest(QUALITY_REPORT)
         not_before = datetime.fromisoformat(
             report.result["auto_recovery"]["not_before"]
         )
         self.assertGreater((not_before - datetime.now(UTC)).total_seconds(), 3_500)
-        self.assertEqual([], self.operations(OperationAction.RECOVER))
+        self.assertEqual([], self.operations(RECOVER))
         self.assertEqual(DEPLOYMENT, self.transport.node(HEAD).active_deployment_id)
-        item = self.watchdog.overview()["deployments"][0]
+        item = self.watched()
         self.assertEqual(
             ("recovery-scheduled", True), (item["state"], item["degraded"])
         )
@@ -953,90 +907,69 @@ class WatchdogTests(unittest.TestCase):
     def test_a_quality_recovery_cancelled_by_a_lost_node_is_decided_again(
         self,
     ) -> None:
-        self.watch(RECOVERING, AutoRecovery(enabled=True))
+        self.watch(RECOVERING, AUTO_RECOVER)
         self.degrade()
         self.transport.node(WORKER).reachable = False
         self.tick()
-        cancelled = self.operations(OperationAction.RECOVER)[0]
+        cancelled = self.latest(RECOVER)
         self.assertEqual(
             (OperationState.CANCELLED, "recovery_not_started"),
-            (cancelled.state, self.journal.events(cancelled.id)[-1].code),
+            (cancelled.state, self.outcome(cancelled)),
         )
         self.assertEqual(DEPLOYMENT, self.transport.node(HEAD).active_deployment_id)
         self.transport.node(WORKER).reachable = True
         self.tick(2)
 
-        self.assertEqual([], self.operations(OperationAction.CRASH_REPORT))
-        first, second = reversed(self.operations(OperationAction.QUALITY_REPORT))
+        self.assertEqual([], self.operations(CRASH_REPORT))
+        first, second = reversed(self.operations(QUALITY_REPORT))
         self.assertEqual(first.request["windows"], second.request["windows"])
-        self.assertIs(
-            OperationState.SUCCEEDED, self.operations(OperationAction.RECOVER)[0].state
-        )
-        self.assertEqual(
-            "ready", self.journal.get_deployment(DEPLOYMENT).observed_state
-        )
+        self.assertIs(OperationState.SUCCEEDED, self.latest(RECOVER).state)
+        self.assertEqual("ready", self.deployment().observed_state)
 
     def test_a_quality_schedule_is_decided_again_after_a_catalog_change(
         self,
     ) -> None:
-        self.watch(replace(RECOVERING, hold_s=3_600), AutoRecovery(enabled=True))
+        self.watch(HOLDING, AUTO_RECOVER)
         self.degrade()
         self.app = self.application(self.profile)
         self.tick()
 
-        self.assertEqual([], self.operations(OperationAction.CRASH_REPORT))
+        self.assertEqual([], self.operations(CRASH_REPORT))
         self.assertEqual(
             [OperationState.SUCCEEDED, OperationState.SUCCEEDED],
-            [
-                report.state
-                for report in self.operations(OperationAction.QUALITY_REPORT)
-            ],
+            [report.state for report in self.operations(QUALITY_REPORT)],
         )
-        self.assertEqual(
-            "recovery-scheduled", self.watchdog.overview()["deployments"][0]["state"]
-        )
-        self.assertEqual([], self.operations(OperationAction.RECOVER))
+        self.assertEqual("recovery-scheduled", self.watched()["state"])
+        self.assertEqual([], self.operations(RECOVER))
 
     def test_a_lowered_floor_ends_the_degradation_when_decided_again(self) -> None:
-        self.watch(replace(RECOVERING, hold_s=3_600), AutoRecovery(enabled=True))
+        self.watch(HOLDING, AUTO_RECOVER)
         self.degrade()
         self.app = self.application(
             replace(
                 self.profile,
-                quality_watch=replace(
-                    RECOVERING, hold_s=3_600, min_acceptance_percent=2
-                ),
+                quality_watch=replace(HOLDING, min_acceptance_percent=2),
             )
         )
         self.tick()
 
-        report = self.operations(OperationAction.QUALITY_REPORT)[0]
-        self.assertEqual(
-            "degradation_not_confirmed", self.journal.events(report.id)[-1].code
-        )
-        self.assertEqual(
-            "watching", self.watchdog.overview()["deployments"][0]["state"]
-        )
-        self.assertEqual(
-            "ready", self.journal.get_deployment(DEPLOYMENT).observed_state
-        )
-        self.assertEqual([], self.operations(OperationAction.RECOVER))
+        report = self.latest(QUALITY_REPORT)
+        self.assertEqual("degradation_not_confirmed", self.outcome(report))
+        self.assertEqual("watching", self.watched()["state"])
+        self.assertEqual("ready", self.deployment().observed_state)
+        self.assertEqual([], self.operations(RECOVER))
 
     def test_a_crash_during_the_hold_is_recovered_without_another_hold(
         self,
     ) -> None:
-        self.watch(replace(RECOVERING, hold_s=3_600), AutoRecovery(enabled=True))
+        self.watch(HOLDING, AUTO_RECOVER)
         self.degrade()
         exit_container(self.transport, HEAD)
         self.app = self.application(self.profile)
         self.tick(2)
 
-        self.assertIs(
-            OperationState.SUCCEEDED, self.operations(OperationAction.LOAD)[0].state
-        )
-        self.assertEqual(
-            "ready", self.journal.get_deployment(DEPLOYMENT).observed_state
-        )
+        self.assertIs(OperationState.SUCCEEDED, self.latest(LOAD).state)
+        self.assertEqual("ready", self.deployment().observed_state)
 
     def test_degradation_after_a_spent_budget_needs_attention(self) -> None:
         self.watch(RECOVERING, AutoRecovery(enabled=True, max_attempts=1))
@@ -1044,15 +977,15 @@ class WatchdogTests(unittest.TestCase):
         self.tick(2)
         self.degrade()
 
-        report = self.operations(OperationAction.QUALITY_REPORT)[0]
+        report = self.latest(QUALITY_REPORT)
         self.assertEqual("crash_loop_detected", report.error_code)
-        self.assertEqual(1, len(self.operations(OperationAction.RECOVER)))
+        self.assertEqual(1, len(self.operations(RECOVER)))
 
     def test_faithful_copies_are_not_reported(self) -> None:
         self.build(quality=COPYING)
         self.copies(None, None, None)
 
-        self.assertEqual([], self.operations(OperationAction.QUALITY_REPORT))
+        self.assertEqual([], self.operations(QUALITY_REPORT))
         self.assertEqual(
             {"consecutive_failures": 2, "failures": 0, "last": "pass"},
             self.quality()["copy_probe"],
@@ -1062,7 +995,7 @@ class WatchdogTests(unittest.TestCase):
         self.build(quality=COPYING)
         self.copies(MISCOPIED, MISCOPIED)
 
-        report = self.operations(OperationAction.QUALITY_REPORT)[0]
+        report = self.latest(QUALITY_REPORT)
         self.assertEqual("output_degraded", report.error_code)
         self.assertIn(
             "failed 2 copy probes in a row (lines copied exactly: 1 of 2, 1 of 2)",
@@ -1082,17 +1015,17 @@ class WatchdogTests(unittest.TestCase):
         self.build(quality=COPYING)
         self.copies(MISCOPIED, None, MISCOPIED)
 
-        self.assertEqual([], self.operations(OperationAction.QUALITY_REPORT))
+        self.assertEqual([], self.operations(QUALITY_REPORT))
         self.assertEqual(1, self.quality()["copy_probe"]["failures"])
 
     def test_probes_without_a_reply_are_not_counted(self) -> None:
         self.build(quality=COPYING)
         self.copies(MISCOPIED, "")
-        self.assertEqual([], self.operations(OperationAction.QUALITY_REPORT))
+        self.assertEqual([], self.operations(QUALITY_REPORT))
         self.assertEqual("inconclusive", self.quality()["copy_probe"]["last"])
         self.copies(MISCOPIED)
 
-        self.assertEqual(1, len(self.operations(OperationAction.QUALITY_REPORT)))
+        self.assertEqual(1, len(self.operations(QUALITY_REPORT)))
 
     def test_a_queued_copy_probe_does_not_hold_up_crash_detection(self) -> None:
         self.build(quality=COPYING)
@@ -1102,7 +1035,7 @@ class WatchdogTests(unittest.TestCase):
         self.crash()
 
         self.assertEqual(1, len(held.futures))
-        self.assertEqual(1, len(self.operations(OperationAction.CRASH_REPORT)))
+        self.assertEqual(1, len(self.operations(CRASH_REPORT)))
 
     def test_a_probe_dropped_by_a_pause_never_counts(self) -> None:
         self.build(quality=COPYING)
@@ -1121,41 +1054,22 @@ class WatchdogTests(unittest.TestCase):
 
     def test_a_copy_trip_is_decided_again_on_its_failures(self) -> None:
         self.build(
-            AutoRecovery(enabled=True),
+            AUTO_RECOVER,
             quality=replace(COPYING, recover=True, hold_s=3_600),
         )
         self.copies(MISCOPIED, MISCOPIED)
         self.app = self.application(self.profile)
         self.tick()
 
-        first, second = reversed(self.operations(OperationAction.QUALITY_REPORT))
+        first, second = reversed(self.operations(QUALITY_REPORT))
         self.assertEqual(
             first.request["copy_failures"], second.request["copy_failures"]
         )
-        self.assertEqual(
-            "recovery-scheduled", self.watchdog.overview()["deployments"][0]["state"]
-        )
-
-    def test_an_exited_container_is_reported_with_its_exit_code(self) -> None:
-        spec = DeploymentSpec(
-            DEPLOYMENT, MIMO.profile_id, MIMO.api_alias, (NodeAssignment(HEAD, "head"),)
-        )
-        observation = NodeObservation(
-            HEAD,
-            reachable=True,
-            free_memory_bytes=0,
-            unit_state=UnitState.STOPPED,
-            facts={"container_status": "exited", "container_exit_code": 137},
-        )
-
-        self.assertEqual(
-            "container exited with exit code 137",
-            rank_problem(observation, spec.assignments[0], spec),
-        )
+        self.assertEqual("recovery-scheduled", self.watched()["state"])
 
     def test_recovery_and_quality_watch_are_refused_for_llama_cpp(self) -> None:
         for name, policy, message in (
-            ("auto_recover", {"auto_recover": AutoRecovery(enabled=True)}, "shared"),
+            ("auto_recover", {"auto_recover": AUTO_RECOVER}, "shared"),
             ("quality_watch", {"quality_watch": WATCH}, "vLLM's speculative"),
         ):
             with self.subTest(name), self.assertRaisesRegex(ValueError, message):

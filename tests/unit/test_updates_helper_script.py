@@ -15,6 +15,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from harness import install_stubs
+
 from controller.updates import nodeops
 
 SCRIPT = (
@@ -95,9 +97,7 @@ class FirmwareRefreshTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as work:
             bin_dir = Path(work, "bin")
             bin_dir.mkdir()
-            stub = bin_dir / "fwupdmgr"
-            stub.write_text(f"#!/bin/sh\nexit {fwupd_status}\n")
-            stub.chmod(0o755)
+            install_stubs(bin_dir, {"fwupdmgr": f"exit {fwupd_status}"})
             script = (
                 f'FIRMWARE_DIR="{work}/fw"\n'
                 "LVFS_METADATA_URL=x LVFS_REMOTE=lvfs\n"
@@ -166,9 +166,7 @@ class AptSourcesRewriteTests(unittest.TestCase):
     }
 
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         auth = self.root / "etc/apt/auth.conf.d/90ubuntu-advantage"
         auth.parent.mkdir(parents=True)
         auth.write_text("machine esm.ubuntu.com/apps/ubuntu/ login bearer password x\n")
