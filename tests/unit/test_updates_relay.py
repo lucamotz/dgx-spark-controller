@@ -469,6 +469,10 @@ class UpdateRelayTests(unittest.TestCase):
         remote.sendall(b"server hello")
         self.assertEqual(b"server hello", client.recv(64))
 
+    def test_starts_without_a_name_lookup(self) -> None:
+        with patch("socket.getfqdn", side_effect=AssertionError("asks DNS")):
+            self.serve()
+
     def test_stops_listening_when_the_session_ends(self) -> None:
         with UpdateRelay(self.cache).serving(RelaySource("online"), HOSTS) as relay:
             port = relay.port

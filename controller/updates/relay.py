@@ -36,12 +36,13 @@ import secrets
 import select
 import shutil
 import socket
+import socketserver
 import ssl
 import tempfile
 import threading
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from urllib.parse import unquote, urljoin, urlsplit
 
@@ -146,7 +147,8 @@ def same_site(host: str, allowed: Mapping[str, str]) -> bool:
     return any(".".join(name.split(".")[-2:]) == site for name in allowed)
 
 
-class _Server(ThreadingHTTPServer):
+# ThreadingHTTPServer would look up the host's name in DNS, which can take long.
+class _Server(socketserver.ThreadingTCPServer):
     daemon_threads = True
     allow_reuse_address = True
 

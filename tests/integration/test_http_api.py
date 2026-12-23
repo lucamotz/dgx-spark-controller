@@ -162,6 +162,10 @@ class HTTPAPITests(HTTPTestCase):
         with self.assertRaises(ValueError):
             create_server(host="0.0.0.0", port=8765)
 
+    def test_the_port_opens_without_a_name_lookup(self) -> None:
+        with patch("socket.getfqdn", side_effect=AssertionError("asks DNS")):
+            create_server(port=0).server_close()
+
     def test_malformed_requests_are_refused_with_a_stable_code(self) -> None:
         json_type = {"Content-Type": "application/json"}
         for method, path, body, headers, expected in (
