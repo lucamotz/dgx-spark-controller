@@ -263,6 +263,24 @@ class GPUContainerSupportTests(unittest.TestCase):
         identity = interpret_probe(TARGET, probe_output(MEM_TOTAL="\u00b2"))
         self.assertIsNone(identity.memory_total_bytes)
 
+    def test_output_that_python_cannot_read_counts_as_missing(self) -> None:
+        digits = "9" * 5_000
+        for field, value in (
+            *(
+                (field, value)
+                for field in ("DOCKER_RUNTIMES", "DOCKER_CDI_JSON", "IP_JSON")
+                for value in (f"[{digits}]", "[" * 100_000)
+            ),
+            ("MEM_TOTAL", digits),
+            ("DISK_FREE", digits),
+            ("NET_DRIVERS", f"enp1s0f0np0 mlx5_core {digits}"),
+        ):
+            with self.subTest(field, value=value[:30]):
+                self.assertEqual(
+                    interpret_probe(TARGET, probe_output(**{field: ""})),
+                    interpret_probe(TARGET, probe_output(**{field: value})),
+                )
+
     def test_no_docker_reports_only_the_docker_warning(self) -> None:
         identity = interpret_probe(
             TARGET, probe_output(DOCKER_VERSION="", DOCKER_RUNTIMES="")

@@ -216,14 +216,21 @@ def _clean(value: str, limit: int = 200) -> str:
 
 def _int_or_none(value: str) -> int | None:
     value = value.strip()
-    return int(value) if value.isdecimal() else None
+    # int() refuses more than 4300 digits.
+    return int(value) if value.isdecimal() and len(value) <= 18 else None
+
+
+def _parse_json(text: str) -> Any:
+    """Decode a JSON document, or return ``None`` if malformed."""
+    try:
+        return json.loads(text)
+    # More than 4300 digits raise a plain ValueError, deep nesting a RecursionError.
+    except (ValueError, RecursionError):
+        return None
 
 
 def _has_nvidia_runtime(runtimes_json: str) -> bool:
-    try:
-        runtimes = json.loads(runtimes_json or "null")
-    except json.JSONDecodeError:
-        return False
+    runtimes = _parse_json(runtimes_json)
     return isinstance(runtimes, dict) and any(
         name.startswith("nvidia") for name in runtimes
     )
@@ -236,10 +243,7 @@ def _cdi_gpu_devices(devices_json: str, devices_text: str) -> tuple[str, ...]:
     (``[{"Source": "cdi", "ID": "nvidia.com/gpu=all"}]``); the probe falls back
     to the ``cdi: nvidia.com/gpu=all`` lines of plain ``docker info``.
     """
-    try:
-        rows = json.loads(devices_json) if devices_json.strip() else None
-    except json.JSONDecodeError:
-        rows = None
+    rows = _parse_json(devices_json)
     if isinstance(rows, list):
         names = [
             str(row.get("ID", ""))
@@ -292,10 +296,7 @@ def _ipv4_cidrs(addr_info: Iterable[Any]) -> tuple[str, ...]:
 
 def _interfaces(ip_json: str, net_drivers: str) -> tuple[NetworkInterface, ...]:
     """Return the non-loopback interfaces, also those without an address."""
-    try:
-        rows = json.loads(ip_json or "[]")
-    except json.JSONDecodeError:
-        return ()
+    rows = _parse_json(ip_json)
     drivers = _drivers_and_speeds(net_drivers)
     interfaces: list[NetworkInterface] = []
     for row in rows if isinstance(rows, list) else []:
