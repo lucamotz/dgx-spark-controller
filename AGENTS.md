@@ -67,7 +67,7 @@ synchronize with a fixed sleep; poll a condition with a timeout.
 ```bash
 .venv/bin/pre-commit run --all-files
 .venv/bin/pre-commit run ruff-check --all-files
-.venv/bin/mypy controller tools
+.venv/bin/pre-commit run mypy --all-files
 ```
 
 ### Coding style
@@ -109,7 +109,8 @@ synchronize with a fixed sleep; poll a condition with a timeout.
 
 The service uses only the Python standard library, and the UI has no packages
 and no build step. Keep both that way. A new development tool needs a reason
-that the present ones do not cover.
+that the present ones do not cover. Linters are pinned in
+`.pre-commit-config.yaml` only, pytest and pre-commit in `pyproject.toml` only.
 
 ### Commit messages
 
@@ -171,8 +172,6 @@ The pre-commit `commit-msg` hook adds `Signed-off-by` automatically.
   `tests/unit/test_recipes.py` (the contract tests run the real script).
 - Safety invariant: the code, `docs/SECURITY.md`, an ADR in `docs/adr/`, and a
   scenario test written before the implementation.
-- Linter version: its hook in `.pre-commit-config.yaml` and its pin in the `dev`
-  extra in `pyproject.toml` (ruff, mypy).
 
 ## Known traps
 

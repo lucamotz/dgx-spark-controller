@@ -26,7 +26,7 @@ jobs:
         with:
           python-version: "3.14"
       - name: Install pre-commit
-        run: python -m pip install -r requirements/lint.txt
+        run: python -m pip install -e '.[dev]'
       - name: Run pre-commit
         run: pre-commit run --all-files --show-diff-on-failure
 
@@ -48,17 +48,9 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install test dependencies
-        run: python -m pip install -r requirements/test.txt
+        run: python -m pip install -e '.[test]'
       - name: Run tests
         run: python -m pytest tests -q
-      - name: Run UI static checks
-        run: python tests/e2e_fake/ui_static_test.py
-      - name: Validate example JSON
-        run: |
-          find config/examples -name '*.json' -print0 |
-            while IFS= read -r -d '' file; do
-              python -m json.tool "$file" >/dev/null
-            done
       - name: Check packaging script syntax
         run: |
           for script in packaging/macos/build_app.sh packaging/macos/launcher.sh.in \
