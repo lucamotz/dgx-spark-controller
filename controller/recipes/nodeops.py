@@ -306,7 +306,8 @@ fi
         # The download ignores SIGTERM and "docker run" waits for it, so a blocking
         # stop would last until systemd kills the unit after 90 seconds. Removing
         # the container ends both. Look twice: a "docker run" that was just killed
-        # may have asked Docker for a container that appears a moment later.
+        # may have asked Docker for a container that appears a moment later. Docker or
+        # systemd not answering is no proof that anything is gone.
         script = f"""set -u
 unit={shlex.quote(unit)}
 container={shlex.quote(f"dgxc-prepare-{prepare_id}")}
@@ -315,13 +316,14 @@ deadline=$((SECONDS + {PREPARE_STOP_SECONDS}))
 gone=0
 while [ "$SECONDS" -lt "$deadline" ]; do
   docker rm --force "$container" >/dev/null 2>&1 || true
-  active=$(systemctl --user show "$unit" -p ActiveState --value \\
-    2>/dev/null || printf inactive)
+  active=$(systemctl --user show "$unit" -p ActiveState --value 2>/dev/null)
   case "$active" in
     inactive|failed) gone=$((gone + 1)) ;;
     *) gone=0 ;;
   esac
-  if docker container inspect "$container" >/dev/null 2>&1; then gone=0; fi
+  found=$(docker ps --all --quiet --filter "name=^/$container\\$" 2>/dev/null) \\
+    || gone=0
+  if [ -n "$found" ]; then gone=0; fi
   if [ "$gone" -ge 2 ]; then exit 0; fi
   sleep 1
 done

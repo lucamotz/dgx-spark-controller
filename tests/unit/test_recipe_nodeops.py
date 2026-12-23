@@ -101,8 +101,14 @@ class StopPrepareScriptContractTests(unittest.TestCase):
         self.client = self.root / "client"
         self.container = self.root / "container"
 
-    def _stop(self, *, on_remove: str = "", on_inspect: str = "") -> bool:
-        """Run the stop script; the arguments are what else happens on the node."""
+    def _stop(
+        self, *, on_remove: str = "", on_look: str = "", ended_unit: str = "inactive"
+    ) -> bool:
+        """Run the stop script; the arguments are what else happens on the node.
+
+        ``ended_unit`` is the state that systemd reports for a unit that has ended;
+        without one, systemd does not answer at all.
+        """
         # Give each hook the number of its call, starting at 1.
         count = 'n=$(grep -c "^$1 " docker.log); '
         stub_bin(
@@ -111,18 +117,19 @@ class StopPrepareScriptContractTests(unittest.TestCase):
             f'cd {self.root}; echo "$*" >> docker.log; {count}\n'
             'case "$1 $2" in\n'
             f'  "rm --force") {on_remove or "rm -f client container"} ;;\n'
-            f'  "container inspect") {on_inspect or ":"}; [ -e container ] ;;\n'
+            f'  "ps --all") {on_look or ":"}; [ ! -e container ] || echo 0a1b ;;\n'
             "esac\n",
         )
         stub_bin(
             self.root,
             "systemctl",
             f"cd {self.root}\n"
+            f'[ -n "{ended_unit}" ] || exit 1\n'
             'case "$*" in\n'
             '  *"stop --no-block"*) ;;\n'
             "  *stop*) while [ -e client ]; do /bin/sleep 0.1; done ;;\n"
             "  *show*) if [ -e client ]; then echo deactivating;"
-            " else echo inactive; fi ;;\n"
+            f" else echo {ended_unit}; fi ;;\n"
             "esac\n",
         )
         bin_dir = stub_bin(self.root, "sleep", "exit 0\n")
@@ -135,7 +142,9 @@ class StopPrepareScriptContractTests(unittest.TestCase):
         self.container.touch()
         self.assertTrue(self._stop())
         self.assertFalse(self.container.exists())
-        self.assertIn(f"rm --force {self.CONTAINER}", self.log.read_text())
+        calls = self.log.read_text()
+        self.assertIn(f"rm --force {self.CONTAINER}\n", calls)
+        self.assertIn(f"--filter name=^/{self.CONTAINER}$\n", calls)
 
     def test_removes_a_container_that_starts_after_the_stop(self) -> None:
         for client_is_alive in (True, False):
@@ -147,7 +156,7 @@ class StopPrepareScriptContractTests(unittest.TestCase):
                 self.assertTrue(
                     self._stop(
                         on_remove="[ $n = 1 ] || rm -f client container",
-                        on_inspect='[ $n != 1 ] || { trap "touch container" EXIT; }',
+                        on_look='[ $n != 1 ] || { trap "touch container" EXIT; }',
                     )
                 )
                 self.assertFalse(self.container.exists())
@@ -166,8 +175,18 @@ class StopPrepareScriptContractTests(unittest.TestCase):
 
     def test_reports_a_container_that_never_goes_away(self) -> None:
         self.container.touch()
-        with patch("controller.recipes.nodeops.PREPARE_STOP_SECONDS", 1):
+        with patch("controller.recipes.nodeops.PREPARE_STOP_SECONDS", 2):
             self.assertFalse(self._stop(on_remove="false"))
+
+    def test_a_unit_that_failed_has_ended(self) -> None:
+        self.assertTrue(self._stop(ended_unit="failed"))
+
+    def test_reports_a_node_on_which_docker_or_systemd_does_not_answer(self) -> None:
+        with patch("controller.recipes.nodeops.PREPARE_STOP_SECONDS", 2):
+            with self.subTest("docker"):
+                self.assertFalse(self._stop(on_remove="false", on_look="exit 1"))
+            with self.subTest("systemd"):
+                self.assertFalse(self._stop(ended_unit=""))
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
