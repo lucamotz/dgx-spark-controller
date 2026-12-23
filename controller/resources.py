@@ -340,11 +340,9 @@ def _node_state(observation: NodeObservation, has_known_deployment: bool) -> str
         and has_known_deployment
     ):
         return "ready"
-    if observation.is_process_running:
-        return "busy"
     if observation.unit_state is UnitState.FAILED:
         return "degraded"
-    return "idle"
+    return "busy" if observation.is_process_running else "idle"
 
 
 def _foreign_alias(facts: Mapping[str, Any]) -> str | None:

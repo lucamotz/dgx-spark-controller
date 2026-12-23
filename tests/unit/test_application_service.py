@@ -308,6 +308,24 @@ class ControllerApplicationTests(unittest.TestCase):
 
         self.assertEqual("unmanaged", self.app.get_node(FIRST)["state"])
 
+    def test_a_failed_launch_shows_as_degraded_while_its_container_runs(self) -> None:
+        for running in (True, False):
+            observed = NodeObservation(
+                FIRST,
+                True,
+                1,
+                unit_state=UnitState.FAILED,
+                deployment_id="dep",
+                managed=True,
+                facts={"container_running": running},
+            )
+            with (
+                self.subTest(container_running=running),
+                patch.object(self.transport, "observe", return_value=observed),
+            ):
+                self.app.refresh_observations((FIRST,))
+                self.assertEqual("degraded", self.app.get_node(FIRST)["state"])
+
     def test_a_bug_in_a_runner_ends_its_operation_as_failed(self) -> None:
         def claim_and_fail(operation_id: str) -> None:
             self.journal.claim_operation(operation_id)

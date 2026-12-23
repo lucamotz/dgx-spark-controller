@@ -316,8 +316,7 @@ def _live_runtimes(observations: Sequence[NodeObservation]) -> list[NodeObservat
     """
     runtimes: dict[Any, NodeObservation] = {}
     for item in observations:
-        # A failed launcher is no process, but its container can still run.
-        if item.is_process_running or item.facts.get("container_running"):
+        if item.is_process_running:
             key = item.facts.get("container", id(item))
             known = runtimes.get(key)
             if known is None or (item.managed and not known.managed):
