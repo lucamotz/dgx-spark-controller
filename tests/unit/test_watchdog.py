@@ -649,6 +649,30 @@ class CrashDetectionTests(WatchdogTestCase):
         self.assertEqual(2, len(self.operations(CRASH_REPORT)))
         self.assertEqual("ready", self.deployment().observed_state)
 
+    def test_a_recovery_ends_its_load_when_the_engine_could_not(self) -> None:
+        self.build(AUTO_RECOVER)
+        self.crash()
+        run = self.app.orchestrator.run
+
+        def run_without_the_last_write_of_a_load(operation_id: str) -> object:
+            if self.latest(LOAD).id != operation_id:
+                return run(operation_id)
+            with mock.patch.object(
+                self.journal, "finish", side_effect=OSError("disk full")
+            ):
+                return run(operation_id)
+
+        with mock.patch.object(
+            self.app.orchestrator, "run", run_without_the_last_write_of_a_load
+        ):
+            self.tick()
+
+        load = self.latest(LOAD)
+        self.assertEqual(
+            (OperationState.NEEDS_ATTENTION, "application_worker_failed"),
+            (load.state, load.error_code),
+        )
+
     def test_repeated_crashes_end_in_needs_attention(self) -> None:
         self.build(AutoRecovery(enabled=True, max_attempts=2, backoff_s=0))
         for _attempt in range(2):
