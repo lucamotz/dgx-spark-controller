@@ -13,7 +13,7 @@ from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import SplitResult, parse_qs, urlsplit
 
 from controller.app import (
     SCHEMA_VERSION,
@@ -119,7 +119,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
     def _dispatch(self) -> None:
         try:
-            split = urlsplit(self.path)
+            split = _split_request_url(self.path)
             path = split.path
             if path in STATIC_FILES and self.command in {"GET", "HEAD"}:
                 self._static(STATIC_FILES[path])
@@ -303,7 +303,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
         Any port is accepted, so an SSH tunnel to another local port works.
         """
-        name = urlsplit(f"//{self.headers.get('Host') or ''}").hostname or ""
+        host = self.headers.get("Host") or ""
+        name = _split_request_url(f"//{host}").hostname or ""
         if not is_loopback_host(name):
             raise ApplicationError(
                 "invalid_host_header",
@@ -596,6 +597,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
 
 def _accepted(operation: Mapping[str, Any]) -> tuple[dict[str, Any], HTTPStatus]:
     return {"operation": operation}, HTTPStatus.ACCEPTED
+
+
+def _split_request_url(url: str) -> SplitResult:
+    """Split ``url``; one that cannot be parsed names no host and no route."""
+    try:
+        return urlsplit(url)
+    except ValueError:  # Such as an unclosed bracket.
+        return urlsplit("")
 
 
 def _route_not_found() -> ApplicationError:
