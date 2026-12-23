@@ -785,6 +785,7 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
                 self.transport.node("node-a").fail_stop = False
                 self.unload("single")
 
+    def test_unproven_stop_leaves_the_replaced_deployment_unknown(self) -> None:
         def lose_the_node(node_id, *_args, **_options):
             self.transport.node(node_id).reachable = False
             return CommandResult(False, "SSH connection lost", "ssh_execution_failed")
