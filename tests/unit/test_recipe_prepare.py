@@ -19,6 +19,7 @@ from controller.operations import OperationAction, OperationState, latest_node_p
 from controller.recipes.nodeops import PrepareStatus
 from controller.recipes.render import template_bytes
 from controller.recipes.spec import RecipeDraft
+from controller.transport.base import CommandResult
 
 HF_TOKEN = "hf_" + "a" * 24
 
@@ -183,6 +184,24 @@ class RecipePrepareTests(RecipeServiceTestCase):
                 draft = self.service.get_draft(draft_id)
                 self.assertEqual("prepared", draft["status"])
                 self.assertEqual([draft["profile_id"]], self.generated)
+
+    def test_a_failed_prepare_is_cleaned_up_while_the_journal_is_unreadable(
+        self,
+    ) -> None:
+        unreadable = sqlite3.OperationalError("disk I/O error")
+
+        def fail_start(node_id: str, _directory: str, _prepare_id: str) -> Any:
+            patcher.start()
+            return CommandResult(False, f"{node_id}: no unit", "prepare_start_failed")
+
+        patcher = patch.object(self.journal, "events", side_effect=unreadable)
+        with patch.object(self.ops, "start_prepare", fail_start):
+            draft_id, _operation_id = self._submit_prepare()
+            wait_until(self, lambda: not self.service.live_operation_ids())
+        patcher.stop()
+        self.assertEqual(["spark-a"], [node_id for node_id, _ in self.ops.stopped])
+        self.assertEqual({}, self.ops.files)
+        self.assertEqual("failed", self.service.get_draft(draft_id)["status"])
 
     def test_cleanup_never_removes_a_registered_profile_directory(self) -> None:
         def explode(_profile_id: str) -> None:
