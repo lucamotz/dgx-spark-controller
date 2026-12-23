@@ -430,25 +430,21 @@ class _CacheCopy:
             try:
                 self._handle.write(chunk)
             except OSError:
-                self._handle.close()
-                _unlink_quietly(self._handle.name)
+                self.close(keep=False)
                 self._handle = None
 
     def close(self, *, keep: bool) -> None:
         """Move a complete copy into the cache; drop any other."""
         if self._handle is None or self._target is None:
             return
-        self._handle.close()
         with contextlib.suppress(OSError):
+            # Closing writes the last buffered bytes, which a full disk refuses.
+            self._handle.close()
             if keep:
                 os.replace(self._handle.name, self._target)
                 return
-        _unlink_quietly(self._handle.name)
-
-
-def _unlink_quietly(name: str) -> None:
-    with contextlib.suppress(OSError):
-        os.unlink(name)
+        with contextlib.suppress(OSError):
+            os.unlink(self._handle.name)
 
 
 def _inside(
