@@ -294,6 +294,23 @@ class ControllerApplicationTests(unittest.TestCase):
                     "application_worker_failed", operation["error"]["code"]
                 )
 
+    def test_worker_is_busy_until_it_has_refreshed_the_nodes(self) -> None:
+        refreshing, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def refresh(_node_ids: object) -> None:
+            refreshing.set()
+            release.wait(10)
+
+        with patch.object(self.app, "refresh_observations", refresh):
+            loaded = self._load_mimo()
+            self.assertTrue(refreshing.wait(5))
+            self.assertEqual("succeeded", self.app.get_operation(loaded["id"])["state"])
+            self.assertTrue(self.app.has_active_lifecycle_operation())
+            self.assertFalse(self.app.close_if_idle())
+            release.set()
+            self._wait_until(self.app.close_if_idle)
+
     def test_closed_application_cancels_what_it_cannot_run(self) -> None:
         self.app.close()
 
