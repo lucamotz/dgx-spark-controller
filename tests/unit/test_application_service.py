@@ -273,6 +273,28 @@ class ControllerApplicationTests(unittest.TestCase):
         self.assertEqual("succeeded", operation["state"])
         self.assertIn("ready_deployments", operation["result"])
 
+    def test_a_reconcile_that_reads_the_nodes_cannot_be_cancelled(self) -> None:
+        observe = self.transport.observe
+        refusals: list[str | None] = []
+
+        def cancel_then_observe(node_id: str) -> NodeObservation:
+            (reconcile,) = self.journal.list_operations()
+            refusal = None
+            try:
+                self.app.cancel_operation(reconcile.id, idempotency_key="cancel")
+            except ApplicationError as error:
+                refusal = error.code
+            refusals.append(refusal)
+            return observe(node_id)
+
+        with patch.object(self.transport, "observe", cancel_then_observe):
+            submitted = self.app.submit_reconcile(idempotency_key="reconcile")
+            operation = self._wait_terminal(submitted["id"])
+        # The worker observes once more after the end, when a cancel does nothing.
+        self.assertEqual("operation_not_cancellable", refusals[0])
+        self.assertEqual("succeeded", operation["state"])
+        self.assertIn("ready_deployments", operation["result"])
+
     def test_finished_reconcile_leaves_a_fresh_node_view(self) -> None:
         self.app.refresh_observations()
         self.transport.seed_deployment(

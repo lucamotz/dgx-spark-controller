@@ -786,17 +786,10 @@ class ControllerApplication:
         return tuple(node_ids)
 
     def _run_reconcile(self, operation_id: str) -> None:
-        # The reconciler resolves every *running* operation as interrupted, so
-        # this one stays queued until that pass is done.
-        queued = self.journal.get_operation(operation_id)
-        assert queued is not None
-        if queued.state is not OperationState.QUEUED:
+        operation, claimed = self.journal.claim_operation(operation_id)
+        if not claimed:
             return
         try:
-            report = self.reconciler.reconcile(queued.node_ids)
-            _, claimed = self.journal.claim_operation(operation_id)
-            if not claimed:
-                return
             self.journal.advance(
                 operation_id,
                 phase=OperationPhase.LOCKING,
@@ -809,12 +802,15 @@ class ControllerApplication:
                 code="reconcile_refreshing",
                 message="Refreshing configured node observations.",
             )
-            self.refresh_observations(queued.node_ids)
+            self.refresh_observations(operation.node_ids)
             self.journal.advance(
                 operation_id,
                 phase=OperationPhase.RECONCILING,
                 code="reconcile_started",
                 message="Reconciling persisted deployments against fresh observations.",
+            )
+            report = self.reconciler.reconcile(
+                operation.node_ids, own_operation_id=operation_id
             )
             self.journal.finish(
                 operation_id,

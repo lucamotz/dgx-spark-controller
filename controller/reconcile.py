@@ -52,8 +52,14 @@ class Reconciler:
         # Operations still executing in this process are not interrupted.
         self._live_operations = live_operations
 
-    def reconcile(self, node_ids: Sequence[str]) -> ReconciliationReport:
-        """Observe the nodes, then settle deployments and interrupted operations."""
+    def reconcile(
+        self, node_ids: Sequence[str], *, own_operation_id: str | None = None
+    ) -> ReconciliationReport:
+        """Observe the nodes, then settle deployments and interrupted operations.
+
+        ``own_operation_id`` is the running operation this pass works for; it is
+        not an interrupted one.
+        """
         deployments = self.journal.list_deployments()
         live = set(self._live_operations())
         interrupted = [
@@ -61,7 +67,9 @@ class Reconciler:
             for operation in self.journal.list_operations(
                 states=[OperationState.RUNNING]
             )
-            if operation.id not in live and operation.action not in RECIPE_ACTIONS
+            if operation.id not in live
+            and operation.id != own_operation_id
+            and operation.action not in RECIPE_ACTIONS
         ]
         observations = {
             node_id: self._observe_or_none(node_id) for node_id in set(node_ids)
@@ -180,6 +188,9 @@ class Reconciler:
         operation: OperationRecord,
         observations: Mapping[str, NodeObservation | None],
     ) -> bool:
+        if operation.action is OperationAction.RECONCILE:
+            # This pass has just done the interrupted one's work.
+            return True
         try:
             spec = self._target_spec(operation)
         except (KeyError, TypeError, ValueError):
