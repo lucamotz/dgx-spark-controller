@@ -380,4 +380,6 @@ facts of the reply, never its text. See
   secret-looking `KEY=value` and `key: value` pairs redacted, but keeps paths
   and command text, so it stays on the controller host; the API shows only
   the bundle's name and a cleaned summary.
+- A recipe's file keeps the message of its last failure, with tokens and
+  secret-looking values redacted.
 - The HTTP server does not log request paths or headers.

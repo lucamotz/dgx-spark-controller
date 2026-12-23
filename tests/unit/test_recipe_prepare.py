@@ -19,6 +19,8 @@ from controller.recipes.nodeops import PrepareStatus
 from controller.recipes.render import template_bytes
 from controller.recipes.spec import RecipeDraft
 
+HF_TOKEN = "hf_" + "a" * 24
+
 
 class RecipePrepareTests(RecipeServiceTestCase):
     def _interrupted_prepare(self) -> tuple[str, str]:
@@ -103,6 +105,25 @@ class RecipePrepareTests(RecipeServiceTestCase):
         self.assertEqual(2, len(self.ops.model_dirs))
         self.assertEqual(2, len(self.ops.images))
         self.assertIn("prepare_directory_removed", self._codes(operation_id))
+
+    def _assert_saved_without_the_token(self, draft_id: str) -> None:
+        saved = (self.root / "recipes" / f"{draft_id}.json").read_text()
+        self.assertIn("download refused", saved)
+        self.assertNotIn(HF_TOKEN, saved)
+
+    def test_a_failure_saves_no_token_in_the_recipe(self) -> None:
+        self.ops.fail_nodes = {"spark-b": f"download refused for {HF_TOKEN}"}
+        draft_id, operation_id = self._submit_prepare()
+        self.assertEqual(OperationState.FAILED, self._wait(operation_id))
+        self._assert_saved_without_the_token(draft_id)
+
+    def test_a_failed_reattach_saves_no_token_in_the_recipe(self) -> None:
+        operation_id, draft_id = self._interrupted_prepare()
+        error = RuntimeError(f"download refused for {HF_TOKEN}")
+        with patch.object(self.ops, "remote_home", side_effect=error):
+            self._service().recover_interrupted()
+            self.assertEqual(OperationState.NEEDS_ATTENTION, self._wait(operation_id))
+        self._assert_saved_without_the_token(draft_id)
 
     def test_cancelled_prepare_removes_its_directory_and_keeps_downloads(self) -> None:
         service = self._slow_service()
