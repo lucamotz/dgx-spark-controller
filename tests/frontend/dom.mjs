@@ -4,7 +4,7 @@
 // A small DOM and a stand-in controller for tests that use a page like an
 // operator; not a test file itself. The DOM reads only what the UI writes:
 // well-formed markup with double-quoted attributes, and selectors made of a
-// tag, id, class, attribute and :checked.
+// tag, id, class, attribute and :checked. Any other selector is an error.
 
 const TOKENS = /<!--[^]*?-->|<!doctype[^>]*>|<(\/?)([\w-]+)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*\/?>|([^<]+)/gi;
 const VOID_TAGS = new Set(["br", "input", "link", "meta"]);
@@ -89,8 +89,9 @@ class Element {
   }
 
   matchesCompound(selector) {
-    const parts = selector.matchAll(/^[\w-]+|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:="?([^"\]]*)"?)?\]|:checked/g);
-    return [...parts].every(([part, id, className, name, value]) => {
+    const parts = [...selector.matchAll(/^[\w-]+|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:="?([^"\]]*)"?)?\]|:checked/g)];
+    if (parts.map(([part]) => part).join("") !== selector) throw new Error(`Unknown selector: ${selector}`);
+    return parts.every(([part, id, className, name, value]) => {
       if (id) return this.id === id;
       if (className) return this.classList.contains(className);
       if (name) return name in this.attributes && (value === undefined || this.attributes[name] === value);
@@ -143,7 +144,11 @@ class Element {
     }
   }
 
-  click() { this.focus(); this.dispatch("click"); }
+  click() {
+    if (this.disabled) return;
+    this.focus();
+    this.dispatch("click");
+  }
 }
 
 // A removed element loses the focus, and does not get it back when it returns.
