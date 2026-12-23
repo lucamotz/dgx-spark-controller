@@ -206,6 +206,7 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
             (b'{"nodes": {"id": "spark"}}', "nodes_file_unreadable"),
             (b'{"nodes": [1]}', "nodes_file_unreadable"),
             (b'{"nodes": [{}]}', "invalid_node_config"),
+            (b'{"nodes": [{}, {}]}', "invalid_node_config"),
             (b'{"nodes": [{"id": []}]}', "invalid_node_config"),
             (
                 b'{"nodes": [{"id": "x", "management_address": []}]}',
@@ -215,9 +216,11 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
         ):
             with self.subTest(content=content):
                 self.paths.nodes_file.write_bytes(content)
-                with assert_discovery_error(self, code):
+                with assert_discovery_error(self, code) as caught:
                     self.setup.save_nodes(request)
                 self.assertEqual(content, self.paths.nodes_file.read_bytes())
+                if code == "invalid_node_config":
+                    self.assertIn("nodes.json", caught.exception.remediation)
         self.setup.save_nodes({**request, "replace": True})
         [node] = load_nodes(self.paths.nodes_file)
         self.assertEqual("spark-1a2b", node.node_id)

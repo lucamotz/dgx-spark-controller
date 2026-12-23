@@ -374,6 +374,8 @@ class SetupService:
             raise DiscoveryError(
                 "invalid_node_config",
                 f"The resulting configuration is invalid: {error}",
+                "If the existing nodes.json holds that entry, correct it there or save "
+                "with 'replace'. Otherwise correct the request.",
             ) from error
         self._write_nodes(document)
         self._on_nodes_saved()
@@ -558,7 +560,7 @@ def _merge_nodes(
         if entry.get("id") not in new_ids
         and entry.get("management_address") not in new_addresses
     ] + new
-    ids = [entry.get("id") for entry in merged]
+    ids = [entry["id"] for entry in merged if "id" in entry]
     if any(ids.count(node_id) > 1 for node_id in ids):
         raise DiscoveryError("duplicate_node_id", "Node ids must be unique.")
     return merged
