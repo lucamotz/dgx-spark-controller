@@ -248,7 +248,7 @@ function onClick(event) {
   if (!button) return;
   const { setupAction: action, host, copy } = button.dataset;
   if (action === "scan") startScan();
-  else if (action === "cancel-scan") apiPost(`${scanPath()}/cancel`);
+  else if (action === "cancel-scan") withBusy("cancel-scan", () => apiPost(`${scanPath()}/cancel`));
   else if (action === "add-manual") {
     const manualHost = wizard.manualHost.trim();
     if (manualHost) { nodeEntry(manualHost); wizard.manualHost = ""; render(); }
