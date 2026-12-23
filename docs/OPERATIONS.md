@@ -667,6 +667,6 @@ on its failures under the profile's current `copy_probe`.
 ## Redaction
 
 Events may contain node and profile IDs, phase, exit status, bounded output
-and hashes. Key contents, tokens, secret-looking environment values and
-command fragments are redacted before they are stored or shown. Commands are
+and hashes. Key contents, tokens and secret-looking values are redacted before
+they are stored, paths and command fragments before they are shown. Commands are
 represented as fixed scripts or argv, never as browser-supplied text.

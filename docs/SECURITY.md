@@ -302,9 +302,9 @@ fixed on the node:
   1 GiB per file.
 - **Bounded evidence.** After a failed run the helper returns the last 30
   lines of `/var/log/dgx-spark-controller-update.log` (300 characters each).
-  The journal keeps them in the event details on the controller host; the
-  event message, which the browser sees, carries at most five of them after
-  redaction. Operation results carry only
+  The journal keeps them in the event details on the controller host, with
+  secret-looking values redacted; the event message, which the browser sees,
+  carries at most five of them. Operation results carry only
   counts, kernel and driver versions, deployment IDs, relay counters and the
   text-free canary evidence.
 
@@ -351,6 +351,10 @@ facts of the reply, never its text. See
   `0700`; `nodes.json`, `known_hosts`, drafts, generated profiles, rendered
   environment files, `update-settings.json`, `watchdog.json` and the crash
   and quality report support bundles are written atomically with mode `0600`.
+- The journal stores messages, remediations and event details with tokens and
+  secret-looking values redacted. The controller reads requests, results,
+  previous placements and deployment specs back, so there it replaces only the
+  values of keys such as `token` or `password`.
 - Operation events and API messages are bounded and redacted: absolute paths,
   secret-looking `KEY=value` pairs and command fragments are replaced before
   they reach the browser. Text with a shell fragment (`;`, `$(`, or `--`
