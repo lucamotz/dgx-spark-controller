@@ -133,3 +133,28 @@ test("a driver version that a node did not report is unknown", async () => {
   await refreshUpdates();
   assert.match(root.textContent, /kernel 7\.0\.0-1018-nvidia → 7\.0\.0-1019-nvidia · driver unknown → 580\.178\.04/);
 });
+
+test("a refresh leaves the time field in the page, so its cursor stays on the minute", async () => {
+  const root = openPage(`<section id="page-updates"></section>`).querySelector("#page-updates");
+  const overview = {
+    nodes: [node], checking: false, checked_at: null, check_error: null, active_operation_id: null, last_operation: null,
+    settings: { enabled: true, weekdays: ["sun"], time: "03:00", source: "online", directory: null },
+    settings_error: null, schedule_error: null, next_run_at: null, timezone: "CET",
+  };
+  answerWith({ "GET /updates": overview });
+  mountUpdates(root, { state: { page: "updates" }, toast: assert.fail });
+  await refreshUpdates();
+  let interruptions = 0;
+  root.addEventListener("focusout", () => { interruptions += 1; });
+  enter(root.querySelector(`[data-updates-field="time"]`), "05:00");
+  overview.nodes = [{ ...node, kernel: "7.0.0-1020-nvidia" }, { ...node, node_id: "spark-b" }];
+  overview.schedule_error = "The last run failed.";
+  await refreshUpdates();
+  assert.equal(interruptions, 0);
+  const text = root.textContent;
+  assert.match(text, /7\.0\.0-1020-nvidia.*spark-b.*The last run failed\./s, "the rest of the page is current");
+  root.querySelector(`[data-updates-action="save"]`).focus();
+  await refreshUpdates();
+  assert.equal(root.textContent, text, "and complete, in the same order");
+  assert.equal(root.querySelector(`[data-updates-field="time"]`).value, "05:00");
+});

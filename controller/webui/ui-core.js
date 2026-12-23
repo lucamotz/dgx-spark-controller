@@ -345,21 +345,39 @@ function sameValue(field, other) {
   return field.type === "number" ? Number(field.value) === Number(other.value) : field.value.trim() === other.value.trim();
 }
 
+// Replaces everything in `root` around `field` by what the new markup has around `control`.
+function replaceAround(root, field, control) {
+  let [kept, drawn] = [field, control];
+  while (kept !== root) {
+    const siblings = [...drawn.parentElement.childNodes];
+    const place = siblings.indexOf(drawn);
+    [...kept.parentElement.childNodes].filter((node) => node !== kept).forEach((node) => node.remove());
+    kept.before(...siblings.slice(0, place));
+    kept.after(...siblings.slice(place + 1));
+    [kept, drawn] = [kept.parentElement, drawn.parentElement];
+    for (const name of drawn.getAttributeNames()) kept.setAttribute(name, drawn.getAttribute(name));
+  }
+}
+
 /* Replaces a page's markup without interrupting its user. The control in use
- * keeps the focus. A text field also keeps its element, and so the caret and a
- * half-typed number, unless the page's state now has another value for it or
- * locks it: the page always shows what it will send. The state therefore has to
+ * keeps the focus. A text field also stays in the page, because a field that
+ * leaves it forgets a half-typed number and which part of a time is being typed.
+ * The exception is a field that the page's state now has another value for or
+ * locks: the page always shows what it will send. The state therefore has to
  * follow every input event, but not the change event of a text field: a browser
  * can send that one while the field is removed, after the state has changed. */
 export function redraw(root, markup) {
   const used = root.contains(document.activeElement) ? document.activeElement : null;
-  root.innerHTML = markup;
-  const control = used && [...root.querySelectorAll("button, input, select")].find((item) => controlKey(item) === controlKey(used));
-  if (!control) return;
-  const isText = used.tagName === "INPUT" && !["checkbox", "radio"].includes(used.type);
-  const keep = isText && !control.disabled && sameValue(control, used);
-  if (keep) control.replaceWith(used);
-  (keep ? used : control).focus({ preventScroll: true });
+  const next = document.createElement("div");
+  next.innerHTML = markup;
+  const control = used && [...next.querySelectorAll("button, input, select")].find((item) => controlKey(item) === controlKey(used));
+  const isText = used?.tagName === "INPUT" && !["checkbox", "radio"].includes(used.type);
+  if (control && isText && !control.disabled && sameValue(control, used)) {
+    replaceAround(root, used, control);
+  } else {
+    root.replaceChildren(...next.childNodes);
+    control?.focus({ preventScroll: true });
+  }
 }
 
 // Calls onClick(element) for a click on any element that matches selector.

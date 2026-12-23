@@ -243,10 +243,11 @@ snapshot refreshes separately every 15 seconds while the page is visible.
 - An empty array is an empty state, not an endless spinner. A failed bootstrap
   keeps the shell usable.
 - A page that refreshes while the operator types or moves through it with the
-  keyboard keeps the text, the caret and the focus. A field whose value was
-  replaced meanwhile, for example by the answer for another model, shows the
-  new value: a page always shows what it will send. A control that is locked
-  while its request runs loses the focus.
+  keyboard keeps the text, the caret and the focus. The field in use stays in
+  the page, so a time field also keeps the part, hour or minute, that is being
+  typed. A field whose value was replaced meanwhile, for example by the answer
+  for another model, shows the new value: a page always shows what it will
+  send. A control that is locked while its request runs loses the focus.
 - Network failures set the connection pill to **Controller offline** with
   retry guidance.
 - Navigation uses buttons, destructive actions need confirmation, dialogs trap

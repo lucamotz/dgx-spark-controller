@@ -13,8 +13,37 @@ const ENTITIES = { "&lt;": "<", "&gt;": ">", "&quot;": '"', "&#039;": "'", "&amp
 const decode = (text) => text.replace(/&[#\w]+;/g, (entity) => ENTITIES[entity] ?? entity);
 const camelCase = (name) => name.replace(/-(\w)/g, (_, letter) => letter.toUpperCase());
 
-class Element {
+class Node {
+  get parentElement() { return this.parent; }
+
+  remove() {
+    const { parent } = this;
+    if (!parent) return;
+    detach(this);
+    parent.children = parent.children.filter((child) => child !== this);
+  }
+
+  before(...nodes) { this.insert(0, nodes); }
+
+  after(...nodes) { this.insert(1, nodes); }
+
+  insert(offset, nodes) {
+    const { parent } = this;
+    nodes.forEach((node) => { node.remove(); node.parent = parent; });
+    parent.children.splice(parent.children.indexOf(this) + offset, 0, ...nodes);
+  }
+}
+
+class Text extends Node {
+  constructor(text) {
+    super();
+    this.textContent = text;
+  }
+}
+
+class Element extends Node {
   constructor(tag, attributes = {}) {
+    super();
     this.tagName = tag.toUpperCase();
     this.attributes = attributes;
     this.id = attributes.id ?? "";
@@ -48,29 +77,32 @@ class Element {
 
   set value(text) { this.entered = String(text); }
 
-  get textContent() { return this.children.map((child) => child.textContent ?? child).join(""); }
+  get childNodes() { return this.children; }
 
-  set textContent(text) {
+  replaceChildren(...nodes) {
     this.children.forEach(detach);
-    this.children = [String(text)];
+    this.children = [];
+    nodes.forEach((node) => this.append(node));
   }
+
+  get textContent() { return this.children.map((child) => child.textContent).join(""); }
+
+  set textContent(text) { this.replaceChildren(new Text(String(text))); }
 
   get innerHTML() { return this.markup ?? ""; }
 
   set innerHTML(markup) {
     this.markup = markup;
-    this.children.forEach(detach);
-    this.children = [];
+    this.replaceChildren();
     let parent = this;
     for (const [, closing, tag, attributes, text] of markup.matchAll(TOKENS)) {
-      if (text) parent.children.push(decode(text));
+      if (text) parent.append(new Text(decode(text)));
       else if (closing) parent = parent.parent;
       else if (tag) {
         const element = new Element(tag, Object.fromEntries(
           [...attributes.matchAll(/([\w-]+)(?:="([^"]*)")?/g)].map(([, name, value]) => [name, decode(value ?? "")]),
         ));
-        element.parent = parent;
-        parent.children.push(element);
+        parent.append(element);
         if (!VOID_TAGS.has(tag)) parent = element;
       }
     }
@@ -111,19 +143,20 @@ class Element {
   querySelector(selector) { return this.querySelectorAll(selector)[0] ?? null; }
 
   replaceWith(element) {
-    const { parent } = this;
     if (element === this) return;
-    parent.children[parent.children.indexOf(this)] = element;
-    detach(this);
-    element.parent = parent;
+    this.before(element);
+    this.remove();
   }
 
-  append(element) { element.parent = this; this.children.push(element); }
-
-  remove() {
-    this.parent.children = this.parent.children.filter((child) => child !== this);
-    detach(this);
+  append(node) {
+    node.remove();
+    node.parent = this;
+    this.children.push(node);
   }
+
+  getAttributeNames() { return Object.keys(this.attributes); }
+
+  getAttribute(name) { return this.attributes[name] ?? null; }
 
   setAttribute(name, value) { this.attributes[name] = value; }
 
@@ -160,15 +193,14 @@ function blur() {
   const { document } = globalThis;
   const field = document.focused;
   document.focused = null;
-  if (!field?.edited) return;
-  field.edited = false;
-  field.dispatch("change");
+  if (field?.edited) field.dispatch("change");
+  if (field) field.edited = false;
+  field?.dispatch("focusout");
 }
 
 // A removed element loses the focus, and does not get it back when it returns.
 function detach(node) {
-  if (!(node instanceof Element)) return;
-  if (node.contains(globalThis.document.focused)) blur();
+  if (node instanceof Element && node.contains(globalThis.document?.focused)) blur();
   node.parent = null;
 }
 
