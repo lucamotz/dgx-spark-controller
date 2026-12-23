@@ -301,7 +301,11 @@ class DeploymentWatchdog:
             return None
         if _left_serving(record, owner):
             return _Status("watching", record, owner)
-        if owner.requester != WATCHDOG:
+        if (
+            owner.requester != WATCHDOG
+            # A recovery of another deployment took a node from this one.
+            or operation_deployment_id(owner) != record.id
+        ):
             return None
         if owner.state is OperationState.NEEDS_ATTENTION:
             return _Status("needs-attention", record, owner)

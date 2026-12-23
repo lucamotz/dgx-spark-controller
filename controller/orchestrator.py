@@ -17,7 +17,7 @@ import logging
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, suppress
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, NamedTuple
 
 from controller.leases import OperationLeases
@@ -1136,6 +1136,8 @@ class OperationOrchestrator:
         result: Mapping[str, Any] | None = None,
     ) -> OperationRecord:
         """End an operation that proved the deployment ``ready`` or ``stopped``."""
+        if state == "ready":
+            self._settle_displaced(operation_id, spec)
         self._save_deployment(operation_id, spec, desired=state, observed=state)
         return self.journal.finish(
             operation_id,
@@ -1144,6 +1146,30 @@ class OperationOrchestrator:
             message=message,
             result={"deployment_id": spec.deployment_id, **(result or {})},
         )
+
+    def _settle_displaced(self, operation_id: str, spec: DeploymentSpec) -> None:
+        """Record deployments that lost a node to ``spec`` as no longer wanted.
+
+        The load itself stops only what still runs, not a deployment that crashed.
+        """
+        nodes = set(spec.node_ids)
+        for record in self.journal.list_deployments():
+            if (
+                record.id == spec.deployment_id
+                or record.desired_state != "ready"
+                or nodes.isdisjoint(record.node_ids)
+            ):
+                continue
+            is_gone = nodes.issuperset(record.node_ids)
+            self.journal.save_deployment(
+                replace(
+                    record,
+                    desired_state="stopped",
+                    observed_state="stopped" if is_gone else "unknown",
+                    owning_operation_id=operation_id,
+                    updated_at=utc_now(),
+                )
+            )
 
     def _finish_failed_stop(
         self,

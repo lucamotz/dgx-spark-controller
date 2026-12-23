@@ -30,9 +30,9 @@ progress; there is no separate deployment transition table.
 | --- | --- |
 | `starting` | a load or a maintenance restore is about to start the ranks |
 | `ready` | readiness is proven: a load commits or finds the placement already ready, a restore or rollback restarts it, or reconciliation observes it |
-| `stopped` | release is proven on every node: unload, recovery, a switch that replaces it, a maintenance stop, or a failed restore whose ranks were stopped; reconciliation also records an absent deployment |
+| `stopped` | release is proven on every node: unload, recovery, a load that takes all of its nodes, a maintenance stop, or a failed restore whose ranks were stopped; reconciliation also records an absent deployment |
 | `failed` | a load was rolled back, a crash report confirmed a crash, or a quality report found the output degraded; after either report the desired state stays `ready` |
-| `unknown` | a stop, recovery, rollback or restore cleanup could not be proven, or reconciliation cannot classify the observations |
+| `unknown` | a stop, recovery, rollback or restore cleanup could not be proven, a load took only some of the nodes of a deployment that no longer ran on them, or reconciliation cannot classify the observations |
 
 `failed` and `unknown` need a new preflight before reuse.
 

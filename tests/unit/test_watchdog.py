@@ -746,9 +746,14 @@ class CrashDetectionTests(WatchdogTestCase):
 
     def test_operator_work_on_the_nodes_after_a_report_stops_the_watchdog(self) -> None:
         self.build(AUTO_RECOVER, OTHER)
+        self.load(OTHER.profile_id, "operator-load")
+        self.load(MIMO.profile_id, "load-again")
         exit_container(self.transport, WORKER)
         self.crash()
-        self.load(OTHER.profile_id, "operator-load")
+        self.app.submit_unload(
+            "dep-" + OTHER.profile_id, idempotency_key="operator-unload"
+        )
+        self.settle()
         self.tick(2)
 
         self.assertEqual([], self.operations(RECOVER))
@@ -760,6 +765,83 @@ class CrashDetectionTests(WatchdogTestCase):
                 if item["deployment_id"] == DEPLOYMENT
             ),
         )
+
+    def test_a_model_replaced_after_its_crash_is_not_brought_back(self) -> None:
+        # The watchdog checks the deployments in the order of their names.
+        for reported, name in (
+            (False, "a-model"),
+            (False, "z-model"),
+            (True, "z-model"),
+        ):
+            with self.subTest(reported=reported, name=name):
+                other = replace(OTHER, profile_id=name, auto_recover=AUTO_RECOVER)
+                self.build(AUTO_RECOVER, other)
+                exit_container(self.transport, WORKER)
+                exit_container(self.transport, HEAD)
+                if reported:
+                    self.confirm()
+                self.load(name, "operator-load")
+                self.assertEqual(
+                    [name],
+                    [
+                        item["profile_id"]
+                        for item in self.watchdog.overview()["deployments"]
+                    ],
+                )
+                self.tick(CONFIRM_PROBES)
+                exit_container(self.transport, WORKER)
+                exit_container(self.transport, HEAD)
+                with mock.patch("controller.watchdog.REPORT_RETRY_SECONDS", 0):
+                    self.tick(CONFIRM_PROBES + 2)
+
+                recovery = self.latest(LOAD)
+                self.assertEqual("watchdog", recovery.requester)
+                self.assertEqual(name, recovery.request["deployment"]["profile_id"])
+                self.assertIs(OperationState.SUCCEEDED, recovery.state)
+                self.assertEqual("stopped", self.deployment().observed_state)
+
+    def test_a_model_replaced_by_a_recovery_stays_silent(self) -> None:
+        policy = AutoRecovery(enabled=True, backoff_s=0)
+        other = replace(OTHER, display_name="Other", auto_recover=policy)
+        # A refresh changes the order in which the watchdog checks the deployments.
+        for refresh in (False, True):
+            with self.subTest(refresh=refresh):
+                self.build(policy, other)
+                self.kill_the_controller_during_a_load(other)
+                for _crash in range(2):
+                    for _tick in range(CONFIRM_PROBES + 3):
+                        self.tick()
+                        if refresh:
+                            self.app.reconciler.reconcile((HEAD, WORKER))
+                    self.assertEqual("ready", self.deployment().observed_state)
+                    self.exit_containers()
+
+                self.assertEqual(
+                    [DEPLOYMENT, DEPLOYMENT],
+                    [
+                        report.request["deployment_id"]
+                        for report in self.operations(CRASH_REPORT)
+                    ],
+                )
+                self.assert_notified(*["stopped serving", "is serving again"] * 2)
+
+    def exit_containers(self) -> None:
+        for node_id in (WORKER, HEAD):
+            exit_container(self.transport, node_id)
+
+    def kill_the_controller_during_a_load(self, profile: ModelProfile) -> None:
+        """Load over the crashed deployment, so that both are wanted afterwards."""
+        self.exit_containers()
+        load, _ = self.app.orchestrator.submit_load(
+            self.app._project(profile, tuple(NODES)), idempotency_key="killed"
+        )
+        with (
+            mock.patch.object(self.transport, "start", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.app.orchestrator.run(load.id)
+        self.app = self.application(self.profile, profile)
+        self.app.reconciler.reconcile((HEAD, WORKER))
 
     def test_nothing_is_queued_while_paused_and_the_pause_persists(self) -> None:
         self.build(AUTO_RECOVER)

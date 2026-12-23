@@ -75,9 +75,12 @@ sequenceDiagram
    within the profile's startup timeout. A dead rank fails the load at once.
 9. If the profile enables `readiness.completion_canary`, send one bounded
    completion request (see [Completion canary](#completion-canary)).
-10. Persist `ready` and release the leases. A failed journal write is repeated
-    once. If that fails too, the proven model keeps running and the operation
-    ends in `needs-attention`.
+10. Record every other deployment that uses one of these nodes as no longer
+    wanted, also one that crashed before the load: desired `stopped`, observed
+    `stopped`, or `unknown` if it also uses other nodes. Otherwise the watchdog
+    could bring it back later. Then persist `ready` and release the leases. A
+    failed journal write is repeated once. If that fails too, the proven model
+    keeps running and the operation ends in `needs-attention`.
 11. On failure, stop every partially started unit and prove its release; if
     that fails, try once more, because a lost node can answer again. Restore the
     previous placement on all of its nodes, including those outside the new
