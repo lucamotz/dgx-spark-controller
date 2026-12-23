@@ -5,14 +5,17 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from dataclasses import replace
+from pathlib import Path
+from unittest.mock import patch
 
 from harness import wait_until
 from recipe_fakes import RecipeServiceTestCase, recipe_error
 
 from controller.config import load_profile
-from controller.domain import ModelProfile
+from controller.domain import ModelProfile, NodeConfig
 from controller.operations import (
     DeploymentRecord,
     OperationAction,
@@ -20,9 +23,14 @@ from controller.operations import (
     OperationState,
     utc_now,
 )
+from controller.recipes.generated import read_profiles
 from controller.recipes.nodeops import FakeRecipeNodeOps
 
-UNREADABLE_FILES = ("recipes/r-0123456789ab.json", "profiles/g-other-00aa11.json")
+UNREADABLE_FILES = (
+    "recipes/r-0123456789ab.json",
+    "profiles/g-other-00aa11.json",
+    "config/profiles/reviewed.json",
+)
 
 
 class RecipeDeleteTests(RecipeServiceTestCase):
@@ -128,32 +136,14 @@ class RecipeDeleteTests(RecipeServiceTestCase):
         self.assertEqual(2, len(self.ops.model_dirs))
         self.assertEqual(2, len(self.ops.images))
 
-    def _fail_reload_on_delete(self, *reviewed: ModelProfile) -> None:
-        """Lose the nodes and profiles once a delete makes the host reload."""
-        profiles = {profile.profile_id: profile for profile in reviewed}
-
+    def test_failed_reload_does_not_unprotect_a_preparing_recipe(self) -> None:
         def fail_reload(_profile_ids: list[str]) -> None:
             self.nodes = {}
-            profiles.clear()
 
-        self.service = self._service(
-            profiles_provider=lambda: dict(profiles), on_profiles_removed=fail_reload
-        )
-
-    def test_failed_reload_does_not_unprotect_a_preparing_recipe(self) -> None:
         draft_id, _profile_id = self._prepared()
         other = self.service.store.get(self._create()["draft_id"])
         self.service.store.save(other.with_status("preparing"))
-        self._fail_reload_on_delete()
-        deleted = self._delete(
-            draft_id, OperationState.SUCCEEDED, remove_artifacts=True
-        )
-        self._assert_artifacts_kept(deleted, "in-use")
-
-    def test_failed_reload_does_not_unprotect_a_reviewed_profile(self) -> None:
-        draft_id, profile_id = self._prepared()
-        profile = load_profile(self.profiles_dir / f"{profile_id}.json")
-        self._fail_reload_on_delete(replace(profile, profile_id="reviewed"))
+        self.service = self._service(on_profiles_removed=fail_reload)
         deleted = self._delete(
             draft_id, OperationState.SUCCEEDED, remove_artifacts=True
         )
@@ -176,6 +166,60 @@ class RecipeDeleteTests(RecipeServiceTestCase):
                 # The recipe alone can still be deleted.
                 self._delete(draft_id, OperationState.SUCCEEDED)
                 path.unlink()
+
+    def test_the_refusal_names_every_unreadable_file(self) -> None:
+        draft_id, _profile_id = self._prepared()
+        for name in UNREADABLE_FILES:
+            (self.root / name).write_text("{")
+        with recipe_error(self, "invalid_recipe") as refused:
+            self.service.submit_delete(
+                draft_id, {"remove_artifacts": True}, idempotency_key="delete"
+            )
+        self.assertEqual(
+            "recipes/r-0123456789ab.json, profiles/g-other-00aa11.json, "
+            "profiles/reviewed.json cannot be read and may need the same weights or "
+            "image.",
+            refused.exception.message,
+        )
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every folder")
+    def test_removing_weights_is_refused_while_a_folder_is_closed(self) -> None:
+        draft_id, _profile_id = self._prepared()
+        (self.reviewed_dir / "reviewed.json").write_text("{}")
+        parent = self.root.name
+        for folder, mode, unreadable in (
+            (self.root / "recipes", 0o300, f"{parent}/recipes"),
+            (self.profiles_dir, 0o300, f"{parent}/profiles"),
+            (self.reviewed_dir, 0o300, "config/profiles"),
+            (self.reviewed_dir, 0o600, "profiles/reviewed.json"),
+        ):
+            with self.subTest(unreadable):
+                folder.chmod(mode)
+                self.addCleanup(folder.chmod, 0o700)
+                with recipe_error(self, "invalid_recipe") as refused:
+                    self.service.submit_delete(
+                        draft_id, {"remove_artifacts": True}, idempotency_key="delete"
+                    )
+                self.assertIn(unreadable, refused.exception.message)
+                folder.chmod(0o700)
+
+    def test_files_that_are_no_recipe_or_profile_do_not_block_a_delete(self) -> None:
+        # The second one is what a write leaves until it renames the file.
+        for name in ("recipes/r-notes.json", "profiles/.g-other-00aa11-x1y2.json"):
+            with self.subTest(name):
+                draft_id, _profile_id = self._prepared()
+                (self.root / name).write_text("{")
+                self._delete(draft_id, OperationState.SUCCEEDED, remove_artifacts=True)
+                self.assertEqual(set(), self.ops.model_dirs)
+
+    def test_a_profile_deleted_before_it_is_read_is_not_unreadable(self) -> None:
+        def load_deleted(path: Path) -> ModelProfile:
+            path.unlink()
+            return load_profile(path)
+
+        self._prepared()
+        with patch("controller.recipes.generated.load_profile", load_deleted):
+            self.assertEqual(({}, []), read_profiles(self.profiles_dir))
 
     def test_queued_delete_checks_for_unreadable_files_when_it_starts(self) -> None:
         draft_id, profile_id = self._prepared()
@@ -213,12 +257,12 @@ class RecipeDeleteTests(RecipeServiceTestCase):
         draft_id, profile_id = self._prepared()
         prepared_ops = self.ops
 
-        def reload_now() -> dict[str, ModelProfile]:
+        def reload_now() -> dict[str, NodeConfig]:
             # A reload always brings new node operations with it.
             self.ops = FakeRecipeNodeOps(list(self.nodes))
             return {}
 
-        self.service = self._service(profiles_provider=reload_now)
+        self.service = self._service(nodes_provider=reload_now)
         failed = self._delete(draft_id, OperationState.FAILED, remove_artifacts=True)
         self.assertEqual("setup_required", failed.error_code)
         self.assertEqual([], prepared_ops.removals)

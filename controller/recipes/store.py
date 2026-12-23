@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 
 from controller.operations import utc_now
-from controller.paths import write_private_json
+from controller.paths import list_json_files, write_private_json
 from controller.recipes.spec import DRAFT_ID_RE, RecipeDraft, RecipeError
 
 
@@ -49,16 +49,23 @@ class RecipeStore:
                 ) from error
         return RecipeDraft.from_dict(raw)
 
-    def scan(self) -> tuple[list[RecipeDraft], list[str]]:
-        """Every readable draft, and the names of the draft files that are not."""
+    def scan(self) -> tuple[list[RecipeDraft], list[Path]]:
+        """Every readable draft, and what cannot be read.
+
+        That is a draft file, or the directory itself if it cannot be listed.
+        """
         with self._mutex:
-            names = {
-                path.name
-                for path in self.directory.glob("r-*.json")
-                if DRAFT_ID_RE.fullmatch(path.stem)
-            }
+            try:
+                paths = list_json_files(self.directory)
+            except OSError:
+                return [], [self.directory]
             drafts = self.list()
-        return drafts, sorted(names - {f"{draft.draft_id}.json" for draft in drafts})
+        readable = {draft.draft_id for draft in drafts}
+        return drafts, [
+            path
+            for path in paths
+            if DRAFT_ID_RE.fullmatch(path.stem) and path.stem not in readable
+        ]
 
     def list(self) -> list[RecipeDraft]:
         drafts: list[RecipeDraft] = []

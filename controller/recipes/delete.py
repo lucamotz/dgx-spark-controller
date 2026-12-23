@@ -21,9 +21,10 @@ import threading
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
 from functools import partial
+from pathlib import Path
 from typing import Any
 
-from controller.domain import ModelProfile, NodeConfig
+from controller.domain import ModelProfile, NodeConfig, ProfileOrigin
 from controller.operations import (
     LockConflict,
     OperationAction,
@@ -32,12 +33,12 @@ from controller.operations import (
     OperationState,
 )
 from controller.persistence import OperationJournal
-from controller.recipes.artifacts import (
-    ArtifactReference,
-    artifact_candidates,
-    artifact_references,
+from controller.recipes.artifacts import artifact_candidates, artifact_references
+from controller.recipes.generated import (
+    GeneratedProfile,
+    GeneratedProfileStore,
+    read_profiles,
 )
-from controller.recipes.generated import GeneratedProfile, GeneratedProfileStore
 from controller.recipes.journaling import (
     UnregisteredPrepare,
     finish_cancelled,
@@ -93,7 +94,6 @@ class _DeleteRun:
     draft: RecipeDraft
     ops: RecipeNodeOps
     nodes: Mapping[str, NodeConfig]
-    reviewed_profiles: Mapping[str, ModelProfile]
     profiles: Mapping[str, GeneratedProfile]
     leftovers: list[UnregisteredPrepare]
 
@@ -116,7 +116,7 @@ class DeleteRunner:
     nodes: Callable[[], Mapping[str, NodeConfig]]
     node_ops: Callable[[], RecipeNodeOps]
     stopping: threading.Event
-    reviewed_profiles: Callable[[], Mapping[str, ModelProfile]]
+    profile_dirs: tuple[Path, ...]
     on_profiles_removed: Callable[[list[str]], None]
 
     def run(self, operation_id: str) -> None:
@@ -186,9 +186,8 @@ class DeleteRunner:
         draft = self.store.get(str(record.request.get("draft_id", "")))
         ops = self.node_ops()
         nodes = self.nodes()
-        reviewed_profiles = self.reviewed_profiles()
-        # While the host reloads, nodes and profiles are empty. Every reload
-        # brings new node operations, so the same ones mean there was none.
+        # After a failed reload there are no nodes. Every reload brings new node
+        # operations, so the same ones mean there was none in between.
         if self.node_ops() is not ops:
             raise RecipeError(
                 "setup_required",
@@ -200,7 +199,6 @@ class DeleteRunner:
             draft=draft,
             ops=ops,
             nodes=nodes,
-            reviewed_profiles=reviewed_profiles,
             profiles=self.generated.for_draft(draft),
             leftovers=unregistered_prepares(
                 self.journal, self.generated, draft.draft_id
@@ -289,15 +287,28 @@ class DeleteRunner:
 
     def require_readable_files(self) -> None:
         """Refuse to remove weights that an unreadable recipe or profile may need."""
-        unreadable = self.store.scan()[1] + self.generated.scan()[1]
+        _profiles, _drafts, unreadable = self._saved_files()
         if unreadable:
             raise RecipeError(
                 "invalid_recipe",
-                f"{', '.join(unreadable)} cannot be read and may need the same "
-                "weights or image.",
-                "Repair or remove that file in the data folder's recipes or profiles "
-                "directory, or delete this recipe without its weights.",
+                f"{unreadable} cannot be read and may need the same weights or image.",
+                "Repair or remove every unreadable file in the controller's profiles "
+                "and recipes folders, or delete this recipe without its weights.",
             )
+
+    def _saved_files(self) -> tuple[list[ModelProfile], list[RecipeDraft], str]:
+        """Every saved profile and recipe, and the names of what cannot be read.
+
+        They come from disk, because the host may not have loaded the latest files.
+        """
+        drafts, unreadable = self.store.scan()
+        profiles: list[ModelProfile] = []
+        for directory in self.profile_dirs:
+            found, failed = read_profiles(directory)
+            profiles += found.values()
+            unreadable += failed
+        names = ["/".join(path.parts[-2:]) for path in unreadable]
+        return profiles, drafts, ", ".join(names)
 
     def _in_use(self, profile_ids: Collection[str]) -> str | None:
         """Why one of ``profile_ids`` cannot be deleted now, if it cannot."""
@@ -502,26 +513,6 @@ class DeleteRunner:
                 )
         return problems
 
-    def _artifact_references(
-        self,
-        run: _DeleteRun,
-        deleted: list[str],
-        remaining: Mapping[str, GeneratedProfile],
-        drafts: list[RecipeDraft],
-    ) -> list[ArtifactReference]:
-        """Everything that still needs weights or images after this delete."""
-        # Deleting profiles makes the host reload. If that fails, it has no
-        # nodes and no profiles, so what it had before the delete still counts.
-        nodes = self.nodes() or run.nodes
-        reviewed = self.reviewed_profiles() or run.reviewed_profiles
-        profiles = [item.profile for item in remaining.values()]
-        profiles += reviewed.values()
-        return artifact_references(
-            nodes,
-            [item for item in profiles if item.profile_id not in deleted],
-            [item for item in drafts if item.draft_id != run.draft.draft_id],
-        )
-
     def _delete_artifacts(
         self, run: _DeleteRun, deleted: list[str]
     ) -> list[dict[str, str]]:
@@ -529,18 +520,21 @@ class DeleteRunner:
         ops = run.ops
         deleted_profiles = [run.profiles[profile_id] for profile_id in deleted]
         candidates = artifact_candidates(run.nodes, run.draft, deleted_profiles)
-        remaining, unreadable = self.generated.scan()
-        drafts, unreadable_drafts = self.store.scan()
-        unreadable += unreadable_drafts
-        references = self._artifact_references(run, deleted, remaining, drafts)
+        profiles, drafts, unreadable = self._saved_files()
+        references = artifact_references(
+            # Deleting profiles made the host reload; if that failed, it has no nodes.
+            self.nodes() or run.nodes,
+            profiles,
+            [item for item in drafts if item.draft_id != run.draft.draft_id],
+        )
         if unreadable:
             note(
                 self.journal,
                 run.operation_id,
                 "artifact_refused",
                 "Weights, images and the cache volume are kept, because "
-                f"{', '.join(unreadable)} cannot be read and may need them. Repair "
-                "or remove that file before the next delete.",
+                f"{unreadable} cannot be read and may need them. Repair or remove "
+                "every unreadable file before the next delete.",
             )
         report: list[dict[str, str]] = []
 
@@ -587,7 +581,11 @@ class DeleteRunner:
                     partial(ops.remove_image, node_id, image),
                 )
             lost_profile = any(node_id in item.node_ids for item in deleted_profiles)
-            still_used = any(node_id in item.node_ids for item in remaining.values())
+            still_used = any(
+                profile.origin is ProfileOrigin.GENERATED
+                and node_id in profile.node_selector.allowed_node_ids
+                for profile in profiles
+            )
             if lost_profile and not still_used:
                 remove(
                     node_id,

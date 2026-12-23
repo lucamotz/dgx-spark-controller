@@ -369,10 +369,12 @@ registers one):
 
 With **Also remove weights and image** (`{"remove_artifacts": true}`), the
 delete is refused with `invalid_recipe` while the file of a recipe
-(`<data dir>/recipes/`) or of a generated profile (`<data dir>/profiles/`)
-cannot be read, because it may need the same weights. The message names the
-file: repair or remove it, or delete the recipe without this option.
-Otherwise the delete also removes, on each node:
+(`<data dir>/recipes/`), of a generated profile (`<data dir>/profiles/`) or of
+a reviewed profile (`<config dir>/profiles/`) cannot be read, because it may
+need the same weights. The message names the file, or the folder if that cannot
+be listed: repair or remove the file, or delete the recipe without this option.
+The delete reads these files from disk, so a profile that you added or edited
+since the last reload counts too. Otherwise it also removes, on each node:
 
 - The model directory `<model root>/<org>--<name>-<commit[:8]>` of the
   recipe's profiles and of the draft itself (a failed prepare may have
@@ -388,7 +390,9 @@ Otherwise the delete also removes, on each node:
 
 If such a file breaks only while the delete runs, the weights, the images and
 the cache volume are kept (`refused`), and an event names the file. To remove
-them afterwards, create the recipe again and delete it with the option.
+the weights and the images afterwards, create the recipe again and delete it
+with the option. The cache volume goes too only if you prepare the recipe before
+you delete it.
 
 A local image is never removed: for a local-image recipe the option removes
 only the base image reference. Remove the built image with

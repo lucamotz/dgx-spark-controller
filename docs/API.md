@@ -616,12 +616,11 @@ for a draft without profiles, for example to remove the weights a failed
 prepare left behind. It answers `409 profile_in_use` while a deployment
 of one of the draft's profiles is not stopped or a load, unload or recovery
 for one of them is queued or running, and `400 invalid_recipe` to
-`remove_artifacts` while the file of a recipe or generated profile cannot be
-read. Phases are `validating`, `deleting` and
-`complete`. Events: `delete_started`, `profile_deleted`, `profile_kept`,
-`delete_node_skipped`, `artifact_removed`, `artifact_absent`,
-`artifact_in_use`, `artifact_refused`, `artifact_failed`, then
-`delete_succeeded` or `delete_failed`. On success the draft is gone and
+`remove_artifacts` while the file of a recipe or profile cannot be read.
+Phases are `validating`, `deleting` and `complete`. Events: `delete_started`,
+`profile_deleted`, `profile_kept`, `delete_node_skipped`, `artifact_removed`,
+`artifact_absent`, `artifact_in_use`, `artifact_refused`, `artifact_failed`,
+then `delete_succeeded` or `delete_failed`. On success the draft is gone and
 `result` is:
 
 ```json

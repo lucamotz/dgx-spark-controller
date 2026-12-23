@@ -17,7 +17,7 @@ adopts a model process.
 from __future__ import annotations
 
 import threading
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -25,7 +25,7 @@ from typing import Any
 
 from controller.catalog import huggingface
 from controller.catalog.http import CatalogError
-from controller.domain import ModelProfile, NodeConfig
+from controller.domain import NodeConfig
 from controller.operations import (
     RECIPE_ACTIONS,
     OperationAction,
@@ -86,7 +86,7 @@ class RecipeService:
         nodes_provider: Callable[[], Mapping[str, NodeConfig]],
         node_ops_provider: Callable[[], RecipeNodeOps | None],
         generated_profiles_dir: Path,
-        profiles_provider: Callable[[], Mapping[str, ModelProfile]] = dict,
+        profile_dirs: Sequence[Path] = (),
         on_profile_generated: Callable[[str], None] = lambda _profile_id: None,
         on_profiles_removed: Callable[[list[str]], None] = lambda _ids: None,
         local_images: LocalImageCatalog | None = None,
@@ -126,7 +126,7 @@ class RecipeService:
             nodes=nodes_provider,
             node_ops=self._require_node_ops,
             stopping=self._stopping,
-            reviewed_profiles=profiles_provider,
+            profile_dirs=tuple(dict.fromkeys((generated_profiles_dir, *profile_dirs))),
             on_profiles_removed=on_profiles_removed,
         )
         self._worker = ThreadPoolExecutor(

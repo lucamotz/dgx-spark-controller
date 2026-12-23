@@ -111,7 +111,7 @@ class ServiceHost:
             nodes_provider=self.current_nodes,
             node_ops_provider=self.current_node_ops,
             generated_profiles_dir=paths.generated_profiles_dir,
-            profiles_provider=self.current_profiles,
+            profile_dirs=self.profile_dirs,
             on_profile_generated=lambda _profile_id: self.request_reload(),
             on_profiles_removed=lambda _profile_ids: self.request_reload(),
             local_images=LocalImageCatalog(
@@ -143,10 +143,6 @@ class ServiceHost:
     def current_nodes(self) -> Mapping[str, NodeConfig]:
         with self._mutex:
             return dict(self._app.nodes) if self._app is not None else {}
-
-    def current_profiles(self) -> Mapping[str, ModelProfile]:
-        with self._mutex:
-            return dict(self._app.profiles) if self._app is not None else {}
 
     def current_node_ops(self) -> RecipeNodeOps | None:
         with self._mutex:

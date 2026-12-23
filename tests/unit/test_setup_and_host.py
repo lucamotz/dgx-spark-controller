@@ -27,8 +27,9 @@ from controller.discovery.setup import (
 )
 from controller.discovery.sshkeys import KeyCandidate
 from controller.host import ServiceHost, build_live_transport
-from controller.operations import OperationAction, OperationPhase
+from controller.operations import OperationAction, OperationPhase, OperationState
 from controller.paths import AppPaths
+from controller.recipes.spec import RecipeError
 
 FAKE_HOSTS = list(FakeDiscoveryBackend.NODES)
 KEY_ID = "0123456789ab"
@@ -365,6 +366,93 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
         deployment = app.list_deployments()[0]
         self.assertEqual("ready", deployment["state"])
         self.assertEqual("qwen3-8b", deployment["alias"])
+
+    def _prepared_recipe(self) -> tuple[str, str]:
+        """Prepare a recipe; return its id and its profile as a reviewed one."""
+        recipes = self.host.recipes
+        draft_id = recipes.create_draft(QWEN_DRAFT)["draft_id"]
+        recipes.submit_prepare(draft_id, idempotency_key=f"prepare-{draft_id}")
+        profile_id = self._wait(lambda: recipes.get_draft(draft_id).get("profile_id"))
+        self._wait(lambda: not recipes.live_operation_ids())
+        path = self.paths.generated_profiles_dir / f"{profile_id}.json"
+        document = json.loads(path.read_text())
+        reviewed = document | {"profile_id": "reviewed", "origin": "reviewed"}
+        return draft_id, json.dumps(reviewed)
+
+    def _delete_recipe(self, draft_id: str, *, remove_artifacts: bool) -> set[str]:
+        """Delete a recipe; return the outcomes for its weights and image."""
+        operation = self.host.recipes.submit_delete(
+            draft_id,
+            {"remove_artifacts": remove_artifacts},
+            idempotency_key=f"delete-{draft_id}",
+        )
+        self._wait(lambda: not self.host.recipes.live_operation_ids())
+        record = self.host.journal.get_operation(operation.id)
+        self.assertEqual(OperationState.SUCCEEDED, record.state, record)
+        return {
+            item["state"]
+            for item in record.result["artifacts"]
+            if item["kind"] != "cache-volume"
+        }
+
+    def _assert_removal_refused(self, draft_id: str, unreadable: str) -> None:
+        with self.assertRaises(RecipeError) as refused:
+            self._delete_recipe(draft_id, remove_artifacts=True)
+        self.assertEqual("invalid_recipe", refused.exception.code)
+        self.assertIn(unreadable, refused.exception.message)
+
+    def test_weights_stay_while_a_new_reviewed_profile_is_half_saved(self) -> None:
+        self.onboard(self.host.setup)
+        draft_id, document = self._prepared_recipe()
+        (self.paths.profiles_dir / "reviewed.json").write_text(document[:-1])
+        self._assert_removal_refused(draft_id, "profiles/reviewed.json")
+
+    def test_weights_stay_while_another_reviewed_profile_is_broken(self) -> None:
+        self.onboard(self.host.setup)
+        draft_id, document = self._prepared_recipe()
+        (self.paths.profiles_dir / "reviewed.json").write_text(document)
+        (self.paths.profiles_dir / "broken.json").write_text("{")
+        self._assert_removal_refused(draft_id, "profiles/broken.json")
+
+    def test_weights_stay_while_a_loaded_reviewed_profile_has_a_typo(self) -> None:
+        self.onboard(self.host.setup)
+        draft_id, document = self._prepared_recipe()
+        reviewed = self.paths.profiles_dir / "reviewed.json"
+        reviewed.write_text(document.replace("Qwen--Qwen3-8B", "Other--Model"))
+        self.host.request_reload()
+        self.assertIn("reviewed", self.host.app.profiles)
+        reviewed.write_text(document[:-1])
+        self._assert_removal_refused(draft_id, "profiles/reviewed.json")
+
+    def test_weights_stay_for_a_new_reviewed_profile_without_a_reload(self) -> None:
+        self.onboard(self.host.setup)
+        draft_id, document = self._prepared_recipe()
+        self._delete_recipe(draft_id, remove_artifacts=False)
+        # This recipe has no generated profile, so its delete reloads nothing.
+        draft_id = self.host.recipes.create_draft(QWEN_DRAFT)["draft_id"]
+        (self.paths.profiles_dir / "reviewed.json").write_text(document)
+        outcomes = self._delete_recipe(draft_id, remove_artifacts=True)
+        self.assertEqual({"in-use"}, outcomes)
+
+    def test_weights_stay_for_a_new_reviewed_profile_when_a_reload_waits(self) -> None:
+        self.onboard(self.host.setup)
+        draft_id, document = self._prepared_recipe()
+        (self.paths.profiles_dir / "reviewed.json").write_text(document)
+        with patch.object(self.host.app, "close_if_idle", return_value=False):
+            outcomes = self._delete_recipe(draft_id, remove_artifacts=True)
+            self.assertTrue(self.host.status()["reload_pending"])
+        self.assertEqual({"in-use"}, outcomes)
+
+    def test_a_retired_reviewed_profile_keeps_no_weights(self) -> None:
+        self.onboard(self.host.setup)
+        draft_id, document = self._prepared_recipe()
+        reviewed = self.paths.profiles_dir / "reviewed.json"
+        reviewed.write_text(document)
+        self.host.request_reload()
+        self.assertIn("reviewed", self.host.app.profiles)
+        reviewed.unlink()
+        outcomes = self._delete_recipe(draft_id, remove_artifacts=True)
+        self.assertNotIn("in-use", outcomes)
 
     def test_invalid_nodes_file_is_reported_not_fatal(self) -> None:
         self.paths.nodes_file.write_text(
