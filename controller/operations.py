@@ -359,6 +359,11 @@ class DeploymentSpec:
         return tuple(assignment.node_id for assignment in self.assignments)
 
     @property
+    def serving_assignment(self) -> NodeAssignment:
+        """The rank that serves the endpoint."""
+        return next(item for item in self.assignments if not item.is_worker)
+
+    @property
     def stopped_free_memory_bytes(self) -> int:
         """Free memory a node must report before this deployment counts as stopped.
 

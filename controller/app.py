@@ -45,7 +45,12 @@ from controller.operations import (
 )
 from controller.orchestrator import OperationOrchestrator
 from controller.persistence import OperationJournal
-from controller.projection import ProjectionError, endpoint_url, project_deployment
+from controller.projection import (
+    ProjectionError,
+    endpoint_url,
+    project_deployment,
+    shared_deployment_id,
+)
 from controller.reconcile import Reconciler
 from controller.resources import (
     PUBLIC_ID_RE,
@@ -691,7 +696,7 @@ class ControllerApplication:
         self, profile: ModelProfile, nodes: Sequence[NodeConfig]
     ) -> DeploymentSpec:
         if profile.deployment_mode is DeploymentMode.SHARED_VLLM:
-            deployment_id = "dep-" + profile.profile_id
+            deployment_id = shared_deployment_id(profile.profile_id)
         else:
             deployment_id = "dep-" + uuid.uuid4().hex
         try:

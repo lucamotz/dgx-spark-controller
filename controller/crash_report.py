@@ -391,16 +391,16 @@ class CrashReporter:
             for assignment in case.spec.assignments
         ]
         for rank in ranks:
-            self.orchestrator.note(
+            self.journal.advance(
                 case.operation.id,
-                "rank_diagnostics",
-                _rank_note(rank),
-                {
+                code="rank_diagnostics",
+                message=_rank_note(rank),
+                details={
                     key: rank[key]
                     for key in ("node_id", "container_status", "exit_code")
                 },
             )
-        serving = next(item for item in case.spec.assignments if not item.is_worker)
+        serving = case.spec.serving_assignment
         metrics = self.transport.metrics(serving.node_id, case.spec)
         return ranks, self._write_bundle(case, ranks, metrics)
 

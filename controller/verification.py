@@ -124,19 +124,22 @@ class PlacementVerifier:
         self._sleep = sleeper
         self._monotonic = monotonic
 
-    def preflight(self, spec: DeploymentSpec) -> list[Mapping[str, str]]:
-        """Every failed read-only preflight check of a placement."""
-        return [
+    def require_preflight(self, specs: Iterable[DeploymentSpec]) -> None:
+        """Run every read-only preflight check; report all failures at once."""
+        failures = [
             {
                 "node_id": assignment.node_id,
                 "name": check.name,
                 "message": check.message,
                 "remediation": check.remediation,
             }
+            for spec in specs
             for assignment in spec.assignments
             for check in self._transport.preflight(assignment.node_id, spec, assignment)
             if not check.passed
         ]
+        if failures:
+            raise PreflightFailed(failures)
 
     def prove_ready(
         self,
@@ -348,7 +351,7 @@ class PlacementVerifier:
         The events and the result carry text-free evidence only, never the prompt
         or the reply. The prompt is part of the stored deployment spec.
         """
-        serving = next(item for item in spec.assignments if not item.is_worker)
+        serving = spec.serving_assignment
         self._journal.advance(
             operation_id,
             phase=OperationPhase.VERIFYING_READY,

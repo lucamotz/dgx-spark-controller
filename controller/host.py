@@ -34,6 +34,7 @@ from controller.domain import (
 )
 from controller.paths import AppPaths
 from controller.persistence import OperationJournal
+from controller.projection import shared_deployment_id
 from controller.recipes.catalog_client import CatalogClient
 from controller.recipes.local_images import LocalImageCatalog
 from controller.recipes.nodeops import (
@@ -408,7 +409,7 @@ def _cluster_recipe(
     runner = profile.runner
     return ClusterScriptRecipe(
         profile_id=profile.profile_id,
-        deployment_id="dep-" + profile.profile_id,
+        deployment_id=shared_deployment_id(profile.profile_id),
         node_ids=selected_node_ids,
         control_node_id=runner.control_node_id or "",
         start_script_path=runner.script_path,
