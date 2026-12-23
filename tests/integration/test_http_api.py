@@ -167,6 +167,9 @@ class HTTPAPITests(HTTPTestCase):
             ("POST", "recover", b"{}", {}, (415, "invalid_content_type")),
             ("POST", "recover", b"{", json_type, (400, "invalid_json")),
             ("POST", "recover", b"[]", json_type, (400, "invalid_json")),
+            # More digits than Python converts, and deeper than Python 3.12 parses.
+            ("POST", "recover", b"9" * 5000, json_type, (400, "invalid_json")),
+            ("POST", "recover", b"[" * 50_000, json_type, (400, "invalid_json")),
             ("POST", "reconcile", b'{"a":1}', json_type, (400, "invalid_request")),
             (
                 "POST",

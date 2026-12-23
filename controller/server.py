@@ -143,14 +143,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             self._error(error)
         except (DiscoveryError, RecipeError, CatalogError) as error:
             self._error(self._service_error(error))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._error(
-                ApplicationError(
-                    "invalid_json",
-                    "The request body must be valid UTF-8 JSON.",
-                    "Send a JSON object using application/json.",
-                )
-            )
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception:
@@ -512,7 +504,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             )
 
     def _read_json(self, content_length: int) -> Any:
-        return json.loads(self.rfile.read(content_length).decode("utf-8"))
+        body = self.rfile.read(content_length)
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (ValueError, RecursionError) as error:
+            raise ApplicationError(
+                "invalid_json",
+                "The request body must be valid UTF-8 JSON.",
+                "Send a JSON object using application/json.",
+            ) from error
 
     def _content_length(self, *, required: bool = True) -> int:
         raw = self.headers.get("Content-Length")
