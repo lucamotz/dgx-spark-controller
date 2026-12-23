@@ -348,14 +348,16 @@ def _agreed_facts(
 
 
 def _recipe_revision(
+    start_sha256: str,
+    stop_sha256: str,
     base_environment: Mapping[str, str],
     node_environment: Mapping[str, Mapping[str, str]],
 ) -> str:
     """Hash everything installed on the nodes into the recipe commit marker."""
     revision_source = "\n".join(
         [
-            template_sha256("start.sh"),
-            template_sha256("stop.sh"),
+            start_sha256,
+            stop_sha256,
             environment_text(base_environment),
         ]
         + [
@@ -521,6 +523,8 @@ def _runner_section(
     *,
     profile_id: str,
     working_directory: str,
+    start_sha256: str,
+    stop_sha256: str,
     base_environment: Mapping[str, str],
     node_environment: Mapping[str, Mapping[str, str]],
     recipe_revision: str,
@@ -532,10 +536,10 @@ def _runner_section(
         "script_path": f"{working_directory}/start.sh",
         "interpreter": "bash",
         "syntax_check": True,
-        "expected_sha256": template_sha256("start.sh"),
+        "expected_sha256": start_sha256,
         "require_sha256": True,
         "stop_script_path": f"{working_directory}/stop.sh",
-        "expected_stop_sha256": template_sha256("stop.sh"),
+        "expected_stop_sha256": stop_sha256,
         "working_directory": working_directory,
         "environment_path": f"{working_directory}/recipe.env",
         "required_environment": base_environment,
@@ -624,7 +628,12 @@ def render_recipe(
         }
         for rank, node in enumerate(selected)
     }
-    recipe_revision = _recipe_revision(base_environment, node_environment)
+    # Hashed once, so the revision and the profile always name the same scripts.
+    start_sha256 = template_sha256("start.sh")
+    stop_sha256 = template_sha256("stop.sh")
+    recipe_revision = _recipe_revision(
+        start_sha256, stop_sha256, base_environment, node_environment
+    )
     document: dict[str, Any] = {
         "schema_version": 1,
         "profile_id": profile_id,
@@ -642,6 +651,8 @@ def render_recipe(
             draft,
             profile_id=profile_id,
             working_directory=working_directory,
+            start_sha256=start_sha256,
+            stop_sha256=stop_sha256,
             base_environment=base_environment,
             node_environment=node_environment,
             recipe_revision=recipe_revision,

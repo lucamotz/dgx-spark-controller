@@ -138,9 +138,10 @@ def drafts_with_node_files_left(
             OperationState.NEEDS_ATTENTION,
         ]
     ):
-        draft_id = str(operation.request.get("draft_id"))
+        draft_id = operation.request.get("draft_id")
         if (
-            draft_id in drafts
+            not isinstance(draft_id, str)
+            or draft_id in drafts
             or _unregistered_prepare(journal, generated, operation) is None
         ):
             continue

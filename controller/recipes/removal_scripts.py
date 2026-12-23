@@ -3,13 +3,15 @@
 
 """The fixed scripts that remove recipe files and artifacts from a node.
 
-A target is never a path that a profile or a request names. A recipe directory
-is the node user's home plus the controller subdirectory and a generated
-profile id, weights are a configured model root plus a name of the exact shape
-:func:`~controller.recipes.render.model_dir_for` produces, and an image is a
-digest-pinned ``vllm/vllm-openai`` reference. Each script holds its target as a
-literal, quoted path, refuses symlinks, requires the physical path to match,
-and refuses while a prepare unit or a container could still use the target.
+The checks here cover only the shape of a target: a recipe directory is a home
+plus the controller subdirectory and a generated profile id, weights are a
+model root plus a name :func:`~controller.recipes.render.model_dir_for` could
+produce, and an image is a digest-pinned ``vllm/vllm-openai`` reference. That
+the model root is configured for the node is checked elsewhere, in
+:meth:`controller.recipes.artifacts.ArtifactCandidates.add`; a caller that
+removes weights needs both. Each script holds its target as a literal, quoted
+path, refuses symlinks, requires the physical path to match, and refuses while
+a prepare unit or a container could still use the target.
 """
 
 from __future__ import annotations
@@ -108,7 +110,11 @@ def require_recipe_target(home: str, profile_id: str) -> None:
 
 
 def require_model_target(model_root: str, model_dir: str) -> None:
-    """Raise ``ValueError`` for anything but a generated model directory."""
+    """Raise ``ValueError`` for anything but the shape of a model directory.
+
+    ``ArtifactCandidates.add`` checks that the node is configured with
+    ``model_root``.
+    """
     _require_plain_path(model_root)
     if not MODEL_DIR_RE.fullmatch(model_dir) or ".." in model_dir:
         raise ValueError("only generated model directories can be removed")

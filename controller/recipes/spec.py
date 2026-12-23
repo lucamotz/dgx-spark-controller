@@ -322,6 +322,7 @@ class RecipeDraft:
         if self.status not in DRAFT_STATES:
             raise RecipeError("invalid_recipe", "The recipe status is invalid.")
         self._check_context_length()
+        self._check_batched_tokens()
         if self.model.needs_remote_code and not self.settings.trust_remote_code:
             raise RecipeError(
                 "remote_code_required",
@@ -345,6 +346,8 @@ class RecipeDraft:
                 f"{model_max} positions.",
                 "Lower the context length to the model's maximum or less.",
             )
+
+    def _check_batched_tokens(self) -> None:
         if self.settings.max_num_batched_tokens < min(
             self.settings.max_model_len, 2_048
         ):

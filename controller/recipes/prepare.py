@@ -216,7 +216,12 @@ class PrepareRunner:
                 statuses = self._poll(run)
             except Exception as error:
                 reason = getattr(error, "message", None) or error
-                self._finish_unchecked(operation_id, draft_id, f": {reason}")
+                self._finish_unchecked(
+                    operation_id,
+                    draft_id,
+                    "The prepare units could not be checked after a controller "
+                    f"restart: {reason}",
+                )
                 return
             unknown = [
                 node_id
@@ -225,7 +230,10 @@ class PrepareRunner:
             ]
             if unknown:
                 self._finish_unchecked(
-                    operation_id, draft_id, f" on {', '.join(unknown)}."
+                    operation_id,
+                    draft_id,
+                    "The prepare units could not be checked after a controller "
+                    f"restart on {', '.join(unknown)}.",
                 )
                 return
             self._continue(run, statuses, record.phase)
@@ -523,11 +531,8 @@ class PrepareRunner:
             self.journal, operation_id, failure, code="prepare_failed"
         )
 
-    def _finish_unchecked(self, operation_id: str, draft_id: str, detail: str) -> None:
+    def _finish_unchecked(self, operation_id: str, draft_id: str, message: str) -> None:
         """End a prepare whose units may still run but cannot be observed."""
-        message = (
-            f"The prepare units could not be checked after a controller restart{detail}"
-        )
         self.settle_draft(draft_id, operation_id, "failed", message)
         finish_unless_terminal(
             self.journal,
