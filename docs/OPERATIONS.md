@@ -73,7 +73,9 @@ sequenceDiagram
    within the profile's startup timeout. A dead rank fails the load at once.
 9. If the profile enables `readiness.completion_canary`, send one bounded
    completion request (see [Completion canary](#completion-canary)).
-10. Persist `ready` and release the leases.
+10. Persist `ready` and release the leases. A failed journal write is repeated
+    once. If that fails too, the proven model keeps running and the operation
+    ends in `needs-attention`.
 11. On failure, stop every partially started unit. Restore the previous
     placement on all of its nodes, including those outside the new placement,
     only if its readiness can be proven again; otherwise end in
@@ -248,6 +250,7 @@ retried:
 | a node refuses its reboot | restored; the other nodes are rebooted | `needs-attention`, `node_reboot_refused` |
 | install exceeds 2 hours, or a rebooted node is not back within 45 minutes | not restored | `needs-attention`, `update_timeout` or `node_reboot_timeout` |
 | restore fails | the ranks it started are stopped and verified; desired stays `ready` | `needs-attention`, `update_restore_failed` |
+| an unexpected error during the stop or the restore, such as a failed journal write | recorded `unknown`; ranks that run keep running | `needs-attention`, `internal_error` |
 
 When the deployments were not restored, load the previous profile once every
 node is back. Quitting the controller does not stop a helper run on the

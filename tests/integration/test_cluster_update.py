@@ -5,11 +5,19 @@
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
 
-from lifecycle_fakes import CANARY, HEAD_AND_WORKER, LifecycleTestCase, fake_nodes, spec
+from lifecycle_fakes import (
+    CANARY,
+    HEAD_AND_WORKER,
+    LifecycleTestCase,
+    failing_call,
+    fake_nodes,
+    spec,
+)
 
 from controller.operations import OperationAction, OperationRecord, OperationState
 from controller.resources import safe_text
@@ -26,7 +34,8 @@ class ClusterUpdateTests(LifecycleTestCase):
     def setUp(self) -> None:
         super().setUp()
         self.use_transport(FakeNodeTransport(fake_nodes("node-a", "node-b")))
-        self.load_ready(spec("tp", *HEAD_AND_WORKER, post_stop_free=32, canary=CANARY))
+        self.cluster = spec("tp", *HEAD_AND_WORKER, post_stop_free=32, canary=CANARY)
+        self.load_ready(self.cluster)
         self.updates = FakeUpdateNodeOps(("node-a", "node-b"), helper="ready")
         cache = tempfile.TemporaryDirectory()
         self.addCleanup(cache.cleanup)
@@ -248,6 +257,37 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertIsNone(self.transport.observe("node-b").deployment_id)
         self.assertEqual(("ready", "stopped"), self.journaled_states("tp"))
         self.assertReadable(operation)
+
+    def test_unexpected_stop_error_leaves_the_deployment_unknown(self) -> None:
+        locked = sqlite3.OperationalError("database is locked")
+        for failure in (
+            failing_call(self.transport, "stop", KeyError("node-b"), number=2),
+            failing_call(self.journal, "save_deployment", locked),
+        ):
+            with self.subTest(failure=failure), failure:
+                operation = self.update()
+
+                self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+                self.assertEqual("internal_error", operation.error_code)
+                self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+                self.unload("tp")
+                self.load_ready(self.cluster)
+
+    def test_unexpected_restore_error_leaves_the_started_ranks_running(self) -> None:
+        locked = sqlite3.OperationalError("database is locked")
+        for failure in (
+            failing_call(self.transport, "completion_canary", KeyError("node-a")),
+            # The stop saves it once, the restore before and after the start.
+            failing_call(self.journal, "save_deployment", locked, number=3),
+        ):
+            with self.subTest(failure=failure), failure:
+                operation = self.update()
+
+                self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+                self.assertEqual("internal_error", operation.error_code)
+                self.assertTrue(self.serving())
+                self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+                self.updates.nodes["node-a"].packages = 1
 
     def test_unmanaged_workload_refuses_before_any_change(self) -> None:
         self.unload("tp")
