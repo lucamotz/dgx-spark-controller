@@ -449,7 +449,8 @@ All setup routes work in setup mode. None of them changes anything on a node.
   `progress` (`done`, `total`), `candidates` and `error`. Each candidate has
   `address`, `hostname`, `ssh_open`, `ssh_banner`, `open_ports`,
   `served_models`, `likely_spark`, `confidence` (`high`, `medium`, `low`) and
-  `reasons`.
+  `reasons`. A cancelled scan keeps the hosts found so far, but their facts can
+  be missing, and a Spark is then not marked as likely.
 - `GET /api/v1/setup/ssh-keys` lists selectable keys: `id`, `path`,
   `display_path`, `source` (`nvidia-sync`, `ssh-dir`, `controller`),
   `has_public_key`, `key_type`. `POST` generates the controller key and

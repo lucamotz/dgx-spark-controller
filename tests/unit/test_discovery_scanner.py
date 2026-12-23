@@ -16,11 +16,12 @@ import threading
 import time
 import unittest
 from collections.abc import Callable
-from concurrent.futures import Executor, Future, ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest import mock
 
 from discovery_fakes import assert_discovery_error
+from harness import InlineExecutor
 
 from controller.discovery import probes, scanner
 from controller.discovery.mdns import MdnsService
@@ -226,18 +227,6 @@ class ExpandTargetsTests(unittest.TestCase):
             expand_targets([*four, "10.0.16.0/22"])
 
 
-class InlineExecutor(Executor):
-    """Run each probe at submit, so the order is fixed and nothing is ever queued."""
-
-    def __init__(self, *_args: Any, **_kwargs: Any) -> None:
-        pass
-
-    def submit(self, fn: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Future:
-        future: Future = Future()
-        future.set_result(fn(*args, **kwargs))
-        return future
-
-
 class LateShutdownExecutor(ThreadPoolExecutor):
     """Behave as on a busy machine: the workers empty the queue before a shutdown."""
 
@@ -396,18 +385,21 @@ class ScanTests(unittest.TestCase):
     def test_cancel_during_phase_one(self) -> None:
         fake = FakeNetwork()
         cancel = threading.Event()
+        fourth_started = threading.Event()
         reported: list[int] = []
         connect = fake.connect
 
         def blocking_connect(address: str, port: int, timeout: float) -> bool:
-            # The fourth probe runs until the cancel, so it is the last one.
+            # The cancel comes while the fourth probe runs, so that is the last one.
             if len(fake.connects) >= 3:
+                fourth_started.set()
                 cancel.wait(30)
             return connect(address, port, timeout)
 
         def progress(done: int, total: int) -> None:
             reported.append(done)
             if done >= 3:
+                fourth_started.wait(30)
                 cancel.set()
 
         with mock.patch.object(scanner, "ThreadPoolExecutor", LateShutdownExecutor):
@@ -438,7 +430,11 @@ class ScanTests(unittest.TestCase):
             return run
 
         fake = FakeNetwork()
-        with mock.patch.object(scanner, "ThreadPoolExecutor", InlineExecutor):
+
+        def inline_pool(*_args: Any, **_kwargs: Any) -> InlineExecutor:
+            return InlineExecutor()  # so the order of the probes is fixed
+
+        with mock.patch.object(scanner, "ThreadPoolExecutor", inline_pool):
             scan(
                 [NET],
                 cancel=cancel,
