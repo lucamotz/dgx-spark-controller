@@ -210,8 +210,8 @@ class DeleteRunner:
         draft = self.store.get(str(record.request.get("draft_id", "")))
         ops = self.node_ops()
         nodes = self.nodes()
-        # After a failed reload there are no nodes. Every reload brings new node
-        # operations, so the same ones mean there was none in between.
+        # After a failed reload or a shutdown there are no nodes. Both change the
+        # node operations, so the same ones mean there was neither in between.
         if self.node_ops() is not ops:
             raise RecipeError(
                 "setup_required",

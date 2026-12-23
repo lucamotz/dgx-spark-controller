@@ -190,6 +190,8 @@ class ServiceHost:
                 return
             self._closed = True
             app, self._app = self._app, None
+            # Without nodes, a recipe delete would take every node for a removed one.
+            self._node_ops = None
         self.recipes.close(wait=False)
         self.updates.close()
         self.watchdog.close()
