@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from harness import raises_code
+
 from controller.app import require_idempotency_key
 from controller.updates.relay import RelaySource
 from controller.updates.service import UpdateService
@@ -114,9 +116,8 @@ class LosAngelesScheduleTests(ScheduleTests):
 
 class UpdateSettingsTests(unittest.TestCase):
     def assert_code(self, code: str, call: Any, *args: Any, **kwargs: Any) -> None:
-        with self.assertRaises(SettingsError) as caught:
+        with raises_code(self, SettingsError, code):
             call(*args, **kwargs)
-        self.assertEqual(code, caught.exception.code)
 
     def test_from_dict_fails_closed_on_unknown_keys_and_versions(self) -> None:
         valid = UpdateSettings(enabled=True, weekdays=("mon", "thu")).to_dict()
@@ -182,9 +183,11 @@ class ParseRequestTests(unittest.TestCase):
             {"schema_version": 1},
             {"enabled": True, "command": "reboot"},
         ):
-            with self.subTest(body=body), self.assertRaises(SettingsError) as caught:
+            with (
+                self.subTest(body=body),
+                raises_code(self, SettingsError, "invalid_request"),
+            ):
                 parse_request(body, UpdateSettings())
-            self.assertEqual("invalid_request", caught.exception.code)
 
     def test_merges_over_current_settings_and_stamps_the_save(self) -> None:
         current = UpdateSettings(time="04:30")
@@ -201,10 +204,9 @@ class ParseRequestTests(unittest.TestCase):
         for weekdays in (["mon", "funday"], [["mon"]], [1], "mon"):
             with (
                 self.subTest(weekdays=weekdays),
-                self.assertRaises(SettingsError) as caught,
+                raises_code(self, SettingsError, "invalid_schedule"),
             ):
                 parse_request({"weekdays": weekdays}, UpdateSettings())
-            self.assertEqual("invalid_schedule", caught.exception.code)
 
     def test_rejects_values_of_the_wrong_type(self) -> None:
         for body in (
@@ -241,12 +243,11 @@ class ParseRequestTests(unittest.TestCase):
         ):
             with (
                 self.subTest(directory=directory),
-                self.assertRaises(SettingsError) as caught,
+                raises_code(self, SettingsError, "invalid_update_source"),
             ):
                 parse_request(
                     {"source": "directory", "directory": directory}, UpdateSettings()
                 )
-            self.assertEqual("invalid_update_source", caught.exception.code)
 
 
 class SettingsStoreTests(unittest.TestCase):
@@ -275,16 +276,17 @@ class SettingsStoreTests(unittest.TestCase):
             b"[]",
             json.dumps(unknown).encode(),
         ):
-            with self.subTest(content), self.assertRaises(SettingsError) as caught:
+            with (
+                self.subTest(content),
+                raises_code(self, SettingsError, "invalid_update_settings"),
+            ):
                 self.path.write_bytes(content)
                 SettingsStore(self.path).load()
-            self.assertEqual("invalid_update_settings", caught.exception.code)
 
     def test_a_file_that_cannot_be_opened_fails_closed(self) -> None:
         self.path.mkdir(parents=True)
-        with self.assertRaises(SettingsError) as caught:
+        with raises_code(self, SettingsError, "invalid_update_settings"):
             SettingsStore(self.path).load()
-        self.assertEqual("invalid_update_settings", caught.exception.code)
 
 
 class UnexpectedErrorTests(unittest.TestCase):

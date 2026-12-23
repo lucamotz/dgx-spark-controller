@@ -11,6 +11,7 @@ import unittest
 from dataclasses import replace
 from unittest.mock import Mock, patch
 
+from harness import raises_code
 from lifecycle_fakes import (
     CANARY,
     HEAD_AND_WORKER,
@@ -166,9 +167,10 @@ class LoadAndUnloadTests(LifecycleTestCase):
                     if observations:
                         getattr(verifier, wait)("operation", old, old.node_ids)
                         continue
-                    with self.assertRaises(VerificationFailed) as raised:
+                    with raises_code(
+                        self, VerificationFailed, "memory_release_unverified"
+                    ):
                         getattr(verifier, wait)("operation", old, old.node_ids)
-                    self.assertEqual("memory_release_unverified", raised.exception.code)
 
     def test_stopped_verification_ignores_stale_exit_evidence(self) -> None:
         class StaleExitTransport(FakeNodeTransport):
@@ -937,10 +939,9 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
         )
         with (
             patch.object(self.transport, "observe", return_value=failed),
-            self.assertRaises(VerificationFailed) as raised,
+            raises_code(self, VerificationFailed, "cluster_launcher_failed"),
         ):
             verifier.wait_idle_or_running("operation", self.cluster, "node-a")
-        self.assertEqual("cluster_launcher_failed", raised.exception.code)
 
     def test_no_restore_beside_a_deployment_that_may_still_run(self) -> None:
         for lost_observations, fail_stop in ((float("inf"), False), (5, True)):

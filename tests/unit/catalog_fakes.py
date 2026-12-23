@@ -8,10 +8,11 @@ from __future__ import annotations
 import copy
 import json
 import unittest
-from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Any
+
+from harness import raises_code
 
 from controller.catalog.http import CatalogError
 from controller.recipes.catalog_client import CatalogClient
@@ -55,12 +56,8 @@ def fixture(name: str) -> Any:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
 
 
-@contextmanager
-def expect_error(case: unittest.TestCase, code: str) -> Iterator[Any]:
-    """Expect a ``CatalogError`` with ``code``; yields the ``assertRaises`` context."""
-    with case.assertRaises(CatalogError) as context:
-        yield context
-    case.assertEqual(code, context.exception.code)
+def expect_error(case: unittest.TestCase, code: str) -> AbstractContextManager[Any]:
+    return raises_code(case, CatalogError, code)
 
 
 def model_routes(model: dict[str, Any], config: Any = None) -> dict[str, Any]:

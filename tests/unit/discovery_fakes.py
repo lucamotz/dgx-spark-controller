@@ -8,9 +8,11 @@ from __future__ import annotations
 import subprocess
 import sys
 import unittest
-from collections.abc import Iterator, Mapping
-from contextlib import contextmanager
+from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from typing import Any
+
+from harness import raises_code
 
 from controller.discovery.commands import Runner
 from controller.discovery.network import DiscoveryError
@@ -54,9 +56,7 @@ def printing_runner(stdout: bytes, stderr: bytes = b"") -> Runner:
     return run
 
 
-@contextmanager
-def assert_discovery_error(test: unittest.TestCase, code: str) -> Iterator[Any]:
-    """Require the block to raise a ``DiscoveryError`` with ``code``."""
-    with test.assertRaises(DiscoveryError) as caught:
-        yield caught
-    test.assertEqual(code, caught.exception.code)
+def assert_discovery_error(
+    test: unittest.TestCase, code: str
+) -> AbstractContextManager[Any]:
+    return raises_code(test, DiscoveryError, code)

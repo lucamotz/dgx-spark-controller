@@ -55,10 +55,11 @@ for test_file in tests/frontend/*_test.mjs; do node "$test_file"; done
 When adding tests: decide what failure you are guarding against and test it at
 the cheapest level (unit over integration over end to end). Assert observable
 behavior through public APIs. Extend existing files and helpers before adding
-new ones: `harness.py` (polling, inline executors, remote scripts in a local
-`bash`), `catalog_fakes.py`, `discovery_fakes.py`, `recipe_fakes.py` and
+new ones: `harness.py` (polling, error codes, inline executors, remote scripts in a
+local `bash`), `catalog_fakes.py`, `discovery_fakes.py`, `recipe_fakes.py` and
 `transport_specs.py` in `tests/unit/`, `tests/integration/lifecycle_fakes.py`,
-`tests/frontend/helpers.mjs`, and the fakes of fake mode: `FakeNodeTransport`,
+`tests/frontend/helpers.mjs`, `tests/frontend/dom.mjs` (a page used like an
+operator), and the fakes of fake mode: `FakeNodeTransport`,
 `FakeDiscoveryBackend`, `FakeRecipeNodeOps`, `FakeUpdateNodeOps`. Tests must be
 offline and deterministic; they never touch a real node. One behavior per
 test with the smallest setup; no trivial tests (defaults, getters, "no

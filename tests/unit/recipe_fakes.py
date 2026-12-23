@@ -5,20 +5,20 @@
 
 from __future__ import annotations
 
-import contextlib
 import hashlib
 import json
 import os
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Iterator, Mapping
+from collections.abc import Mapping
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from catalog_fakes import QWEN_LINK, fixture_catalog
-from harness import install_stubs, wait_until
+from harness import install_stubs, raises_code, wait_until
 
 from controller.config import parse_nodes_document
 from controller.domain import NodeConfig
@@ -92,12 +92,8 @@ SIX_NODES = _nodes(
 )
 
 
-@contextlib.contextmanager
-def recipe_error(test: unittest.TestCase, code: str) -> Iterator[Any]:
-    """Require a ``RecipeError`` with ``code``; yields the ``assertRaises`` context."""
-    with test.assertRaises(RecipeError) as raised:
-        yield raised
-    test.assertEqual(code, raised.exception.code)
+def recipe_error(test: unittest.TestCase, code: str) -> AbstractContextManager[Any]:
+    return raises_code(test, RecipeError, code)
 
 
 def make_draft(**changes: Any) -> RecipeDraft:
