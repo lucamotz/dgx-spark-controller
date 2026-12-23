@@ -14,9 +14,11 @@ import unittest
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 from controller.app import require_idempotency_key
 from controller.updates.relay import RelaySource
+from controller.updates.service import UpdateService
 from controller.updates.settings import (
     GRACE,
     SettingsError,
@@ -282,6 +284,27 @@ class SettingsStoreTests(unittest.TestCase):
         with self.assertRaises(SettingsError) as caught:
             SettingsStore(self.path).load()
         self.assertEqual("invalid_update_settings", caught.exception.code)
+
+
+class SchedulerTests(unittest.TestCase):
+    def test_a_failed_tick_leaves_no_secret_in_the_log(self) -> None:
+        def broken_tick() -> None:
+            raise RuntimeError("HF_TOKEN=abc123")
+
+        store = mock.Mock(spec=SettingsStore)
+        service = UpdateService(
+            store=store, relay=mock.Mock(), app=lambda: None, node_ops=lambda: None
+        )
+        with (
+            mock.patch.object(service, "tick", broken_tick),
+            mock.patch.object(service, "_stop") as stop,
+            self.assertLogs("controller", "ERROR") as logs,
+        ):
+            stop.wait.side_effect = [False, True]
+            service._schedule_loop()
+
+        self.assertIn("in broken_tick", logs.output[0])
+        self.assertNotIn("abc123", logs.output[0])
 
 
 if __name__ == "__main__":

@@ -22,7 +22,6 @@ import os
 import shutil
 import subprocess
 import time
-import traceback
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -37,7 +36,7 @@ from controller.operations import (
 )
 from controller.orchestrator import OperationOrchestrator, PreflightFailed
 from controller.persistence import OperationJournal
-from controller.resources import readable_lines, redact_secrets, safe_text
+from controller.resources import readable_lines, redacted_traceback, safe_text
 from controller.transport.base import NodeObservation, NodeTransport
 from controller.updates.node_reports import (
     NodeFacts,
@@ -146,27 +145,27 @@ class ClusterUpdateEngine:
                 ),
             ):
                 return self._update(update)
-        except (UpdateNodeError, OSError) as error:
-            # Relay and tunnel setup fail outside every node step.
-            failure = OperationError(
-                getattr(error, "code", "relay_failed"),
-                f"The update relay failed: {error}",
-                "Check the controller's connection to the nodes and that port "
-                "18877 is free on every node, then retry.",
-            )
         except OperationError as error:
             failure = error
         except Exception as error:
-            # Last resort: a claimed update must never stay running or hide a
-            # stopped model.
-            details = "".join(traceback.format_exception(error))
-            logger.error("update engine failed:\n%s", redact_secrets(details))
-            failure = OperationError(
-                "internal_error",
-                f"Unexpected update engine error: {error}",
-                "Inspect the operation events and the nodes, then load the "
-                "previous profile if it is not serving.",
-            )
+            if isinstance(error, UpdateNodeError | OSError) and not update.mutated:
+                # Relay and tunnel setup fail outside every node step.
+                failure = OperationError(
+                    getattr(error, "code", "relay_failed"),
+                    f"The update relay failed: {error}",
+                    "Check the controller's connection to the nodes and that port "
+                    "18877 is free on every node, then retry.",
+                )
+            else:
+                # Last resort: a claimed update must never stay running or hide a
+                # stopped model.
+                logger.error("update engine failed:\n%s", redacted_traceback(error))
+                failure = OperationError(
+                    "internal_error",
+                    f"Unexpected update engine error: {error}",
+                    "Inspect the operation events and the nodes, then load the "
+                    "previous profile if it is not serving.",
+                )
         return self.journal.finish_with_error(
             operation_id,
             failure,

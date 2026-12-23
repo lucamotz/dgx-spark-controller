@@ -20,7 +20,7 @@ from typing import Any
 
 from controller.app import ApplicationError, ControllerApplication
 from controller.operations import OperationAction, OperationState, utc_now
-from controller.resources import safe_text
+from controller.resources import redacted_traceback, safe_text
 from controller.updates.node_reports import NodeFacts, UpdateCheck, UpdateNodeError
 from controller.updates.nodeops import (
     UpdateNodeOps,
@@ -351,9 +351,11 @@ class UpdateService:
         while not self._stop.wait(self._tick_seconds):
             try:
                 self.tick()
-            except Exception:
+            except Exception as error:
                 # The scheduler must outlive one bad tick (e.g. a reload).
-                logger.exception("update scheduler tick failed")
+                logger.error(
+                    "update scheduler tick failed:\n%s", redacted_traceback(error)
+                )
 
     def tick(self) -> None:
         """Start the due slot's update; a slot's key makes this idempotent."""

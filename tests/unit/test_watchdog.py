@@ -278,6 +278,22 @@ class WatchdogTestCase(unittest.TestCase):
 
 
 class CrashDetectionTests(WatchdogTestCase):
+    def test_a_failed_tick_leaves_no_secret_in_the_log(self) -> None:
+        def broken_tick() -> None:
+            raise RuntimeError("HF_TOKEN=abc123")
+
+        self.build()
+        with (
+            mock.patch.object(self.watchdog, "tick", broken_tick),
+            mock.patch.object(self.watchdog, "_stop") as stop,
+            self.assertLogs("controller", "ERROR") as logs,
+        ):
+            stop.wait.side_effect = [False, True]
+            self.watchdog._loop()
+
+        self.assertIn("in broken_tick", logs.output[0])
+        self.assertNotIn("abc123", logs.output[0])
+
     def test_failed_probes_that_do_not_last_are_not_a_crash(self) -> None:
         self.build(AUTO_RECOVER)
         exit_container(self.transport, HEAD)

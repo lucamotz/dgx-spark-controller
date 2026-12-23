@@ -278,6 +278,7 @@ class ClusterUpdateTests(LifecycleTestCase):
         locked = sqlite3.OperationalError("database is locked")
         for failure in (
             failing_call(self.transport, "stop", KeyError("node-b"), number=2),
+            failing_call(self.transport, "stop", OSError("no process"), number=2),
             failing_call(self.journal, "save_deployment", locked),
         ):
             with self.subTest(failure=failure), failure:
@@ -293,6 +294,7 @@ class ClusterUpdateTests(LifecycleTestCase):
         locked = sqlite3.OperationalError("database is locked")
         for failure in (
             failing_call(self.transport, "completion_canary", KeyError("node-a")),
+            failing_call(self.transport, "completion_canary", OSError("no process")),
             # The stop saves it once, the restore before and after the start.
             failing_call(self.journal, "save_deployment", locked, number=3),
         ):
