@@ -399,7 +399,8 @@ class SetupService:
             "Save with 'replace' to start a fresh configuration.",
         )
         try:
-            document = json.loads(self.paths.nodes_file.read_text(encoding="utf-8"))
+            raw = self.paths.nodes_file.read_text(encoding="utf-8-sig")
+            document = json.loads(raw)
             nodes = document.get("nodes", [])
         except (OSError, ValueError, AttributeError) as error:
             raise unreadable from error

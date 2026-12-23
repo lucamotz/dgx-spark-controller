@@ -3,7 +3,8 @@
 Configuration is JSON, parsed by `controller/config.py` into immutable records
 from `controller/domain.py`. Every document has `schema_version` (currently
 `1`). Unknown keys, wrong types and unsupported versions fail closed, and
-optional defaults live only in the parser.
+optional defaults live only in the parser. Save the files as UTF-8, with or
+without a byte order mark.
 
 ## File locations
 

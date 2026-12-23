@@ -189,6 +189,15 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
             self.setup.save_nodes(SAVE_FAKE_HOSTS)
         self.assertFalse(self.paths.nodes_file.exists())
 
+    def test_a_nodes_file_with_a_byte_order_mark_can_be_extended(self) -> None:
+        self.onboard(self.setup)
+        first, second = json.loads(self.paths.nodes_file.read_text())["nodes"]
+        document = json.dumps({"schema_version": 1, "nodes": [second]})
+        self.paths.nodes_file.write_text(document, encoding="utf-8-sig")
+        self.setup.save_nodes({"nodes": [{"host": FAKE_HOSTS[0], "key_id": KEY_ID}]})
+        saved = [node.node_id for node in load_nodes(self.paths.nodes_file)]
+        self.assertEqual([second["id"], first["id"]], saved)
+
     def test_saved_nodes_come_from_the_identity_probe(self) -> None:
         for identity in self.onboard(self.setup):
             self.assertTrue(identity["ok"], identity)

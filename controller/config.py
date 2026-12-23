@@ -849,7 +849,8 @@ def _file_error(path: str | Path, message: str) -> ConfigError:
 
 def _load_json(path: Path) -> Any:
     try:
-        raw = path.read_text(encoding="utf-8")
+        # Windows editors may start the file with a byte order mark.
+        raw = path.read_text(encoding="utf-8-sig")
     except FileNotFoundError:
         raise _file_error(path, "configuration file does not exist") from None
     except OSError as exc:
