@@ -101,14 +101,19 @@ class ExitedContainer(FakeNodeTransport):
 
 
 def failing_call(
-    target: object, method: str, error: BaseException, *, number: int = 1
+    target: object,
+    method: str,
+    error: BaseException,
+    *,
+    number: int = 1,
+    times: int = 1,
 ) -> AbstractContextManager[Any]:
-    """Make the ``number``-th call of a method raise ``error``; the others work."""
+    """Make ``times`` calls of a method raise ``error``, from the ``number``-th on."""
     real = getattr(target, method)
     calls = itertools.count(1)
 
     def call(*args: Any, **kwargs: Any) -> Any:
-        if next(calls) == number:
+        if number <= next(calls) < number + times:
             raise error
         return real(*args, **kwargs)
 

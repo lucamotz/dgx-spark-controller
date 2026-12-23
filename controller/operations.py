@@ -210,9 +210,7 @@ LEGAL_PHASE_TRANSITIONS: dict[OperationPhase, frozenset[OperationPhase]] = {
             OperationPhase.COMPLETE,
         }
     ),
-    OperationPhase.COMMITTING: frozenset(
-        {OperationPhase.ROLLING_BACK, OperationPhase.COMPLETE}
-    ),
+    OperationPhase.COMMITTING: frozenset({OperationPhase.COMPLETE}),
     OperationPhase.ROLLING_BACK: frozenset({OperationPhase.COMPLETE}),
     OperationPhase.RECONCILING: frozenset(
         {OperationPhase.COMMITTING, OperationPhase.COMPLETE}

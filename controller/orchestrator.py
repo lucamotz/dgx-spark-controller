@@ -6,8 +6,9 @@
 The orchestrator has no SSH, shell or HTTP knowledge. It drives a
 ``NodeTransport`` in a fixed order: preflight every node, stop the conflicting
 deployments and prove their release on every node they use, start workers before
-the head, prove readiness, then run the optional completion canary. A failure
-after a change stops the partial new deployment and restores the previous one.
+the head, prove readiness, then run the optional completion canary. Until then a
+failure after a change stops the partial new deployment and restores the previous
+one.
 """
 
 from __future__ import annotations
@@ -63,6 +64,8 @@ class _Progress:
     """Remote changes an operation has made, which decide its failure handling."""
 
     mutated: bool = False
+    # The new deployment is ready, so only its record can still fail.
+    proven: bool = False
     started: list[_Rank] = field(default_factory=list)
     replaced: list[DeploymentSpec] = field(default_factory=list)
 
@@ -241,25 +244,28 @@ class OperationOrchestrator:
             )
             for spec in specs:
                 self._verifier.wait_released(operation_id, spec)
+            for spec in specs:
+                self._save_deployment(
+                    operation_id, spec, desired="ready", observed="stopped"
+                )
         except Exception:
             for spec in specs:
                 self._save_deployment(
                     operation_id, spec, desired="ready", observed="unknown"
                 )
             raise
-        for spec in specs:
-            self._save_deployment(
-                operation_id, spec, desired="ready", observed="stopped"
-            )
 
     def restore_after_maintenance(
         self, operation_id: str, specs: Sequence[DeploymentSpec]
     ) -> list[dict[str, Any]]:
         """Preflight, start and prove the deployments a maintenance stopped.
 
-        On failure every started rank is stopped before the error is raised; the
-        deployments stay desired ``ready``. Returns the evidence of each
-        completion canary that ran.
+        A deployment that fails is stopped on every started rank before the error
+        is raised. An unexpected error, such as a failed journal write, says
+        nothing about the model: the ranks keep running and are recorded
+        ``unknown``. Either way the deployments stay desired ``ready``.
+
+        Returns the evidence of each completion canary that ran.
         """
         if not specs:
             return []
@@ -289,12 +295,18 @@ class OperationOrchestrator:
                 "update may have changed the runtime.",
             )
             evidence = self._verifier.prove_ready(operation_id, placements)
-        except Exception as error:
-            raise self._undo_restore(
-                operation_id, specs, started, _as_operation_error(error)
-            ) from None
-        for spec in specs:
-            self._save_deployment(operation_id, spec, desired="ready", observed="ready")
+            for spec in specs:
+                self._save_deployment(
+                    operation_id, spec, desired="ready", observed="ready"
+                )
+        except OperationError as error:
+            raise self._undo_restore(operation_id, specs, started, error) from None
+        except Exception:
+            for spec in specs:
+                self._save_deployment(
+                    operation_id, spec, desired="ready", observed="unknown"
+                )
+            raise
         return [
             {"deployment_id": deployment_id, **canary}
             for deployment_id, canary in evidence.items()
@@ -342,6 +354,13 @@ class OperationOrchestrator:
                 return self._load(operation_id, spec, progress)
             except Exception as error:
                 failure = _as_operation_error(error)
+                if progress.proven:
+                    self._save_deployment(
+                        operation_id, spec, desired="ready", observed="ready"
+                    )
+                    return self.journal.finish_with_error(
+                        operation_id, failure, needs_attention=True
+                    )
                 if progress.mutated:
                     return self._rollback_load(operation_id, spec, progress, failure)
                 return self.journal.finish_with_error(operation_id, failure)
@@ -399,16 +418,28 @@ class OperationOrchestrator:
             "retrying.",
         )
         evidence = self._verifier.prove_ready(operation_id, [(spec, canary)])
+        progress.proven = True
+        result: dict[str, Any] = {"expected_alias": spec.expected_alias}
+        if spec.deployment_id in evidence:
+            result["completion_canary"] = evidence[spec.deployment_id]
+        try:
+            return self._commit_load(operation_id, spec, result)
+        except Exception as error:
+            logger.warning(
+                "commit of a load failed, trying once more:\n%s",
+                redacted_traceback(error),
+            )
+            return self._commit_load(operation_id, spec, result)
 
+    def _commit_load(
+        self, operation_id: str, spec: DeploymentSpec, result: Mapping[str, Any]
+    ) -> OperationRecord:
         self.journal.advance(
             operation_id,
             phase=OperationPhase.COMMITTING,
             code="committing_deployment",
             message="Persisting ready deployment state.",
         )
-        result: dict[str, Any] = {"expected_alias": spec.expected_alias}
-        if spec.deployment_id in evidence:
-            result["completion_canary"] = evidence[spec.deployment_id]
         return self._commit_proven_state(
             operation_id,
             spec,
@@ -644,6 +675,7 @@ class OperationOrchestrator:
     ) -> OperationRecord:
         """Stop the partial new deployment and restore the replaced ones."""
         problems: list[str] = []
+        stopped = not progress.started
         try:
             self.journal.advance(
                 operation_id,
@@ -654,13 +686,19 @@ class OperationOrchestrator:
             self._stop_started_ranks(
                 operation_id, progress.started, problems, label="partial deployment"
             )
+            stopped = not problems
             for previous in progress.replaced:
                 self._restore_previous(operation_id, previous)
         except Exception as error:
             # Rollback must report any uncertainty, never hide it.
-            problems.append(str(error))
+            problems.append(_as_operation_error(error).message)
 
-        self._save_deployment(operation_id, spec, desired="stopped", observed="failed")
+        self._save_deployment(
+            operation_id,
+            spec,
+            desired="stopped",
+            observed="failed" if stopped else "unknown",
+        )
         evidence: dict[str, Any] = {}
         if isinstance(original_error, CompletionCanaryFailed):
             evidence["completion_canary"] = original_error.evidence

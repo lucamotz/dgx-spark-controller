@@ -295,7 +295,6 @@ class UnexpectedErrorTests(LifecycleTestCase):
             ("stopped", failing_call(self.journal, "acquire_locks", locked, number=2)),
             ("started", failing_call(self.journal, "acquire_locks", locked, number=3)),
             ("start", failing_call(self.transport, "start", KeyError("node-a"))),
-            ("commit", failing_call(self.journal, "finish", locked)),
         ):
             with (
                 self.subTest(point=point),
@@ -311,6 +310,84 @@ class UnexpectedErrorTests(LifecycleTestCase):
                 self.assertEqual(("ready", "ready"), self.journaled_states("old"))
                 self.assertEqual(("stopped", "failed"), self.journaled_states("new"))
                 self.assertIn("Traceback", logs.output[0])
+
+    def test_failed_commit_is_repeated_once(self) -> None:
+        locked = sqlite3.OperationalError("database is locked")
+        for method, number in (("save_deployment", 3), ("finish", 1)):
+            with (
+                self.subTest(method=method),
+                failing_call(self.journal, method, locked, number=number),
+                self.assertLogs("controller.orchestrator", "WARNING") as logs,
+            ):
+                operation = self.load(spec("new"))
+
+                self.assertEqual(OperationState.SUCCEEDED, operation.state)
+                self.assertEqual("new", self.transport.observe("node-a").deployment_id)
+                self.assertEqual(("ready", "ready"), self.journaled_states("new"))
+                self.assertEqual(("stopped", "stopped"), self.journaled_states("old"))
+                self.assertIn("Traceback", logs.output[0])
+                self.load_ready(spec("old"))
+
+    def test_proven_model_keeps_running_without_its_commit(self) -> None:
+        locked = sqlite3.OperationalError("database is locked")
+        with (
+            # The handover saves both deployments before the commit saves the new one.
+            failing_call(self.journal, "save_deployment", locked, number=3, times=2),
+            self.assertLogs("controller.orchestrator", "ERROR"),
+        ):
+            operation = self.load(spec("new"))
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("internal_error", operation.error_code)
+        self.assertEqual("new", self.transport.observe("node-a").deployment_id)
+        self.assertEqual(("ready", "ready"), self.journaled_states("new"))
+        self.assertEqual(("stopped", "stopped"), self.journaled_states("old"))
+
+    def test_reconciliation_completes_a_load_that_could_not_be_ended(self) -> None:
+        locked = sqlite3.OperationalError("database is locked")
+        with (
+            failing_call(self.journal, "finish", locked, times=4),
+            self.assertLogs("controller.orchestrator", "ERROR"),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            self.load(spec("new"))
+
+        [operation] = self.journal.list_operations(states=[OperationState.RUNNING])
+        self.assertEqual("new", self.transport.observe("node-a").deployment_id)
+        self.assertEqual((operation.id,), self.reconcile().completed_operations)
+
+    def test_partial_deployment_is_unknown_when_its_rollback_cannot_begin(
+        self,
+    ) -> None:
+        advance = self.journal.advance
+
+        def refuse_the_rollback(operation_id, **options):
+            if options["code"] == "rollback_started":
+                raise sqlite3.OperationalError("database is locked")
+            return advance(operation_id, **options)
+
+        self.transport.node("node-a").canary_completion_tokens = 0
+        with (
+            patch.object(self.journal, "advance", refuse_the_rollback),
+            self.assertLogs("controller.orchestrator", "ERROR"),
+        ):
+            operation = self.load(spec("new", canary=CANARY))
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("rollback_incomplete", operation.error_code)
+        self.assertEqual("new", self.transport.observe("node-a").deployment_id)
+        self.assertEqual(("stopped", "unknown"), self.journaled_states("new"))
+
+    def test_unexpected_error_in_the_rollback_is_logged_too(self) -> None:
+        with (
+            failing_call(self.transport, "start", KeyError("node-q"), times=2),
+            self.assertLogs("controller.orchestrator", "ERROR") as logs,
+        ):
+            operation = self.load(spec("new"))
+
+        self.assertEqual("rollback_incomplete", operation.error_code)
+        self.assertIn("in _start_ranks", logs.output[0])
+        self.assertIn("in _restore_previous", logs.output[1])
 
     def test_log_has_the_traceback_without_secrets(self) -> None:
         with (
