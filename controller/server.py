@@ -107,6 +107,22 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     server: ControllerHTTPServer
     protocol_version = "HTTP/1.1"
 
+    def parse_request(self) -> bool:
+        """Keep the connection only after a GET or HEAD without a body.
+
+        An answer may go out before the body was read in full, and what is left of
+        it must never be taken for the next request.
+        """
+        valid = super().parse_request()
+        if not (
+            valid
+            and self.command in {"GET", "HEAD"}
+            and "Content-Length" not in self.headers
+            and "Transfer-Encoding" not in self.headers
+        ):
+            self.close_connection = True
+        return valid
+
     def do_OPTIONS(self) -> None:
         self._error(
             ApplicationError(
@@ -618,6 +634,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
         self.send_header("Cache-Control", cache_control)
+        if self.close_connection:
+            self.send_header("Connection", "close")
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
