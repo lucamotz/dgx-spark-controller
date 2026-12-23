@@ -839,6 +839,16 @@ class QualityWatchTests(WatchdogTestCase):
 
         self.assertEqual(1, len(self.operations(QUALITY_REPORT)))
 
+    def test_an_uncounted_window_does_not_trip_a_lowered_window_count(self) -> None:
+        self.watch(replace(WATCH, consecutive_windows=3))
+        self.degrade()
+        self.app = self.application(replace(self.profile, quality_watch=WATCH))
+        self.window(0, 10)
+        self.assertEqual([], self.operations(QUALITY_REPORT))
+        self.window(20, 1_000)
+
+        self.assertEqual(3, len(self.latest(QUALITY_REPORT).request["windows"]))
+
     def test_a_restarted_server_starts_the_windows_over(self) -> None:
         for name, restart in (
             ("counters reset", {ACCEPTED: 0.0, DRAFTED: 0.0}),
