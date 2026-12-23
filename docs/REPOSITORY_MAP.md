@@ -39,7 +39,6 @@ controller/                 the installable package
 config/examples/            node examples and, in profiles/, one hand-reviewed profile
 packaging/macos/            build_app.sh, Info.plist and launcher templates
 packaging/linux/            install.sh, uninstall.sh, desktop entry and user unit templates
-requirements/               pinned test and lint requirements for CI
 tools/pre_commit/           repository-local pre-commit checks (SPDX headers)
 tests/unit/                 pure contracts and isolated adapters
 tests/integration/          fake-node engine and local HTTP API

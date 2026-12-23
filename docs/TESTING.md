@@ -12,8 +12,9 @@ uv pip install --python .venv/bin/python -e '.[dev]'
 .venv/bin/pre-commit install
 ```
 
-The `dev` extra installs pytest, pre-commit, mypy and ruff. The service itself
-needs only the standard library.
+The `dev` extra installs pytest and pre-commit, which installs the linters at
+the versions pinned in `.pre-commit-config.yaml`. The service itself needs only
+the standard library.
 
 ## Run the checks
 
@@ -104,7 +105,7 @@ Fake mode never becomes a live qualification; do not switch it to
 | Job | Runs |
 | --- | --- |
 | `pre-commit` | Python 3.14: all hooks on all files |
-| `test` | Ubuntu and macOS × Python 3.12, 3.13, 3.14: `pytest tests -q`, the UI static checks, `json.tool` on every file in `config/examples`, `bash -n` on the packaging scripts |
+| `test` | Ubuntu and macOS × Python 3.12, 3.13, 3.14: `pytest tests -q`, `bash -n` on the packaging scripts |
 | `frontend` | Node.js 22: every `tests/frontend/*_test.mjs` |
 | `package` | Python 3.14: builds the sdist and wheel, checks the wheel contains the UI and assets, installs it, and runs both entry points with `--help` |
 | `macos-app` | builds `build/DGXSparkController.app`, checks the plist, icon and executable, and verifies the ad-hoc signature |

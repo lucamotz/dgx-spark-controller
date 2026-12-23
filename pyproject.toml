@@ -30,8 +30,9 @@ classifiers = [
 desktop = ["pywebview>=5.0"]
 desktop-gtk = ["pywebview[gtk]>=5.0"]
 desktop-qt = ["pywebview[qt]>=5.0"]
-test = ["pytest>=8"]
-dev = ["pre-commit>=4", "pytest>=8", "mypy==1.20.2", "ruff==0.14.0"]
+test = ["pytest==9.2.0"]
+# The linters, with their versions, are in .pre-commit-config.yaml.
+dev = ["dgx-spark-controller[test]", "pre-commit==4.7.0"]
 
 [project.scripts]
 dgx-spark-controller = "controller.main:main"
