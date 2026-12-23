@@ -31,6 +31,7 @@ XDG values are ignored. Directories are created with mode `0700`.
 | `local-images.json` (optional, [local images](#local-images)) | config | you |
 | `ssh/id_ed25519` and `.pub` (optional controller key) | config | the setup wizard |
 | `controller.sqlite3` (operation journal) | data | the service |
+| `controller.lock` (empty; locked while a service uses the data directory) | data | the service |
 | `profiles/*.json` (generated profiles) | data | recipe prepare |
 | `recipes/r-*.json` (recipe drafts) | data | the Recipes page |
 | `update-settings.json` (update schedule and source) | data | the Updates page |

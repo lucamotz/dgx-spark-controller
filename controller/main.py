@@ -6,9 +6,12 @@
 from __future__ import annotations
 
 import argparse
+import fcntl
+import logging
 import os
 import signal
 import threading
+import time
 import webbrowser
 from collections.abc import Callable, Sequence
 from pathlib import Path
@@ -17,6 +20,11 @@ from typing import Any
 from controller.host import ServiceHost
 from controller.paths import resolve_app_paths
 from controller.server import create_server
+
+logger = logging.getLogger(__name__)
+
+# The launcher kills a service that has not ended after 10 seconds.
+LOCK_WAIT_SECONDS = 15.0
 
 
 def start_parent_watchdog(
@@ -52,6 +60,30 @@ def start_parent_watchdog(
     )
     thread.start()
     return thread
+
+
+def lock_data_folder(folder: Path) -> None:
+    """Refuse a second controller on the journal in ``folder``, on any port.
+
+    The kernel drops the lock when the process ends, even if it is killed. A
+    controller that is just ending gets some time, so that a restart works.
+    """
+    lock = os.open(folder / "controller.lock", os.O_RDWR | os.O_CREAT, 0o600)
+    deadline = time.monotonic() + LOCK_WAIT_SECONDS
+    while True:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                raise SystemExit(
+                    f"Another controller uses the data folder {folder}. Stop it, or "
+                    "set DGX_CONTROLLER_HOME to another folder for this one."
+                ) from None
+            time.sleep(0.2)
+        except OSError as error:
+            logger.warning("%s cannot be locked: %s", folder, error)
+            return
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -125,6 +157,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.open_browser:
         webbrowser.open(f"http://{args.host}:{server.server_address[1]}/")
     try:
+        lock_data_folder(paths.data_dir)
         host = ServiceHost(
             paths=paths,
             mode=args.mode,

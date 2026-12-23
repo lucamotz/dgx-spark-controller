@@ -30,6 +30,7 @@ of what they print.
 | --- | --- | --- |
 | `409 setup_required` | no `nodes.json`, or it failed validation | run Setup; if `setup.config_error` is set, fix the file it names; the next request loads it |
 | Setup is empty after an update | the launcher runs with a relative `DGX_CONTROLLER_HOME` | [use the old directory's absolute path](#setup-is-empty-after-an-update) |
+| "Another controller uses the data folder" at the start | a service with the same data directory runs on another port, for example the Linux user service | use that one, stop it, or set another `DGX_CONTROLLER_HOME` |
 | `reload_pending` stays true | an operation other than a recipe's is still running, or the configuration could not be loaded (`setup.config_error` says why) | wait; the reload happens when the operation finishes, and a failed one is tried again with every request |
 | `scan_target_not_private`, `scan_target_too_large` | target outside the private ranges or larger than a /22 | enter the node's /24, or add the host by address |
 | scan finds nothing | different subnet, SSH not listening, a firewall, or a VPN interface | add the host by address or name; check `ssh <user>@<host>` from a terminal |
