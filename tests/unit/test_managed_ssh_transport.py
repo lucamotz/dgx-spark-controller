@@ -1185,11 +1185,31 @@ esac"""
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_a_docker_that_hangs_is_not_asked_again(self) -> None:
-        calls: list[str] = []
+        for name, stub, expected in (
+            ("ps", "exit 124", 1),
+            ("inspect", _docker_stub(inspect="exit 124"), 2),
+        ):
+            with self.subTest(name):
+                calls: list[str] = []
+                _observe_stubbed_node({"docker": stub}, recipes=(), calls=calls)
+                self.assertEqual(
+                    expected, sum(call.startswith("docker") for call in calls)
+                )
 
-        _observe_stubbed_node({"docker": "exit 124"}, recipes=(), calls=calls)
-
-        self.assertEqual(1, sum(call.startswith("docker") for call in calls))
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_docker_that_fails_in_one_of_the_two_probes_is_no_answer(self) -> None:
+        for probe, call, status in (
+            ("node", 1, 1),
+            ("container", 2, 1),
+            ("container", 2, 124),
+        ):
+            with self.subTest(probe, status=status):
+                # The log counts the calls; this one is already in it.
+                stub = (
+                    f'[ "$(grep -c ^docker "$HOME/log")" != {call} ] || exit {status}'
+                )
+                observed = _observe_stubbed_node({"docker": stub})
+                self.assertEqual("docker did not answer on the node", observed.message)
 
     def test_failed_cluster_probe_cannot_report_idle(self) -> None:
         idle = _idle_observation(health=0, alias="")
