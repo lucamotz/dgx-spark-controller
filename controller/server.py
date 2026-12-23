@@ -143,14 +143,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             self._error(error)
         except (DiscoveryError, RecipeError, CatalogError) as error:
             self._error(self._service_error(error))
-        except (UnicodeDecodeError, json.JSONDecodeError):
-            self._error(
-                ApplicationError(
-                    "invalid_json",
-                    "The request body must be valid UTF-8 JSON.",
-                    "Send a JSON object using application/json.",
-                )
-            )
         except (BrokenPipeError, ConnectionResetError):
             return
         except Exception:
@@ -512,7 +504,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             )
 
     def _read_json(self, content_length: int) -> Any:
-        return json.loads(self.rfile.read(content_length).decode("utf-8"))
+        body = self.rfile.read(content_length)
+        try:
+            return json.loads(body.decode("utf-8"))
+        except (ValueError, RecursionError) as error:
+            raise ApplicationError(
+                "invalid_json",
+                "The request body must be valid UTF-8 JSON.",
+                "Send a JSON object using application/json.",
+            ) from error
 
     def _content_length(self, *, required: bool = True) -> int:
         raw = self.headers.get("Content-Length")
@@ -571,14 +571,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 "The operation limit must be a positive integer.",
                 "Use a limit between 1 and 100.",
             )
-        value = int(raw)
-        if not 1 <= value <= 100:
+        # Python refuses to convert a number of more than 4300 digits.
+        if len(raw) > 10 or not 1 <= int(raw) <= 100:
             raise ApplicationError(
                 "invalid_limit",
                 "The operation limit must be between 1 and 100.",
                 "Use a bounded operation limit.",
             )
-        return value
+        return int(raw)
 
     def _json(self, status: HTTPStatus, value: Mapping[str, Any]) -> None:
         text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
