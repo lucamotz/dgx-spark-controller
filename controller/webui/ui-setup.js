@@ -289,15 +289,7 @@ function updateField(field) {
   if (name === "port") Object.assign(entry, unknownServer());
   else Object.assign(entry, { identity: null, error: null });
   if (name === "user") entry.modelRoot = ""; // Suggested from the home directory of the user.
-  if (learned) redrawAround(field);
-}
-
-// The field being typed in keeps its element, so the redraw does not interrupt the operator.
-function redrawAround(field) {
-  const { nodeField, host } = field.dataset;
-  render();
-  root.querySelector(`[data-node-field="${nodeField}"][data-host="${CSS.escape(host)}"]`).replaceWith(field);
-  field.focus();
+  if (learned) render();
 }
 
 // A command or public key with a button that copies it.
