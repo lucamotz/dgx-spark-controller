@@ -15,7 +15,9 @@ multi-user access.
   non-loopback bind address, sends no CORS headers, rejects `OPTIONS`, and
   serves a restrictive same-origin Content Security Policy. Every `/api/v1/`
   request must name `localhost` or a loopback address in its `Host` header
-  (`403 invalid_host_header`), which defeats DNS rebinding. Update mutations require a JSON body sent as
+  (`403 invalid_host_header`), which defeats DNS rebinding. A browser may
+  send changes only from the controller's own page
+  (`403 cross_origin_request`). Update mutations require a JSON body sent as
   `application/json`, which another site cannot send without a preflight the
   service rejects. There is no authentication, so do not forward the port to
   other machines; for a headless host, use an SSH tunnel (see

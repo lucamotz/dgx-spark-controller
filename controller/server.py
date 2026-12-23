@@ -166,6 +166,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     status=404,
                 )
             self._require_loopback_host()
+            self._require_own_page()
             payload, status = self._api(
                 path, parse_qs(split.query, keep_blank_values=True)
             )
@@ -212,11 +213,10 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         match route:
             # Recipe operations are cancelled by the recipe service, which runs
             # with or without a lifecycle application.
-            case ("POST", "operations", operation_id, "cancel") if (
-                host.recipes.cancel_operation(operation_id)
-            ):
+            case ("POST", "operations", operation_id, "cancel"):
                 self._require_empty_body()
-                return _accepted({"id": operation_id, "cancel_requested": True})
+                if host.recipes.cancel_operation(operation_id):
+                    return _accepted({"id": operation_id, "cancel_requested": True})
         app = host.app
         if app is None:
             if route == ("GET", "bootstrap"):
@@ -280,7 +280,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     )
                 )
             case ("POST", "operations", operation_id, "cancel"):
-                self._require_empty_body()
+                # ``_api`` already read the body.
                 return _accepted(
                     app.cancel_operation(
                         operation_id, idempotency_key=self._idempotency_key()
@@ -337,6 +337,24 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 "invalid_host_header",
                 "The API answers only requests addressed to a loopback name.",
                 "Open the controller at 127.0.0.1 or localhost.",
+                status=403,
+            )
+
+    def _require_own_page(self) -> None:
+        """Refuse a change that a page of another origin sends.
+
+        Browsers name the origin; other clients send neither header.
+        """
+        if self.command in {"GET", "HEAD"}:
+            return
+        own_origin = f"http://{self.headers['Host']}"
+        if self.headers.get("Origin", own_origin) != own_origin or self.headers.get(
+            "Sec-Fetch-Site", "none"
+        ) not in {"same-origin", "none"}:
+            raise ApplicationError(
+                "cross_origin_request",
+                "The API accepts changes only from the controller's own page.",
+                "Open the controller's page and repeat the action there.",
                 status=403,
             )
 

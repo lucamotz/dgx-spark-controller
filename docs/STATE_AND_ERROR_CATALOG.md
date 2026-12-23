@@ -228,8 +228,8 @@ report owns the deployment. `POST /api/v1/watchdog` answers
 `invalid_log_cursor`, `operation_not_cancellable`,
 `controller_loading` (a change while the controller contacts the nodes),
 `controller_shutting_down`, `invalid_host_header` (a non-loopback `Host`
-header), `internal_error` and
-`static_asset_missing`. HTTP status mapping is in [API.md](API.md#errors).
+header), `cross_origin_request` (a change sent by another page),
+`internal_error` and `static_asset_missing`. HTTP status mapping is in [API.md](API.md#errors).
 A lifecycle operation that is queued or created while the controller shuts
 down is cancelled with event `queued_operation_interrupted`.
 
