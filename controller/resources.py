@@ -28,7 +28,7 @@ from controller.operations import (
 from controller.transport.base import NodeObservation, UnitState
 
 PUBLIC_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
-_ABSOLUTE_PATH_RE = re.compile(r"(?<![\w])/(?=[^\s'\"`]*[A-Za-z])[^\s'\"`]+")
+_ABSOLUTE_PATH_RE = re.compile(r"(?<!\w)/[^\s'\"`]+")
 # Also ``HF_TOKEN=...``, ``SECRET_ACCESS_KEY=...``, a quoted
 # ``'api_key': '...'`` and ``Bearer`` or ``Basic`` credentials.
 _SENSITIVE_VALUE_RE = re.compile(
@@ -126,11 +126,19 @@ def safe_text(
     if _COMMAND_LINE_RE.search(text):
         return _REDACTED_COMMAND
     text = redact_secrets(text)
-    text = _ABSOLUTE_PATH_RE.sub("[redacted path]", text)
+    text = _ABSOLUTE_PATH_RE.sub(_redacted_path, text)
     # Remote output can contain shell fragments without starting with a command.
     if " --" in text or ";" in text or "$(" in text:
         return _REDACTED_COMMAND
     return text[:1_000]
+
+
+def _redacted_path(match: re.Match[str]) -> str:
+    """Hide a path; text such as ``/ 2`` or ``//`` has no letter and stays.
+
+    A lookahead for the letter in the pattern would take quadratic time.
+    """
+    return "[redacted path]" if re.search("[A-Za-z]", match[0]) else match[0]
 
 
 def redact_secrets(text: str) -> str:

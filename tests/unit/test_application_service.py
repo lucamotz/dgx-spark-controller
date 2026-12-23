@@ -8,6 +8,7 @@ from __future__ import annotations
 import itertools
 import tempfile
 import threading
+import time
 import unittest
 from collections.abc import Callable
 from dataclasses import replace
@@ -388,6 +389,11 @@ class ControllerApplicationTests(unittest.TestCase):
         resource = self.app.get_operation(claimed.id)
         self.assertEqual(started_event.created_at, resource["started_at"])
         self.assertNotEqual(resource["started_at"], resource["updated_at"])
+
+    def test_a_long_run_of_slashes_is_redacted_in_linear_time(self) -> None:
+        started = time.monotonic()
+        self.assertEqual("/" * 1_000, safe_text("/" * 40_000))
+        self.assertLess(time.monotonic() - started, 5)
 
     def test_log_and_error_text_are_redacted_before_browser_serialization(self) -> None:
         self.assertEqual(
