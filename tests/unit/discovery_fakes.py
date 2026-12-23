@@ -6,11 +6,13 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import unittest
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
 from typing import Any
 
+from controller.discovery.commands import Runner
 from controller.discovery.network import DiscoveryError
 
 ED25519 = "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
@@ -37,6 +39,19 @@ class FakeRunner:
         if isinstance(answer, int):
             return subprocess.CompletedProcess(argv, answer, "", "remote text")
         return subprocess.CompletedProcess(argv, 0, answer, "remote text")
+
+
+def printing_runner(stdout: bytes, stderr: bytes = b"") -> Runner:
+    """Return a runner whose child process really prints these bytes."""
+    script = (
+        f"import sys; sys.stdout.buffer.write({stdout!r}); "
+        f"sys.stderr.buffer.write({stderr!r})"
+    )
+
+    def run(_argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+        return subprocess.run([sys.executable, "-c", script], **kwargs)
+
+    return run
 
 
 @contextmanager

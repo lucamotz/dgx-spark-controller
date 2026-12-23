@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from discovery_fakes import FakeRunner
+from discovery_fakes import FakeRunner, printing_runner
 from harness import install_stubs
 
 from controller.discovery.identify import (
@@ -114,6 +114,15 @@ class ProbeCommandTests(unittest.TestCase):
         self.assertIn("BatchMode=yes", argv)
         self.assertIn("StrictHostKeyChecking=yes", argv)
         self.assertEqual(["--", TARGET.host, "bash -s"], argv[-3:])
+
+    def test_probe_accepts_a_login_banner_that_is_not_utf8(self) -> None:
+        banner = "Nur für Befugte\n".encode("latin-1")
+        identity = probe_identity(
+            TARGET,
+            known_hosts_options=(),
+            runner=printing_runner(probe_output().encode(), banner),
+        )
+        self.assertTrue(identity.ok and identity.is_dgx_spark)
 
     def test_ssh_failures_have_stable_codes(self) -> None:
         for answer, code in (

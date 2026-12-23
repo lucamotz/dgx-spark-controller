@@ -18,7 +18,12 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from discovery_fakes import ED25519, FakeRunner, assert_discovery_error
+from discovery_fakes import (
+    ED25519,
+    FakeRunner,
+    assert_discovery_error,
+    printing_runner,
+)
 
 from controller.discovery.hostkeys import (
     HostKey,
@@ -233,6 +238,11 @@ class KeyscanTests(unittest.TestCase):
         self.assertEqual(kwargs["timeout"], 25)
         self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
 
+    def test_scan_accepts_a_banner_that_is_not_utf8(self) -> None:
+        output = f"# spark:22 SSH-2.0-Gerät\nspark ssh-ed25519 {ED25519}\n"
+        keys = scan_host_keys("spark", runner=printing_runner(output.encode("latin-1")))
+        self.assertEqual([ED25519_FP], [key.fingerprint_sha256 for key in keys])
+
     def test_scan_host_keys_failures(self) -> None:
         for answer in (
             FileNotFoundError("ssh-keyscan"),
@@ -342,6 +352,27 @@ class UserKnownHostsTests(unittest.TestCase):
                     ),
                     expected,
                 )
+
+    def test_lookup_accepts_a_comment_but_no_key_that_is_not_utf8(self) -> None:
+        """No undecodable byte can turn a damaged line into a recorded key."""
+        output = (
+            f"spark ssh-ed25519 {ED25519} Büro\n"
+            f"@revoked spark ssh-rsa {RSA} Büro\n"
+            f"spark ecdsa-sha2-nistp256 ü{ECDSA}\n"
+            f"spark ecdsa-sha2-nistp256ü {ECDSA}\n"
+            f"# \x85spark ecdsa-sha2-nistp256 {ECDSA}\n"
+        )
+        self.assertEqual(
+            user_known_host_keys(
+                "spark",
+                known_hosts_path=self.path,
+                runner=printing_runner(output.encode("latin-1")),
+            ),
+            [
+                KnownHostEntry("ssh-ed25519", ED25519_FP),
+                KnownHostEntry("ssh-rsa", RSA_FP, revoked=True),
+            ],
+        )
 
     def test_status(self) -> None:
         """Each scanned key is compared with recorded keys of the same type."""

@@ -26,10 +26,14 @@ def run_captured(
     A non-zero exit never raises, so each caller maps it to its own safe error.
     Without ``input`` stdin is ``DEVNULL``: a tool that would prompt (for example
     ``ssh-keygen`` before an overwrite) reads EOF instead of waiting on a terminal.
+
+    A banner or a ``known_hosts`` comment can hold any bytes. What is not UTF-8
+    becomes U+FFFD, which is valid in JSON but never part of a key or a line break.
     """
     options: dict[str, Any] = {
         "capture_output": True,
-        "text": True,
+        "encoding": "utf-8",
+        "errors": "replace",
         "timeout": timeout,
         "check": False,
     }
