@@ -31,32 +31,23 @@ from recipe_fakes import (
     LOCAL_IMAGE,
     PATCH,
     SIX_NODES,
-    run_template,
-    stub_bin,
+    RecipeServiceTestCase,
+    recipe_error,
+    start_rank,
     write_local_image,
 )
 
 from controller.catalog.http import CatalogError
 from controller.config import parse_profile_document
-from controller.domain import ModelProfile
 from controller.operations import OperationState
-from controller.persistence import OperationJournal
-from controller.recipes.nodeops import FakeRecipeNodeOps
-from controller.recipes.render import environment_text
-from controller.recipes.service import RecipeService
-from controller.recipes.spec import RecipeError
-from controller.recipes.store import RecipeStore
 from controller.transport.vllm_identity import command_has_exact_tokens
 
 
 class LocalImageCatalogTests(unittest.TestCase):
     def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory()
-        self.home = Path(self.directory.name) / "home"
+        self.directory = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.home = self.directory / "home"
         self.context = self.home / "deploy" / "deepseek-v4.1-flash"
-
-    def tearDown(self) -> None:
-        self.directory.cleanup()
 
     def test_only_the_pinned_files_are_packed_deterministically(self) -> None:
         catalog = write_local_image(self.home)
@@ -75,7 +66,7 @@ class LocalImageCatalogTests(unittest.TestCase):
             self.assertEqual(sorted([DOCKERFILE, PATCH]), archive.getnames())
 
     def test_entries_that_cannot_be_verified_are_refused(self) -> None:
-        outside = Path(self.directory.name) / "outside"
+        outside = self.directory / "outside"
 
         def move_outside(path: Path) -> None:
             path.rename(outside)
@@ -140,18 +131,16 @@ class LocalImageCatalogTests(unittest.TestCase):
                 outside.unlink(missing_ok=True)
                 catalog = write_local_image(self.home)
                 change()
-                with self.assertRaises(RecipeError) as raised:
+                with recipe_error(self, code):
                     catalog.runtime(image_id)
-                self.assertEqual(code, raised.exception.code)
 
     def test_a_draft_cannot_build_an_entry_that_changed_after_it_was_saved(
         self,
     ) -> None:
         runtime = write_local_image(self.home).runtime(LOCAL_IMAGE)
         catalog = write_local_image(self.home, features=[])
-        with self.assertRaises(RecipeError) as raised:
+        with recipe_error(self, "local_image_changed"):
             catalog.build(runtime)
-        self.assertEqual("local_image_changed", raised.exception.code)
 
 
 DEEPSEEK_DRAFT = {
@@ -172,96 +161,27 @@ DEEPSEEK_DRAFT = {
 
 
 @unittest.skipUnless(shutil.which("bash"), "bash is required")
-class DeepSeekEngramRecipeTests(unittest.TestCase):
+class DeepSeekEngramRecipeTests(RecipeServiceTestCase):
     """DeepSeek V4.1 Flash on six Sparks: one expert-parallel rank per node, and
     Engram tables read from each node's NVMe through an operator-pinned image."""
 
+    MODEL_DIR = f"deepseek-ai--DeepSeek-V4.1-Flash-{DEEPSEEK_REVISION[:8]}"
+    nodes = SIX_NODES
+
     def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.directory.name)
-        self.journal = OperationJournal()
-        self.ops = FakeRecipeNodeOps(list(SIX_NODES))
-        self.catalog = write_local_image(self.root / "home")
-        self.service = RecipeService(
-            store=RecipeStore(self.root / "recipes"),
-            journal=self.journal,
-            catalog=deepseek_catalog(),
-            nodes_provider=lambda: SIX_NODES,
-            node_ops_provider=lambda: self.ops,
-            generated_profiles_dir=self.root / "profiles",
-            local_images=self.catalog,
-            poll_interval_seconds=0,
-            progress_interval_seconds=0,
+        super().setUp()
+        self.local_images = write_local_image(self.root / "home")
+        self.service = self._service(
+            catalog=deepseek_catalog(), local_images=self.local_images
         )
 
-    def tearDown(self) -> None:
-        self.service.close(wait=True)
-        self.journal.close()
-        self.directory.cleanup()
-
-    def _prepared_profile(self) -> ModelProfile:
-        draft = self.service.create_draft(DEEPSEEK_DRAFT)
-        operation = self.service.submit_prepare(
-            draft["draft_id"], idempotency_key="prepare-deepseek"
-        )
-
-        def finished() -> Any:
-            record = self.journal.get_operation(operation.id)
-            return record if record.state.terminal else None
-
-        record = wait_until(self, finished, message="prepare did not finish")
-        events = [event.message for event in self.journal.events(operation.id)]
-        self.assertEqual(OperationState.SUCCEEDED, record.state, events)
-        profile_id = self.service.get_draft(draft["draft_id"])["profile_id"]
-        path = self.root / "profiles" / f"{profile_id}.json"
-        return parse_profile_document(json.loads(path.read_text()))
-
-    def _launch(self, profile: ModelProfile, node_id: str) -> list[str]:
-        """Run the installed start.sh for one rank; return its docker run argv."""
-        model_dir = (
-            self.root
-            / "models"
-            / f"deepseek-ai--DeepSeek-V4.1-Flash-{DEEPSEEK_REVISION[:8]}"
-        )
-        model_dir.mkdir(parents=True, exist_ok=True)
-        (model_dir / "config.json").write_text("{}")
-        bin_dir = stub_bin(
-            self.root,
-            "docker",
-            'case "$1" in\n'
-            "  container) exit 1 ;;\n"
-            '  image) echo "$STUB_IMAGE_ID" ;;\n'
-            '  run) printf "%s\\n" "$@" > "$DOCKER_LOG" ;;\n'
-            "esac\n",
-        )
-        stub_bin(
-            self.root,
-            "ip",
-            "for index in 1 2 3 4 5 6; do\n"
-            '  echo "$((index + 2)): enp1s0f0np0    inet 198.51.100.$index/24"\n'
-            "done\n",
-        )
-        environment = {
-            **profile.runner.required_environment,
-            **profile.runner.node_environment[node_id],
-            "MODEL_ROOT": str(self.root / "models"),
-        }
-        env_file = self.root / "recipe.env"
-        env_file.write_text(environment_text(environment))
-        log = self.root / "docker.log"
-        result = run_template(
-            self.root,
-            "start.sh",
-            bin_dir,
-            ENV_FILE=str(env_file),
-            DOCKER_LOG=str(log),
-            STUB_IMAGE_ID=environment["VLLM_HEAD_IMAGE_ID"],
-        )
-        self.assertEqual(0, result.returncode, result.stderr)
-        return log.read_text().splitlines()
+    def _create(self, **changes: Any) -> dict[str, Any]:
+        return self.service.create_draft({**DEEPSEEK_DRAFT, **changes})
 
     def test_six_sparks_serve_one_expert_rank_each_with_engram_on_nvme(self) -> None:
-        profile = self._prepared_profile()
+        _draft_id, profile_id = self._prepared()
+        path = self.profiles_dir / f"{profile_id}.json"
+        profile = parse_profile_document(json.loads(path.read_text()))
         image = profile.runner.image_digest
         self.assertTrue(
             image.startswith(f"dgx-spark-controller/vllm-local:{LOCAL_IMAGE}-")
@@ -272,9 +192,8 @@ class DeepSeekEngramRecipeTests(unittest.TestCase):
             [("spark-1", f"spark-{index}", image) for index in range(2, 7)],
             self.ops.copies,
         )
-        model_dir = f"deepseek-ai--DeepSeek-V4.1-Flash-{DEEPSEEK_REVISION[:8]}"
         vllm = [
-            "/usr/local/bin/vllm", "serve", f"/models/{model_dir}",
+            "/usr/local/bin/vllm", "serve", f"/models/{self.MODEL_DIR}",
             "--served-model-name", "deepseek-v4.1-flash",
             "--host", "0.0.0.0", "--port", "8000",
             "--tensor-parallel-size", "1",
@@ -301,7 +220,12 @@ class DeepSeekEngramRecipeTests(unittest.TestCase):
             ("spark-4", [*vllm, "--data-parallel-start-rank", "3", "--headless"]),
         ):
             with self.subTest(node_id):
-                argv = self._launch(profile, node_id)
+                environment = {
+                    **profile.runner.required_environment,
+                    **profile.runner.node_environment[node_id],
+                }
+                result, argv = start_rank(self.root, environment, self.MODEL_DIR)
+                self.assertEqual(0, result.returncode, result.stderr)
                 command = argv[argv.index(image) + 1 :]
                 self.assertEqual(expected, command)
                 self.assertTrue(
@@ -377,18 +301,15 @@ class DeepSeekEngramRecipeTests(unittest.TestCase):
             ({"local_image": "missing"}, "local_image_unknown"),
             ({"release_tag": "v0.35.0"}, "invalid_request"),
         ):
-            with self.subTest(change=change), self.assertRaises(RecipeError) as raised:
-                self.service.create_draft({**DEEPSEEK_DRAFT, **change})
-            self.assertEqual(code, raised.exception.code)
+            with self.subTest(change=change), recipe_error(self, code):
+                self._create(**change)
         # A CUDA build alone must not swap the local image for its release.
-        draft_id = self.service.create_draft(DEEPSEEK_DRAFT)["draft_id"]
-        with self.assertRaises(RecipeError) as raised:
+        draft_id = self._create()["draft_id"]
+        with recipe_error(self, "invalid_request"):
             self.service.update_draft(draft_id, {"cuda_variant": "cu129"})
-        self.assertEqual("invalid_request", raised.exception.code)
 
     def test_every_rank_must_end_up_with_the_heads_image_content(self) -> None:
-        draft = self.service.create_draft(DEEPSEEK_DRAFT)
-        image = self.catalog.runtime(LOCAL_IMAGE).image
+        image = self.local_images.runtime(LOCAL_IMAGE).image
         self.ops.images.add(("spark-2", image))
         fake_content = self.ops.image_content
 
@@ -398,57 +319,33 @@ class DeepSeekEngramRecipeTests(unittest.TestCase):
             return "sha256:" + "f" * 64 if value and node_id == "spark-3" else value
 
         self.ops.image_content = image_content  # type: ignore[method-assign]
-        operation = self.service.submit_prepare(
-            draft["draft_id"], idempotency_key="prepare-mismatch"
-        )
-        record = wait_until(
-            self,
-            lambda: (
-                self.journal.get_operation(operation.id)
-                if self.journal.get_operation(operation.id).state.terminal
-                else None
-            ),
-        )
-        self.assertEqual(OperationState.FAILED, record.state)
-        self.assertEqual("prepare_mismatch", record.error_code)
+        _draft_id, operation_id = self._submit_prepare()
+        self.assertEqual(OperationState.FAILED, self._wait(operation_id))
+        self.assertEqual("prepare_mismatch", self._error_code(operation_id))
         self.assertEqual([("spark-1", "spark-3", image)], self.ops.copies)
 
     def test_cancel_stops_the_copy_in_flight_and_copies_no_further(self) -> None:
-        draft = self.service.create_draft(DEEPSEEK_DRAFT)
         fake_copy = self.ops.copy_image
-        operation_ids: list[str] = []
 
         def copy_until_cancelled(
             source: str, target: str, image: str, stop: Callable[[], bool]
         ) -> Any:
-            self.service.cancel_operation(operation_ids[0])
+            (operation_id,) = self.service.live_operation_ids()
+            self.service.cancel_operation(operation_id)
             wait_until(self, stop, message="the copy was not told to stop")
             return fake_copy(source, target, image, stop)
 
         self.ops.copy_image = copy_until_cancelled  # type: ignore[method-assign]
-        operation_ids.append(
-            self.service.submit_prepare(
-                draft["draft_id"], idempotency_key="prepare-cancel"
-            ).id
-        )
-        record = wait_until(
-            self,
-            lambda: (
-                self.journal.get_operation(operation_ids[0])
-                if self.journal.get_operation(operation_ids[0]).state.terminal
-                else None
-            ),
-        )
-        self.assertEqual(OperationState.CANCELLED, record.state)
+        _draft_id, operation_id = self._submit_prepare()
+        self.assertEqual(OperationState.CANCELLED, self._wait(operation_id))
         self.assertEqual(1, len(self.ops.copies))
 
     def test_prepare_refuses_pinned_files_that_changed_since_save(self) -> None:
-        draft = self.service.create_draft(DEEPSEEK_DRAFT)
+        draft_id = self._create()["draft_id"]
         context = self.root / "home" / "deploy" / "deepseek-v4.1-flash"
         (context / PATCH).write_bytes(b"edited after review")
-        with self.assertRaises(RecipeError) as raised:
-            self.service.submit_prepare(draft["draft_id"], idempotency_key="prepare")
-        self.assertEqual("local_image_changed", raised.exception.code)
+        with recipe_error(self, "local_image_changed"):
+            self.service.submit_prepare(draft_id, idempotency_key="prepare")
         self.assertEqual([], self.ops.builds)
 
 

@@ -8,7 +8,7 @@ from __future__ import annotations
 import unittest
 
 from catalog_fakes import QWEN_LINK
-from recipe_fakes import RecipeServiceTestCase
+from recipe_fakes import RecipeServiceTestCase, recipe_error
 
 from controller.operations import OperationAction, OperationState
 from controller.recipes.spec import RecipeError
@@ -42,9 +42,8 @@ class RecipeServiceTests(RecipeServiceTestCase):
             request={"kind": "reconcile"},
             node_ids=("spark-a",),
         )
-        with self.assertRaises(RecipeError) as raised:
+        with recipe_error(self, "idempotency_conflict"):
             self.service.submit_prepare(draft["draft_id"], idempotency_key="shared-key")
-        self.assertEqual("idempotency_conflict", raised.exception.code)
 
     def test_reconciliation_leaves_recipe_operations_to_the_recipe_service(
         self,
@@ -68,22 +67,15 @@ class RecipeServiceTests(RecipeServiceTestCase):
         draft = self._create()
         self.service.delete_draft(draft["draft_id"])
         draft_id, _profile_id = self._prepared()
-        with self.assertRaises(RecipeError) as raised:
+        with recipe_error(self, "recipe_prepared"):
             self.service.delete_draft(draft_id)
-        self.assertEqual("recipe_prepared", raised.exception.code)
         self.assertEqual([], self.ops.removals)
 
     def test_unknown_request_fields_and_unconfigured_nodes_are_rejected(self) -> None:
         with self.assertRaises(RecipeError):
             self._create(command="vllm serve x")
         with self.assertRaises(RecipeError):
-            self.service.create_draft(
-                {
-                    "model_link": QWEN_LINK,
-                    "release_tag": "v0.31.0",
-                    "node_ids": ["ghost"],
-                }
-            )
+            self._create(node_ids=["ghost"])
 
 
 if __name__ == "__main__":

@@ -20,9 +20,9 @@ from controller.operations import bounded_node_progress
 from controller.recipes.nodeops import (
     SSHRecipeNodeOps,
     parse_linger,
-    parse_removal,
     parse_status,
 )
+from controller.recipes.removal_scripts import parse_removal
 
 
 class PrepareStatusTests(unittest.TestCase):
@@ -121,8 +121,7 @@ class RemovalScriptContractTests(unittest.TestCase):
     IMAGE = f"vllm/vllm-openai@{DIGEST}"
 
     def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory()
-        self.root = Path(self.directory.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.home = self.root / "home"
         self.recipes = self.home / ".local/share/dgx-spark-controller/recipes"
         self.models = self.root / "models"
@@ -154,9 +153,6 @@ class RemovalScriptContractTests(unittest.TestCase):
             "HOME": str(self.home),
             "DOCKER_LOG": str(self.log),
         }
-
-    def tearDown(self) -> None:
-        self.directory.cleanup()
 
     def ops(self, **environment: str) -> tuple[SSHRecipeNodeOps, BashExecutor]:
         executor = BashExecutor({**self.environment, **environment})

@@ -9,15 +9,15 @@ import json
 import unittest
 from unittest.mock import patch
 
+from harness import wait_until
 from recipe_fakes import NODES, RecipeServiceTestCase
 
 from controller.operations import OperationAction, OperationState, latest_node_progress
 from controller.recipes.render import template_bytes
-from controller.recipes.service import RecipeService
 
 
 class RecipePrepareTests(RecipeServiceTestCase):
-    def _interrupted_prepare(self) -> tuple[str, str, RecipeService]:
+    def _interrupted_prepare(self) -> tuple[str, str]:
         """Start a slow prepare, then stop the controller while it downloads."""
         first = self._slow_service()
         draft_id, operation_id = self._submit_prepare(first)
@@ -28,7 +28,7 @@ class RecipePrepareTests(RecipeServiceTestCase):
         )
         # Leaving the controller must not stop the download on the nodes.
         self.assertEqual([], self.ops.stopped)
-        return operation_id, draft_id, first
+        return operation_id, draft_id
 
     def test_link_to_prepared_profile(self) -> None:
         draft = self._create()
@@ -73,11 +73,10 @@ class RecipePrepareTests(RecipeServiceTestCase):
     def test_preparing_recipe_exposes_progress_by_node(self) -> None:
         service = self._slow_service()
         draft_id, operation_id = self._submit_prepare(service)
-        resource = self._wait_until(
-            lambda: (item := service.get_draft(draft_id)).get("progress_by_node")
-            and item
+        progress = wait_until(
+            self, lambda: service.get_draft(draft_id).get("progress_by_node")
         )
-        self.assertEqual({"spark-a", "spark-b"}, set(resource["progress_by_node"]))
+        self.assertEqual({"spark-a", "spark-b"}, set(progress))
         self.assertTrue(service.cancel_operation(operation_id))
         self.assertEqual(OperationState.CANCELLED, self._wait(operation_id))
         self.assertNotIn("progress_by_node", service.get_draft(draft_id))
@@ -120,24 +119,24 @@ class RecipePrepareTests(RecipeServiceTestCase):
         draft_id, operation_id = self._submit_prepare(service)
         self.assertEqual(OperationState.SUCCEEDED, self._wait(operation_id))
         profile_id = service.get_draft(draft_id)["profile_id"]
-        self._wait_until(lambda: not service.live_operation_ids())
+        wait_until(self, lambda: not service.live_operation_ids())
         self.assertIn(("spark-a", self._working_directory(profile_id)), self.ops.files)
         self.assertEqual([], self.ops.removals)
 
     def test_prepare_never_reuses_a_registered_profile_id(self) -> None:
         self.profiles_dir.mkdir(parents=True, exist_ok=True)
         (self.profiles_dir / "g-qwen3-8b-aaaaaa.json").write_text("{}\n")
-        draft = self._create()
+        draft_id = self._create()["draft_id"]
         with patch(
             "controller.recipes.prepare.secrets.token_hex",
             side_effect=["aaaaaa0000", "bbbbbb0000"],
         ):
             operation = self.service.submit_prepare(
-                draft["draft_id"], idempotency_key="prepare-unique"
+                draft_id, idempotency_key="prepare-unique"
             )
             self.assertEqual(OperationState.SUCCEEDED, self._wait(operation.id))
         self.assertEqual(
-            "g-qwen3-8b-bbbbbb", self.service.get_draft(draft["draft_id"])["profile_id"]
+            "g-qwen3-8b-bbbbbb", self.service.get_draft(draft_id)["profile_id"]
         )
 
     def test_prepare_requires_lingering_before_any_node_change(self) -> None:
@@ -173,7 +172,7 @@ class RecipePrepareTests(RecipeServiceTestCase):
         self.assertEqual({}, self.ops.files)
 
     def test_restart_reattaches_to_a_running_prepare(self) -> None:
-        operation_id, draft_id, _first = self._interrupted_prepare()
+        operation_id, draft_id = self._interrupted_prepare()
         second = self._service()
         second.recover_interrupted()
         self.assertEqual(OperationState.SUCCEEDED, self._wait(operation_id))
@@ -185,20 +184,19 @@ class RecipePrepareTests(RecipeServiceTestCase):
         self.assertEqual([], self.ops.removals)
 
     def test_restart_without_node_state_needs_attention_and_keeps_files(self) -> None:
-        operation_id, draft_id, _first = self._interrupted_prepare()
+        operation_id, draft_id = self._interrupted_prepare()
         self.ops.unreachable.add("spark-b")
         second = self._service()
         second.recover_interrupted()
         self.assertEqual(OperationState.NEEDS_ATTENTION, self._wait(operation_id))
-        record = self.journal.get_operation(operation_id)
-        self.assertEqual("prepare_interrupted", record.error_code)
+        self.assertEqual("prepare_interrupted", self._error_code(operation_id))
         self.assertEqual("failed", second.get_draft(draft_id)["status"])
         self.assertEqual([], self.ops.stopped)
         self.assertEqual([], self.ops.removals)
         self.assertEqual(2, len(self.ops.files))
 
     def test_restart_after_the_units_vanished_fails_and_cleans_up(self) -> None:
-        operation_id, draft_id, _first = self._interrupted_prepare()
+        operation_id, draft_id = self._interrupted_prepare()
         prepare_id = next(
             event.details["prepare_id"]
             for event in self.journal.events(operation_id)
@@ -210,9 +208,7 @@ class RecipePrepareTests(RecipeServiceTestCase):
         second = self._service()
         second.recover_interrupted()
         self.assertEqual(OperationState.FAILED, self._wait(operation_id))
-        self.assertEqual(
-            "prepare_interrupted", self.journal.get_operation(operation_id).error_code
-        )
+        self.assertEqual("prepare_interrupted", self._error_code(operation_id))
         self.assertEqual({}, self.ops.files)
         self.assertEqual("failed", second.get_draft(draft_id)["status"])
 

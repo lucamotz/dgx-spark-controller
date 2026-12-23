@@ -8,18 +8,30 @@ from __future__ import annotations
 import unittest
 from dataclasses import replace
 
-from recipe_fakes import RecipeServiceTestCase
+from harness import wait_until
+from recipe_fakes import RecipeServiceTestCase, recipe_error
 
 from controller.operations import (
     DeploymentRecord,
     OperationAction,
+    OperationRecord,
     OperationState,
     utc_now,
 )
-from controller.recipes.spec import RecipeError
 
 
 class RecipeDeleteTests(RecipeServiceTestCase):
+    def _delete(
+        self, draft_id: str, expected: OperationState, **body: bool
+    ) -> OperationRecord:
+        """Run a journaled delete to its end; return the final record."""
+        key = f"delete-{len(self.journal.list_operations())}"
+        operation = self.service.submit_delete(draft_id, body, idempotency_key=key)
+        self.assertEqual(expected, self._wait(operation.id))
+        # The worker releases the node leases after the terminal record.
+        wait_until(self, lambda: not self.service.live_operation_ids())
+        return self.journal.get_operation(operation.id)
+
     def test_delete_removes_a_directory_a_cancelled_prepare_left(self) -> None:
         service = self._slow_service()
         self.ops.refuse_removal["spark-b"] = "container-exists"
@@ -31,22 +43,16 @@ class RecipeDeleteTests(RecipeServiceTestCase):
         self.assertEqual(["spark-b"], [node for node, _ in self.ops.files])
         self.assertTrue(service.get_draft(draft_id)["node_files_left"])
         # The local delete would forget the files, so it is refused.
-        with self.assertRaises(RecipeError) as raised:
+        with recipe_error(self, "recipe_prepared"):
             service.delete_draft(draft_id)
-        self.assertEqual("recipe_prepared", raised.exception.code)
 
         # While the node still refuses, the delete fails and keeps the draft.
-        failed = service.submit_delete(draft_id, {}, idempotency_key="d-1")
-        self.assertEqual(OperationState.FAILED, self._wait(failed.id))
-        self.assertEqual(
-            "recipe_delete_incomplete",
-            self.journal.get_operation(failed.id).error_code,
-        )
+        failed = self._delete(draft_id, OperationState.FAILED)
+        self.assertEqual("recipe_delete_incomplete", failed.error_code)
         self.assertEqual("draft", service.get_draft(draft_id)["status"])
 
         del self.ops.refuse_removal["spark-b"]
-        deleted = service.submit_delete(draft_id, {}, idempotency_key="d-2")
-        self.assertEqual(OperationState.SUCCEEDED, self._wait(deleted.id))
+        deleted = self._delete(draft_id, OperationState.SUCCEEDED)
         self.assertEqual({}, self.ops.files)
         self.assertIn("prepare_directory_removed", self._codes(deleted.id))
 
@@ -55,53 +61,50 @@ class RecipeDeleteTests(RecipeServiceTestCase):
     ) -> None:
         draft_id, profile_id = self._prepared()
         working = self._working_directory(profile_id)
-        operation = self.service.submit_delete(draft_id, {}, idempotency_key="delete-1")
-        self.assertEqual(OperationState.SUCCEEDED, self._wait(operation.id))
+        deleted = self._delete(draft_id, OperationState.SUCCEEDED)
         self.assertFalse((self.profiles_dir / f"{profile_id}.json").exists())
-        with self.assertRaises(RecipeError) as raised:
+        with recipe_error(self, "recipe_not_found"):
             self.service.get_draft(draft_id)
-        self.assertEqual("recipe_not_found", raised.exception.code)
         self.assertNotIn(("spark-a", working), self.ops.files)
         self.assertNotIn(("spark-b", working), self.ops.files)
         self.assertEqual(2, len(self.ops.model_dirs))
         self.assertEqual(2, len(self.ops.images))
         self.assertEqual({"spark-a", "spark-b"}, self.ops.volumes)
         self.assertEqual([profile_id], self.removed)
-        result = self.journal.get_operation(operation.id).result
-        self.assertEqual([profile_id], result["deleted_profiles"])
-        self.assertEqual([], result["artifacts"])
+        self.assertEqual([profile_id], deleted.result["deleted_profiles"])
+        self.assertEqual([], deleted.result["artifacts"])
         self.assertEqual({}, self.journal.active_locks())
 
     def test_delete_with_artifacts_removes_what_nothing_else_uses(self) -> None:
         draft_id, _profile_id = self._prepared()
-        operation = self.service.submit_delete(
-            draft_id, {"remove_artifacts": True}, idempotency_key="delete-2"
+        deleted = self._delete(
+            draft_id, OperationState.SUCCEEDED, remove_artifacts=True
         )
-        self.assertEqual(OperationState.SUCCEEDED, self._wait(operation.id))
         self.assertEqual(set(), self.ops.model_dirs)
         self.assertEqual(set(), self.ops.images)
         self.assertEqual(set(), self.ops.volumes)
-        report = self.journal.get_operation(operation.id).result["artifacts"]
         self.assertEqual(
             {
                 (node, kind): "removed"
                 for node in ("spark-a", "spark-b")
                 for kind in ("weights", "image", "cache-volume")
             },
-            {(item["node_id"], item["kind"]): item["state"] for item in report},
+            {
+                (item["node_id"], item["kind"]): item["state"]
+                for item in deleted.result["artifacts"]
+            },
         )
 
     def test_delete_keeps_artifacts_another_recipe_uses(self) -> None:
         first_id, _first_profile = self._prepared(served_alias="qwen-a")
         _second_id, second_profile = self._prepared(served_alias="qwen-b")
-        operation = self.service.submit_delete(
-            first_id, {"remove_artifacts": True}, idempotency_key="delete-3"
+        deleted = self._delete(
+            first_id, OperationState.SUCCEEDED, remove_artifacts=True
         )
-        self.assertEqual(OperationState.SUCCEEDED, self._wait(operation.id))
         self.assertEqual(2, len(self.ops.model_dirs))
         self.assertEqual(2, len(self.ops.images))
         self.assertEqual({"spark-a", "spark-b"}, self.ops.volumes)
-        report = self.journal.get_operation(operation.id).result["artifacts"]
+        report = deleted.result["artifacts"]
         self.assertEqual({"in-use"}, {item["state"] for item in report})
         self.assertNotIn("cache-volume", {item["kind"] for item in report})
         self.assertIn(
@@ -124,9 +127,8 @@ class RecipeDeleteTests(RecipeServiceTestCase):
             updated_at=utc_now(),
         )
         self.journal.save_deployment(deployment)
-        with self.assertRaises(RecipeError) as raised:
+        with recipe_error(self, "profile_in_use"):
             self.service.submit_delete(draft_id, {}, idempotency_key="delete-4")
-        self.assertEqual("profile_in_use", raised.exception.code)
         self.journal.save_deployment(replace(deployment, observed_state="stopped"))
         self.journal.create_or_get_operation(
             action=OperationAction.LOAD,
@@ -140,9 +142,8 @@ class RecipeDeleteTests(RecipeServiceTestCase):
             },
             node_ids=("spark-a",),
         )
-        with self.assertRaises(RecipeError) as raised:
+        with recipe_error(self, "profile_in_use"):
             self.service.submit_delete(draft_id, {}, idempotency_key="delete-5")
-        self.assertEqual("profile_in_use", raised.exception.code)
         self.assertEqual("prepared", self.service.get_draft(draft_id)["status"])
         self.assertTrue((self.profiles_dir / f"{profile_id}.json").exists())
 
@@ -156,11 +157,8 @@ class RecipeDeleteTests(RecipeServiceTestCase):
         )
         self.journal.claim_operation(other.id)
         self.journal.acquire_locks(other.id, ["spark-a"])
-        operation = self.service.submit_delete(draft_id, {}, idempotency_key="delete-6")
-        self.assertEqual(OperationState.FAILED, self._wait(operation.id))
-        self.assertEqual(
-            "profile_in_use", self.journal.get_operation(operation.id).error_code
-        )
+        failed = self._delete(draft_id, OperationState.FAILED)
+        self.assertEqual("profile_in_use", failed.error_code)
         self.assertTrue((self.profiles_dir / f"{profile_id}.json").exists())
         self.assertIn(("spark-a", self._working_directory(profile_id)), self.ops.files)
         self.assertEqual("prepared", self.service.get_draft(draft_id)["status"])
@@ -168,19 +166,16 @@ class RecipeDeleteTests(RecipeServiceTestCase):
     def test_refused_node_removal_keeps_the_profile_for_a_retry(self) -> None:
         draft_id, profile_id = self._prepared()
         self.ops.refuse_removal["spark-b"] = "container-exists"
-        operation = self.service.submit_delete(draft_id, {}, idempotency_key="delete-7")
-        self.assertEqual(OperationState.FAILED, self._wait(operation.id))
-        record = self.journal.get_operation(operation.id)
-        self.assertEqual("recipe_delete_incomplete", record.error_code)
-        self.assertIn("profile_kept", self._codes(operation.id))
+        failed = self._delete(draft_id, OperationState.FAILED)
+        self.assertEqual("recipe_delete_incomplete", failed.error_code)
+        self.assertIn("profile_kept", self._codes(failed.id))
         self.assertTrue((self.profiles_dir / f"{profile_id}.json").exists())
         draft = self.service.get_draft(draft_id)
         self.assertEqual(
             ("prepared", profile_id), (draft["status"], draft["profile_id"])
         )
         del self.ops.refuse_removal["spark-b"]
-        retry = self.service.submit_delete(draft_id, {}, idempotency_key="delete-8")
-        self.assertEqual(OperationState.SUCCEEDED, self._wait(retry.id))
+        self._delete(draft_id, OperationState.SUCCEEDED)
         self.assertFalse((self.profiles_dir / f"{profile_id}.json").exists())
 
     def test_queued_delete_can_be_cancelled_behind_a_prepare(self) -> None:
@@ -189,9 +184,8 @@ class RecipeDeleteTests(RecipeServiceTestCase):
         _other_id, prepare_id = self._submit_prepare(service, served_alias="qwen-other")
         delete = service.submit_delete(draft_id, {}, idempotency_key="delete-9")
         self.assertEqual("deleting", service.get_draft(draft_id)["status"])
-        with self.assertRaises(RecipeError) as raised:
+        with recipe_error(self, "recipe_busy"):
             service.submit_prepare(draft_id, idempotency_key="prepare-while-deleting")
-        self.assertEqual("recipe_busy", raised.exception.code)
         self.assertTrue(service.cancel_operation(delete.id))
         self.assertEqual(OperationState.CANCELLED, self._wait(delete.id))
         self.assertEqual("prepared", service.get_draft(draft_id)["status"])
@@ -202,9 +196,8 @@ class RecipeDeleteTests(RecipeServiceTestCase):
     def test_delete_options_are_validated(self) -> None:
         draft_id, _profile_id = self._prepared()
         for body in ({"remove_artifacts": "yes"}, {"path": "/"}):
-            with self.assertRaises(RecipeError) as raised:
+            with recipe_error(self, "invalid_request"):
                 self.service.submit_delete(draft_id, body, idempotency_key="delete-x")
-            self.assertEqual("invalid_request", raised.exception.code)
 
     def test_restart_settles_interrupted_deletes(self) -> None:
         draft_id, _profile_id = self._prepared()

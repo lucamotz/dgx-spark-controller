@@ -9,7 +9,7 @@ import json
 import unittest
 from dataclasses import replace
 
-from recipe_fakes import LOCAL_IMAGE, expert_draft, make_draft
+from recipe_fakes import LOCAL_RUNTIME, expert_draft, make_draft, recipe_error
 
 from controller.recipes.spec import (
     RecipeDraft,
@@ -22,31 +22,25 @@ from controller.recipes.spec import (
 
 class RecipeSpecTests(unittest.TestCase):
     def test_settings_reject_unknown_keys_and_out_of_range_values(self) -> None:
-        with self.assertRaises(RecipeError):
-            settings_from_mapping({"extra_flags": "--evil"})
-        with self.assertRaises(RecipeError):
-            settings_from_mapping({"gpu_memory_utilization": 0.99})
-        with self.assertRaises(RecipeError):
-            settings_from_mapping({"tool_call_parser": "hermes; rm -rf /"})
-        with self.assertRaises(RecipeError):
-            settings_from_mapping({"parallelism": "pipeline"})
-        self.assertEqual(
-            0.9,
-            settings_from_mapping(
-                {"gpu_memory_utilization": 0.9}
-            ).gpu_memory_utilization,
-        )
+        for settings in (
+            {"extra_flags": "--evil"},
+            {"gpu_memory_utilization": 0.99},
+            {"tool_call_parser": "hermes; rm -rf /"},
+            {"parallelism": "pipeline"},
+        ):
+            with self.subTest(settings), self.assertRaises(RecipeError):
+                settings_from_mapping(settings)
+        accepted = settings_from_mapping({"gpu_memory_utilization": 0.9})
+        self.assertEqual(0.9, accepted.gpu_memory_utilization)
 
     def test_context_cannot_exceed_model_positions(self) -> None:
-        with self.assertRaises(RecipeError) as raised:
+        with recipe_error(self, "context_exceeds_model"):
             make_draft(settings=RecipeSettings(max_model_len=65_536))
-        self.assertEqual("context_exceeds_model", raised.exception.code)
 
     def test_remote_code_models_require_explicit_opt_in(self) -> None:
         model = replace(make_draft().model, needs_remote_code=True)
-        with self.assertRaises(RecipeError) as raised:
+        with recipe_error(self, "remote_code_required"):
             make_draft(model=model)
-        self.assertEqual("remote_code_required", raised.exception.code)
         make_draft(model=model, settings=RecipeSettings(trust_remote_code=True))
 
     def test_placement_must_split_the_model_evenly(self) -> None:
@@ -72,26 +66,19 @@ class RecipeSpecTests(unittest.TestCase):
             ("uneven heads", "invalid_placement", lambda: tensor_on_six(64, 64)),
             ("uneven KV heads", "invalid_placement", lambda: tensor_on_six(96, 8)),
         ):
-            with self.subTest(case), self.assertRaises(RecipeError) as raised:
+            with self.subTest(case), recipe_error(self, code):
                 build()
-            self.assertEqual(code, raised.exception.code)
         self.assertEqual(6, expert_draft(six).node_count)
         self.assertEqual(6, tensor_on_six(96, 3).node_count)
 
     def test_runtime_and_backend_must_support_the_chosen_settings(self) -> None:
         engram_model = replace(make_draft().model, engram_layers=2)
-        engram_runtime = replace(
-            make_draft().runtime,
-            local_image=LOCAL_IMAGE,
-            build_sha256="d" * 64,
-            features=("engram-disk-offload",),
-        )
         offload = RecipeSettings(engram_disk_offload=True)
         for case, code, build in (
             (
                 "model without engram_layer_ids",
                 "invalid_setting",
-                lambda: make_draft(runtime=engram_runtime, settings=offload),
+                lambda: make_draft(runtime=LOCAL_RUNTIME, settings=offload),
             ),
             (
                 "release runtime",
@@ -112,28 +99,15 @@ class RecipeSpecTests(unittest.TestCase):
                 for backend in ("b12x", "flashinfer_b12x")
             ),
         ):
-            with self.subTest(case), self.assertRaises(RecipeError) as raised:
+            with self.subTest(case), recipe_error(self, code):
                 build()
-            self.assertEqual(code, raised.exception.code)
-        make_draft(model=engram_model, runtime=engram_runtime, settings=offload)
+        make_draft(model=engram_model, runtime=LOCAL_RUNTIME, settings=offload)
         make_draft(settings=RecipeSettings(moe_backend="b12x"))
 
     def test_draft_round_trips_through_json(self) -> None:
-        draft = expert_draft()
-        self.assertEqual(
-            draft, RecipeDraft.from_dict(json.loads(json.dumps(draft.to_dict())))
-        )
-        local = make_draft(
-            runtime=replace(
-                draft.runtime,
-                local_image=LOCAL_IMAGE,
-                build_sha256="d" * 64,
-                features=("engram-disk-offload",),
-            )
-        )
-        self.assertEqual(
-            local, RecipeDraft.from_dict(json.loads(json.dumps(local.to_dict())))
-        )
+        for draft in (expert_draft(), make_draft(runtime=LOCAL_RUNTIME)):
+            saved = json.loads(json.dumps(draft.to_dict()))
+            self.assertEqual(draft, RecipeDraft.from_dict(saved))
         # A draft saved before parallelism existed loads as tensor-parallel.
         legacy = make_draft().to_dict()
         del legacy["settings"]["parallelism"]
