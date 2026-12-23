@@ -194,7 +194,7 @@ def _header(headers: Message, name: str) -> str:
 
 def _http_error(exc: urllib.error.HTTPError, host: str) -> CatalogError:
     status = exc.code
-    upstream_code = _header(exc.headers, "X-Error-Code")
+    raw_code = _header(exc.headers, "X-Error-Code")
     # GitHub reports an exhausted rate limit as a 403.
     rate_limited = status == 429 or (
         status == 403 and _header(exc.headers, "X-RateLimit-Remaining") == "0"
@@ -225,9 +225,7 @@ def _http_error(exc: urllib.error.HTTPError, host: str) -> CatalogError:
         message,
         remediation,
         status=status,
-        upstream_code=(
-            upstream_code if _UPSTREAM_CODE_RE.fullmatch(upstream_code) else None
-        ),
+        upstream_code=raw_code if _UPSTREAM_CODE_RE.fullmatch(raw_code) else None,
     )
 
 

@@ -17,7 +17,6 @@ RELEASES_URL = "https://api.github.com/repos/vllm-project/vllm/releases?per_page
 TAG_URL = "https://hub.docker.com/v2/repositories/vllm/vllm-openai/tags/"
 DOWNLOAD = "https://github.com/vllm-project/vllm/releases/download/"
 ARM64_V0310 = "sha256:3f7dd5b777d34d1724456ce71f87385dca288c3bb23029ab27dee358f5d2b971"
-INDEX_V0310 = "sha256:c1c9f6fd5c109ba7f0546a59f5b2f15fb87f64c77782e90a27b648b42a8e67c3"
 
 
 def releases():
@@ -299,11 +298,8 @@ class ResolveReleaseImageTests(unittest.TestCase):
         )
         self.assertEqual([f"{TAG_URL}v0.31.0"], upstream.urls)
         self.assertEqual(
-            ("v0.31.0", "v0.31.0", "default"),
-            (image.tag, image.release_tag, image.cuda_variant),
-        )
-        self.assertEqual(
-            (INDEX_V0310, ARM64_V0310), (image.index_digest, image.arm64_digest)
+            ("v0.31.0", "default", ARM64_V0310),
+            (image.release_tag, image.cuda_variant, image.arm64_digest),
         )
         self.assertEqual(f"vllm/vllm-openai@{ARM64_V0310}", image.reference)
 
@@ -312,19 +308,19 @@ class ResolveReleaseImageTests(unittest.TestCase):
             {f"{TAG_URL}v0.31.0-cu129": fixture("dockerhub_tag_v0.31.0-cu129.json")},
             cuda_variant="cu129",
         )
-        self.assertEqual(("v0.31.0-cu129", "cu129"), (image.tag, image.cuda_variant))
+        self.assertEqual(("v0.31.0", "cu129"), (image.release_tag, image.cuda_variant))
         self.assertEqual(
             "sha256:ff7c43dcb2059e8f3c3235a09b0963cc241c3a05806377f79e089ea2a8eac194",
             image.arm64_digest,
         )
         self.assertTrue(image.reference.endswith(image.arm64_digest))
 
-    def test_single_arch_tag_has_identical_index_and_arm64_digest(self):
+    def test_single_arch_tag_resolves_to_its_own_digest(self):
         data = fixture("dockerhub_tag_v0.31.0.json")
         data["images"] = [data["images"][1]]
         data["digest"] = ARM64_V0310
         _, image = self._resolve({f"{TAG_URL}v0.31.0": data})
-        self.assertEqual(image.index_digest, image.arm64_digest)
+        self.assertEqual(ARM64_V0310, image.arm64_digest)
 
     def test_missing_tag_or_arm64_image_is_runtime_image_unavailable(self):
         cases = [
@@ -412,7 +408,7 @@ class ResolveReleaseImageTests(unittest.TestCase):
             "string": "tag",
             "name mismatch": dict(base, name="v0.30.0"),
             "index missing": {k: v for k, v in base.items() if k != "digest"},
-            "index upper": dict(base, digest=INDEX_V0310.upper()),
+            "index upper": dict(base, digest=base["digest"].upper()),
             "index short": dict(base, digest="sha256:abc"),
             "index md5": dict(base, digest="md5:" + "a" * 32),
             "images missing": {k: v for k, v in base.items() if k != "images"},

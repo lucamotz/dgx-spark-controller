@@ -13,7 +13,7 @@ from __future__ import annotations
 import re
 import urllib.parse
 from collections.abc import Callable, Iterable, Mapping
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass
 from typing import Any, TypeGuard
 
 from controller.catalog import http
@@ -73,9 +73,10 @@ class HFModelInfo:
 
     ``requires_remote_code`` means a config declares ``auto_map``: the repository
     ships modelling code that vLLM would need ``--trust-remote-code`` for. The
-    expert, head and Engram layer counts come from the text model's config and
-    bound how many ranks can share the model. ``routed_expert_bytes`` and
-    ``engram_table_bytes`` are ``None`` until ``fetch_tensor_split`` reads them.
+    expert, head and Engram layer counts come from the text model's config; the
+    expert and head counts bound how many ranks can share the model.
+    ``routed_expert_bytes`` and ``engram_table_bytes`` are ``None`` until
+    ``fetch_tensor_split`` reads them.
     """
 
     repo_id: str
@@ -108,12 +109,10 @@ class HFModelInfo:
 
     def to_dict(self) -> dict[str, Any]:
         """Every field as the API returns it, with lists for the tuples."""
-        return {
-            **asdict(self),
-            "architectures": list(self.architectures),
-            "weight_files": [asdict(item) for item in self.weight_files],
-            "warnings": list(self.warnings),
-        }
+        fields = asdict(self)
+        for name in ("architectures", "weight_files", "warnings"):
+            fields[name] = list(fields[name])
+        return fields
 
 
 def shape_error(detail: str) -> CatalogError:
@@ -659,41 +658,53 @@ def fetch_model_info(
         private=private,
         total_bytes=total_bytes,
     )
-    info = HFModelInfo(
+    license_name = _license(data.get("cardData"), malformed)
+    pipeline_tag = _token_field(
+        data.get("pipeline_tag"), _TOKEN_RE, malformed, "pipeline_tag"
+    )
+    library_name = _token_field(
+        data.get("library_name"), _TOKEN_RE, malformed, "library_name"
+    )
+    architectures = _architectures(configs, malformed)
+    model_type = _model_type(configs, malformed)
+    context_length = _context_length(config, data, malformed)
+    torch_dtype = _dtype(config, malformed)
+    quantization = _quantization(configs, malformed)
+    parameter_count = _parameter_count(data, malformed)
+    routed_experts = _text_count(config, _ROUTED_EXPERT_KEYS, malformed)
+    attention_heads = _text_count(config, ("num_attention_heads",), malformed)
+    kv_heads = _text_count(config, _KV_HEAD_KEYS, malformed)
+    engram_layers = _engram_layers(config, malformed)
+    if malformed:
+        fields = ", ".join(sorted(set(malformed))[:8])
+        warnings.append(f"Ignored malformed metadata field(s): {fields}.")
+    return HFModelInfo(
         repo_id=repo_id,
         revision=sha,
         requested_revision=ref.revision if ref.revision is not None else "main",
         gated=gated,
         private=private,
-        license=_license(data.get("cardData"), malformed),
-        pipeline_tag=_token_field(
-            data.get("pipeline_tag"), _TOKEN_RE, malformed, "pipeline_tag"
-        ),
-        library_name=_token_field(
-            data.get("library_name"), _TOKEN_RE, malformed, "library_name"
-        ),
-        architectures=_architectures(configs, malformed),
-        model_type=_model_type(configs, malformed),
-        max_position_embeddings=_context_length(config, data, malformed),
-        torch_dtype=_dtype(config, malformed),
-        quantization=_quantization(configs, malformed),
-        parameter_count=_parameter_count(data, malformed),
+        license=license_name,
+        pipeline_tag=pipeline_tag,
+        library_name=library_name,
+        architectures=architectures,
+        model_type=model_type,
+        max_position_embeddings=context_length,
+        torch_dtype=torch_dtype,
+        quantization=quantization,
+        parameter_count=parameter_count,
         weight_format=weight_format,
         weight_files=tuple(weights),
         weight_bytes=sum(item.size_bytes for item in weights),
         total_bytes=total_bytes,
         file_count=len(files),
-        warnings=(),
+        warnings=tuple(warnings),
         requires_remote_code=requires_remote_code,
-        routed_experts=_text_count(config, _ROUTED_EXPERT_KEYS, malformed),
-        attention_heads=_text_count(config, ("num_attention_heads",), malformed),
-        kv_heads=_text_count(config, _KV_HEAD_KEYS, malformed),
-        engram_layers=_engram_layers(config, malformed),
+        routed_experts=routed_experts,
+        attention_heads=attention_heads,
+        kv_heads=kv_heads,
+        engram_layers=engram_layers,
     )
-    if malformed:
-        fields = ", ".join(sorted(set(malformed))[:8])
-        warnings.append(f"Ignored malformed metadata field(s): {fields}.")
-    return replace(info, warnings=tuple(warnings))
 
 
 def default_served_alias(info: HFModelInfo) -> str:

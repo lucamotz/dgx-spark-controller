@@ -77,20 +77,17 @@ class VllmRelease:
     aarch64_wheels: tuple[WheelAsset, ...]
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            **asdict(self),
-            "aarch64_wheels": [asdict(wheel) for wheel in self.aarch64_wheels],
-        }
+        fields = asdict(self)
+        fields["aarch64_wheels"] = list(fields["aarch64_wheels"])
+        return fields
 
 
 @dataclass(frozen=True)
 class RuntimeImage:
     """A ``vllm/vllm-openai`` tag resolved to ``reference``, its arm64 manifest."""
 
-    tag: str
     release_tag: str
     cuda_variant: str
-    index_digest: str
     arm64_digest: str
     reference: str
 
@@ -280,10 +277,13 @@ def list_releases(
         release = _release(entry, include_prereleases)
         if release is not None:
             releases.setdefault(release.tag, release)
-    # UTC timestamps sort as text; [:19] drops the optional fraction.
     newest_first = sorted(
         releases.values(),
-        key=lambda release: (release.published_at[:19], release.tag),
+        # [:19] drops the optional fraction and the Z.
+        key=lambda release: (
+            datetime.fromisoformat(release.published_at[:19]),
+            release.tag,
+        ),
         reverse=True,
     )
     return newest_first[:RELEASE_LIMIT]
@@ -375,15 +375,12 @@ def resolve_release_image(
     name = data.get("name")
     if name is not None and name != docker_tag:
         raise _docker_shape_error("the tag document names a different tag")
-    index_digest = data.get("digest")
-    if not _is_digest(index_digest):
+    if not _is_digest(data.get("digest")):
         raise _docker_shape_error("the tag digest is missing or malformed")
     arm64_digest = _arm64_digest(data.get("images"), docker_tag)
     return RuntimeImage(
-        tag=docker_tag,
         release_tag=release_tag,
         cuda_variant=cuda_variant,
-        index_digest=index_digest,
         arm64_digest=arm64_digest,
         reference=f"{IMAGE_REPOSITORY}@{arm64_digest}",
     )
