@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Any, NamedTuple, Protocol
 
@@ -94,7 +94,7 @@ class NodeObservation:
         return self.ready_for(spec.deployment_id, spec.expected_alias)
 
     def stopped_for(self, deployment_id: str, minimum_free_memory_bytes: int) -> bool:
-        """Whether every trace of the deployment is gone and its memory is back."""
+        """Whether no process, endpoint or alias is left and the memory is free."""
         owns_target = self.deployment_id == deployment_id
         return (
             self.reachable
@@ -301,8 +301,16 @@ class CopyResult:
     finish_reason: str | None = None
 
     def evidence(self) -> dict[str, Any]:
-        """Return the facts that may enter the journal, which is every field."""
-        return asdict(self)
+        """Return the facts that may enter the journal."""
+        return {
+            "verdict": self.verdict,
+            "matched_lines": self.matched_lines,
+            "lines": self.lines,
+            "http_status": self.http_status,
+            "latency_ms": self.latency_ms,
+            "completion_tokens": self.completion_tokens,
+            "finish_reason": self.finish_reason,
+        }
 
 
 def evaluate_copy_response(

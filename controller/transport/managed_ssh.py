@@ -457,16 +457,16 @@ class ManagedSSHTransport:
     ) -> CommandResult:
         script = cluster_scripts.write_marker_script(recipe)
         for node_id in recipe.nodes_started_from(target):
-            try:
-                result = self._executor.run_script(node_id, script, timeout_seconds=15)
-            except SSHExecutionError as exc:
-                return CommandResult(False, str(exc), "cluster_ownership_marker_failed")
-            if not result.ok:
-                return CommandResult(
-                    False,
-                    result.stderr.strip() or "ownership marker failed",
-                    "cluster_ownership_marker_failed",
-                )
+            written = self._run_command(
+                node_id,
+                script,
+                timeout_seconds=15,
+                code="cluster_ownership_marker_failed",
+                success="ownership marker written",
+                failure="ownership marker failed",
+            )
+            if not written.ok:
+                return written
         return CommandResult(True, "ownership markers written")
 
     def _remove_cluster_markers(self, target: str, recipe: ClusterScriptRecipe) -> None:

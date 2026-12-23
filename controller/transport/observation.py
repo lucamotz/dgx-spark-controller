@@ -319,8 +319,8 @@ def parse_cluster_observation(
     identity_matches = static_identity_matches and environment.matches
     managed = running and owned and identity_matches
     # The launcher can succeed and its detached container exit later. The rank
-    # stays STOPPED and unmanaged; only readiness reads this proof of an exit,
-    # because an absent container proves none.
+    # stays STOPPED and unmanaged; only readiness reads this evidence. An absent
+    # container proves no exit, so the branch above reports none.
     exited = (
         launcher is UnitState.STOPPED
         and fields.get("RUNNING") == "false"
@@ -400,7 +400,7 @@ def _launcher_state(fields: Mapping[str, str]) -> UnitState:
 def _launcher_only_observation(
     node_id: str, recipe: ClusterScriptRecipe, launcher: UnitState
 ) -> NodeObservation | None:
-    """Observe an owned rank whose launcher has not created its container."""
+    """Build the observation of an owned rank with a launcher but no container."""
     if launcher not in {UnitState.FAILED, UnitState.STARTING}:
         return None
     failed = launcher is UnitState.FAILED

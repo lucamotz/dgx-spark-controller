@@ -3,9 +3,10 @@
 
 """Deterministic in-memory ``NodeTransport`` for tests and the simulated mode.
 
-A model consumes memory, an endpoint can be healthy with the wrong alias, and an
-unmanaged process is visible but never stopped. Without timers, a delayed
-readiness advances on successive observations.
+A model consumes memory, and an endpoint can be healthy with the wrong alias.
+``stop`` checks only the deployment id: refusing an unmanaged process is the
+orchestrator's task. Without timers, a delayed readiness advances on successive
+observations.
 """
 
 from __future__ import annotations

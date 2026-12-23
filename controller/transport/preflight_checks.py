@@ -75,13 +75,16 @@ def unit_preflight(
         "Correct the reviewed profile or remote installation before retrying.",
     )
     version_text = decode_b64(fields.get("RUNTIME_VERSION_B64", ""))
-    for kind in ("revision", "commit"):
-        pinned = str(runtime.get(f"build_{kind}") or "")
-        if pinned:
+    for check_name, profile_key, kind in (
+        ("runtime_revision", "build_revision", "revision"),
+        ("runtime_commit", "build_commit", "commit"),
+    ):
+        expected = str(runtime.get(profile_key) or "")
+        if expected:
             results.append(
                 PreflightCheck(
-                    f"runtime_{kind}",
-                    pinned in version_text,
+                    check_name,
+                    expected in version_text,
                     f"runtime reports {version_text or 'no version'}",
                     f"Install the profile-pinned llama.cpp {kind} or "
                     "intentionally revise the profile.",
