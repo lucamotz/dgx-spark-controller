@@ -398,18 +398,22 @@ class InstallHelperTests(unittest.TestCase):
                 SSHUpdateNodeOps(executor, {}).install_helper("spark-a", PASSWORD)
             self.assertEqual(("script", CLEANUP, None), executor.calls[-1])
 
-    def install_error(self, *results: SSHExecution) -> UpdateNodeError:
+    def install_error(
+        self, *results: SSHExecution, password: str = PASSWORD
+    ) -> UpdateNodeError:
         """The error of an install whose SSH calls return ``results``."""
         with self.assertRaises(UpdateNodeError) as caught:
             SSHUpdateNodeOps(RecordingExecutor(*results), {}).install_helper(
-                "spark-a", PASSWORD
+                "spark-a", password
             )
         return caught.exception
 
-    def sudo_error(self, output: str) -> UpdateNodeError:
+    def sudo_error(self, output: str, password: str = PASSWORD) -> UpdateNodeError:
         """The error of an install whose sudo call fails with ``output``."""
         return self.install_error(
-            SSHExecution(0, "STAGED=1\n", ""), SSHExecution(1, "", output)
+            SSHExecution(0, "STAGED=1\n", ""),
+            SSHExecution(1, "", output),
+            password=password,
         )
 
     def test_a_failed_connection_is_not_blamed_on_the_password(self) -> None:
@@ -446,6 +450,33 @@ class InstallHelperTests(unittest.TestCase):
         self.assertEqual("helper_install_failed", error.code)
         self.assertIn("No space left on device", error.message)
         self.assertEqual(error.message, safe_text(error.message))
+
+    def test_a_rejected_account_is_named_instead_of_the_password(self) -> None:
+        unresolved = "sudo: unable to resolve host spark-a: Name or service not known\n"
+        expired = (
+            "Account or password is expired, reset your password and try again",
+            "Current password: \nsudo: no password was provided\n"
+            "sudo: unable to change expired password: "
+            "Authentication token manipulation error\n",
+        )
+        for reason, details in (
+            ("account validation failure, is your account locked?", ""),
+            ("PAM account management error: Permission denied", ""),
+            ("PAM authentication error: Critical error - immediate abort", ""),
+            expired,
+        ):
+            with self.subTest(reason):
+                error = self.sudo_error(
+                    f"{unresolved}sudo: {reason}\n{details}"
+                    "sudo: a password is required\n"
+                )
+                self.assertEqual("helper_install_failed", error.code)
+                self.assertTrue(error.message.endswith(f": sudo: {reason}"))
+
+    def test_an_echoed_password_is_not_shown(self) -> None:
+        error = self.sudo_error("zsh:1: command not found: hunter2\n", "hunter2")
+        self.assertNotIn("hunter2", error.message)
+        self.assertIn("command not found", error.message)
 
     def test_a_failure_without_a_readable_reason_does_not_guess(self) -> None:
         for output in ("", "bash: line 1: x; password=abc123\n"):

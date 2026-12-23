@@ -41,10 +41,10 @@ path.
 3. **The sudo password, once (exception to the no-password contract).** The
    Updates page asks for the node user's sudo password only to install the
    helper. The controller stages the helper over key-authenticated SSH, runs
-   `/usr/bin/sudo -S -k -p "" -- /bin/bash <staged copy> install` with the
-   password on that SSH session's stdin, and verifies the installed helper's
-   SHA-256. The password is held in memory for that one request and is never
-   written to disk, the journal, logs or a response.
+   `/usr/bin/env LC_ALL=C /usr/bin/sudo -S -k -p "" -- /bin/bash <staged copy>
+   install` with the password on that SSH session's stdin, and verifies the
+   installed helper's SHA-256. The password is held in memory for that one
+   request and is never written to disk, the journal, logs or a response.
 4. **The controller relays every download.** For each check or update the
    controller serves a loopback HTTP relay, and each node reaches it at
    `127.0.0.1:18877` through an SSH reverse tunnel bound to the node's

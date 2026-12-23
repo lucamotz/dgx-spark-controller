@@ -61,8 +61,13 @@ RELAY_REMOTE_PORT = 18877
 _SUDO_PASSWORD_MAX = 256
 # How sudo 1.9 refuses a password or a user, in the C locale.
 _SUDO_REFUSED_RE = re.compile(
-    r"incorrect password attempt|no password was provided|is not in the sudoers file"
+    r"incorrect password attempt|is not in the sudoers file"
     r"|is not allowed to (?:run sudo|execute)|may not run sudo"
+)
+# What sudo adds after the reason when it rejects the account of a correct password.
+_SUDO_CONSEQUENCE_RE = re.compile(
+    r"sudo: (?:a password is required|no password was provided"
+    r"|unable to change expired password)"
 )
 
 
@@ -317,7 +322,7 @@ echo STAGED=1
                     f"rm -f -- {shlex.quote(HELPER_STAGING_PATH)}\n",
                     timeout_seconds=30,
                 )
-        _require_installed(node_id, result, self._sha256)
+        _require_installed(node_id, result, self._sha256, password)
 
     def open_relay(self, node_ids: Sequence[str], relay: RelaySession) -> RelayTunnels:
         processes: list[subprocess.Popen[bytes]] = []
@@ -391,7 +396,7 @@ exec sudo -n "$helper" {shlex.quote(subcommand)}
 
 
 def _require_installed(
-    node_id: str, result: SSHExecution, expected_sha256: str
+    node_id: str, result: SSHExecution, expected_sha256: str, password: str
 ) -> None:
     fields = parse_fields(result.stdout)
     if result.ok and fields.get("INSTALLED") == "1":
@@ -415,16 +420,28 @@ def _require_installed(
             f"sudo on {node_id} did not accept the password, or the node user "
             "may not use sudo.",
         )
-    # Another error of sudo, or the helper stopped at a command that failed, for
-    # example on a full disk. The last line names it.
-    reason = readable_lines(result.stderr.strip().splitlines(), limit=1)
+    reason = _failure_reason(result.stderr, password)
     raise UpdateNodeError(
         "helper_install_failed",
-        f"The update helper could not be installed on {node_id}: {reason[0]}"
+        f"The update helper could not be installed on {node_id}: {reason}"
         if reason
         else f"The update helper could not be installed on {node_id}, and the node "
         "gave no readable reason.",
     )
+
+
+def _failure_reason(stderr: str, password: str) -> str:
+    """The line that names an error of sudo or of a command in the helper, or ""."""
+    lines = [line for line in stderr.split("\n") if line.strip()]
+    if lines and lines[-1].startswith("sudo: "):
+        lines = [
+            line
+            for line in lines
+            if line.startswith("sudo: ") and not _SUDO_CONSEQUENCE_RE.match(line)
+        ] or lines
+    # A node can echo its input, which is the password.
+    shown = [line.replace(password, "[redacted]") for line in lines[-1:]]
+    return "".join(readable_lines(shown))
 
 
 def _require_connection(node_id: str, result: SSHExecution) -> None:
