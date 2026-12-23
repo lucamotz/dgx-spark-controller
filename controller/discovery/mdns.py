@@ -17,6 +17,7 @@ import ipaddress
 import secrets
 import socket
 import struct
+import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -345,7 +346,13 @@ def _open_udp_socket() -> socket.socket:
     return socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
 
 
-def _collect(sock: Any, collector: _Collector, query_id: int, timeout: float) -> None:
+def _collect(
+    sock: Any,
+    collector: _Collector,
+    query_id: int,
+    timeout: float,
+    cancel: threading.Event,
+) -> None:
     """Receive responses until the deadline; stop quietly on any socket error."""
     deadline = time.monotonic() + timeout
     followups = 0
@@ -357,6 +364,8 @@ def _collect(sock: Any, collector: _Collector, query_id: int, timeout: float) ->
             sock.settimeout(remaining)
             data, _source = sock.recvfrom(MAX_PACKET_BYTES)
         except OSError:  # includes socket.timeout
+            return
+        if cancel.is_set():
             return
         parsed = parse_packet(data)
         if parsed is None:
@@ -382,12 +391,15 @@ def browse(
     *,
     timeout: float = 2.0,
     socket_factory: SocketFactory = _open_udp_socket,
+    cancel: threading.Event | None = None,
 ) -> list[MdnsService]:
     """Browse mDNS service types for ``timeout`` seconds (best effort).
 
     A network failure never raises: without multicast (for example in a sandbox)
-    the result is empty, and a receive error ends the collection early.
+    the result is empty, and a receive error ends the collection early. No query is
+    sent after a ``cancel``.
     """
+    cancel = cancel or threading.Event()
     requested = list(dict.fromkeys(_normalize_service_type(t) for t in service_types))
     if not requested:
         return []
@@ -396,6 +408,8 @@ def browse(
             "invalid_mdns_timeout",
             f"mDNS timeout must be in (0, {MAX_TIMEOUT_SECONDS:g}] seconds.",
         )
+    if cancel.is_set():
+        return []
     # Responders echo the query id, which filters unrelated traffic.
     query_id = 1 + secrets.randbelow(0xFFFF)
     collector = _Collector(requested)
@@ -411,7 +425,7 @@ def browse(
             sock.sendto(encode_query(requested, query_id=query_id), MDNS_DESTINATION)
         except OSError:
             return []
-        _collect(sock, collector, query_id, float(timeout))
+        _collect(sock, collector, query_id, float(timeout), cancel)
     finally:
         with contextlib.suppress(OSError):
             sock.close()
