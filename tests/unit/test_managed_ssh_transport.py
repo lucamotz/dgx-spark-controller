@@ -13,6 +13,7 @@ import unittest
 from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from harness import BashExecutor, install_stubs
 from transport_specs import (
@@ -28,6 +29,7 @@ from transport_specs import (
 )
 
 from controller.orchestrator import PreflightFailed
+from controller.resources import safe_text
 from controller.runners.systemd_user import ScriptUnitRecipe, SystemdUserRunner
 from controller.transport.base import (
     CanaryRequest,
@@ -323,6 +325,23 @@ def _unreadable_values(*, numbers=(), words=(), may_be_empty=()):
 def _docker_stub(*, inspect: str) -> str:
     """A docker that lists one container and runs ``inspect`` to describe it."""
     return f'if [ "$1" = ps ]; then echo c1; exit 0; fi\n{inspect}'
+
+
+# Reports each line of $ROOT/states once and then stays at the last one. Only a query
+# uses up a line. An empty line answers nothing, and `deaf` only the query.
+_SYSTEMCTL_STUB = r"""state=$(head -n 1 "$ROOT/states")
+silent() { echo 'Failed to connect to bus: No medium found' >&2; exit 1; }
+case $2 in
+  show | is-active)
+    if [ "$(wc -l < "$ROOT/states")" -gt 1 ]; then
+      sed 1d "$ROOT/states" > "$ROOT/rest"; mv "$ROOT/rest" "$ROOT/states"
+    fi
+    [ -n "$state" ] || silent
+    [ "$state" != deaf ] || state=active
+    if [ "$2" = is-active ]; then [ "$state" = active ] || exit 3; exit 0; fi
+    echo "$state" ;;
+  *) case $state in '' | deaf) silent ;; esac; echo "$2" >> "$ROOT/heard" ;;
+esac"""
 
 
 def _observe_stubbed_node(
@@ -1699,6 +1718,71 @@ esac"""
 
                 self.assertEqual(lost, started.answer_lost)
                 self.assertEqual(lost, stopped.answer_lost)
+
+    def _stop_unit(
+        self, *states: str, force: bool = False, timeout: float = 30
+    ) -> tuple[CommandResult, list[str]]:
+        """Run the real stop script while systemd reports ``states`` in turn.
+
+        The last state stays, and an empty one is no answer. Returns the result and
+        the requests that systemd heard.
+        """
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "states").write_text("\n".join(states) + "\n")
+            (root / "heard").touch()
+            install_stubs(root, {"systemctl": _SYSTEMCTL_STUB, "sleep": ":"})
+            executor = BashExecutor(
+                {"PATH": f"{root}:/usr/bin:/bin", "ROOT": str(root)}
+            )
+            with patch("controller.runners.systemd_user._STOP_GRACE_SECONDS", 0):
+                result = SystemdUserRunner(executor, {}).stop_unit(
+                    "spark-1", "dgx-model-x", timeout_seconds=timeout, force=force
+                )
+            return result, (root / "heard").read_text().split()
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_unit_counts_as_stopped_only_when_systemd_says_so(self) -> None:
+        for states in (
+            ("inactive",),
+            ("failed",),
+            ("active", "deactivating", "inactive"),
+            ("active", "", "active", "inactive"),
+        ):
+            with self.subTest(states):
+                result, _ = self._stop_unit(*states)
+
+                self.assertEqual(CommandResult(True, "stopped"), result)
+
+        result, _ = self._stop_unit("deactivating", timeout=1)
+
+        self.assertEqual(
+            CommandResult(False, "stop-timeout", "unit_stop_timeout"), result
+        )
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_silent_systemd_is_a_failed_stop(self) -> None:
+        message = "systemd did not answer, so the unit may still run"
+        self.assertEqual(message, safe_text(message))
+        for states, force in ((("",), False), (("",), True), (("active", ""), False)):
+            with self.subTest(states, force=force):
+                result, _ = self._stop_unit(*states, force=force, timeout=1)
+
+                self.assertEqual(
+                    CommandResult(False, message, "unit_stop_failed"), result
+                )
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_stop_is_requested_until_systemd_accepts_it(self) -> None:
+        for states, force, heard in (
+            (("active", "deactivating", "inactive"), False, ["stop"]),
+            (("active", "deactivating", "inactive"), True, ["stop", "kill"]),
+            (("active", "", "active", "inactive"), False, ["stop"]),
+            (("", "", "active", "inactive"), False, ["stop"]),
+            (("deaf", "active", "inactive"), False, ["stop"]),
+        ):
+            with self.subTest(states, force=force):
+                self.assertEqual(heard, self._stop_unit(*states, force=force)[1])
 
     def test_per_node_recipe_requires_an_overlay_for_every_node(self) -> None:
         with self.assertRaises(ValueError):

@@ -18,6 +18,10 @@ from controller.transport.ssh import SSH_FAILED, SSHExecutionError, SSHExecutor
 UNIT_RE = re.compile(r"dgx-model-[a-z0-9][a-z0-9-]{0,62}\Z")
 RECIPE_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,95}\Z")
 
+# systemd kills a unit that ignores a stop at the stop timeout. The script waits
+# longer, so that it sees the unit end.
+_STOP_GRACE_SECONDS = 3
+
 
 @dataclass(frozen=True)
 class ScriptUnitRecipe:
@@ -98,25 +102,31 @@ systemd-run --user --unit={shlex.quote(unit_name)} --collect \\
         force: bool = False,
     ) -> CommandResult:
         service = shlex.quote(_service_name(unit_name))
-        force_lines = ""
+        request = f"systemctl --user stop --no-block {service}"
         if force:
-            force_lines = (
-                f"systemctl --user kill --kill-whom=all --signal=KILL {service} "
-                "2>/dev/null || true\n"
+            request += (
+                " && systemctl --user kill --kill-whom=all --signal=KILL " + service
             )
+        # `show` prints a state also for a missing unit, and nothing if systemd does
+        # not answer. A request that systemd did not accept is sent again.
         script = f"""set -eu
-if ! systemctl --user show {service} >/dev/null 2>&1; then
-  printf '%s\\n' 'already-stopped'
-  exit 0
-fi
-systemctl --user stop --no-block {service} || true
-{force_lines}deadline=$((SECONDS + {max(1, int(timeout_seconds))}))
-while systemctl --user is-active --quiet {service}; do
+deadline=$((SECONDS + {int(timeout_seconds) + _STOP_GRACE_SECONDS}))
+accepted=
+while :; do
+  if [ -z "$accepted" ]; then
+    error=$({{ {request}; }} 2>&1) && accepted=yes
+  fi
+  state=$(systemctl --user show {service} -p ActiveState --value 2>/dev/null) || true
+  case "$state" in inactive|failed) break ;; esac
   if [ "$SECONDS" -ge "$deadline" ]; then
-    printf '%s\\n' 'stop-timeout' >&2
+    if [ -z "$state" ]; then
+      printf '%s\\n' 'systemd did not answer, so the unit may still run' >&2
+      exit 1
+    fi
+    printf '%s\\n' "$error" 'stop-timeout' >&2
     exit 75
   fi
-  sleep 1
+  sleep 0.2
 done
 printf '%s\\n' 'stopped'
 """
