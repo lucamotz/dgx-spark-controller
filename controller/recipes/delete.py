@@ -3,12 +3,12 @@
 
 """Journaled recipe deletion: generated profiles, node files and artifacts.
 
-A delete removes every generated profile of a recipe together with its recipe
-directory on each node, then the directories that earlier unregistered
-prepares left. With ``remove_artifacts`` it also removes the weights, the
-runtime image and the cache volume that nothing else on a node still needs.
+A delete removes every generated profile of a recipe with its recipe directory
+on each node, then the directories that earlier unregistered prepares left.
+With ``remove_artifacts`` it also removes the weights, the runtime image and
+the cache volume that nothing else on a node still needs.
 
-A delete holds node leases (never the cluster lease) while it removes files a
+It holds node leases (never the cluster lease) while it removes files a
 lifecycle operation could use, and refuses while a deployment of one of the
 recipe's profiles is not stopped. Every removal step is idempotent, so a
 delete that failed or was interrupted can simply run again.
@@ -18,8 +18,8 @@ from __future__ import annotations
 
 import contextlib
 import threading
-from collections.abc import Callable, Iterable, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 from controller.domain import ModelProfile, NodeConfig
@@ -31,30 +31,22 @@ from controller.operations import (
     OperationState,
 )
 from controller.persistence import OperationJournal
+from controller.recipes.artifacts import artifact_candidates, artifact_references
 from controller.recipes.generated import GeneratedProfile, GeneratedProfileStore
 from controller.recipes.journaling import (
     UnregisteredPrepare,
-    error_details,
     finish_cancelled,
     finish_unless_terminal,
     note,
+    operation_error,
     unregistered_prepares,
 )
-from controller.recipes.nodeops import (
-    RecipeNodeOps,
-    RemovalResult,
-    require_removal_target,
-)
-from controller.recipes.render import (
-    model_dir_for,
-    model_dir_name,
-    model_path_for,
-    working_directory_for,
-)
+from controller.recipes.nodeops import RecipeNodeOps
+from controller.recipes.removal_scripts import RemovalResult
+from controller.recipes.render import working_directory_for
 from controller.recipes.spec import (
     BUSY_STATES,
     DRAFT_STATES,
-    IMAGE_REFERENCE_RE,
     RecipeDraft,
     RecipeError,
 )
@@ -63,10 +55,12 @@ from controller.recipes.store import RecipeStore
 LIFECYCLE_ACTIONS = frozenset(
     {OperationAction.LOAD, OperationAction.UNLOAD, OperationAction.RECOVER}
 )
-DELETE_KEYS = frozenset({"remove_artifacts"})
-# Node leases held while a delete removes files a lifecycle operation could use.
 DELETE_LEASE_SECONDS = 900.0
-_ARTIFACT_LABELS = {"weights": "weights", "image": "runtime image"}
+_ARTIFACT_LABELS = {
+    "weights": "weights",
+    "image": "runtime image",
+    "cache-volume": "cache volume",
+}
 _ARTIFACT_OUTCOMES = {
     "removed": "removed",
     "absent": "already absent",
@@ -76,7 +70,7 @@ _ARTIFACT_OUTCOMES = {
 
 def delete_options(body: Mapping[str, Any]) -> bool:
     """Validate a delete request body and return its ``remove_artifacts`` flag."""
-    if not isinstance(body, Mapping) or set(body) - DELETE_KEYS:
+    if not isinstance(body, Mapping) or set(body) - {"remove_artifacts"}:
         raise RecipeError(
             "invalid_request", "Send only the optional 'remove_artifacts' flag."
         )
@@ -87,146 +81,81 @@ def delete_options(body: Mapping[str, Any]) -> bool:
 
 
 @dataclass(frozen=True)
-class _ArtifactReference:
-    """Weights and an image that something other than the deleted recipe needs."""
+class _DeleteRun:
+    """What one delete removes, read once at its start."""
 
-    node_ids: frozenset[str] | None  # None: any node
-    paths: frozenset[str]
-    images: frozenset[str]
+    operation_id: str
+    draft: RecipeDraft
+    ops: RecipeNodeOps
+    nodes: Mapping[str, NodeConfig]
+    profiles: Mapping[str, GeneratedProfile]
+    leftovers: list[UnregisteredPrepare]
 
-    def needs_model(self, node_id: str, model_path: str) -> bool:
-        return (self.node_ids is None or node_id in self.node_ids) and any(
-            path == model_path or path.startswith(f"{model_path}/")
-            for path in self.paths
-        )
-
-    def needs_image(self, node_id: str, image: str) -> bool:
-        return (self.node_ids is None or node_id in self.node_ids) and (
-            image in self.images
-        )
-
-
-@dataclass
-class _ArtifactCandidates:
-    """Weights and images a delete may remove, per configured node."""
-
-    models: dict[str, set[tuple[str, str]]] = field(default_factory=dict)
-    images: dict[str, set[str]] = field(default_factory=dict)
-    outside: set[str] = field(default_factory=set)
-
-    def add(
-        self,
-        node_id: str,
-        node: NodeConfig | None,
-        model_root: str,
-        model_dir: str,
-        image: str,
-    ) -> None:
-        """Accept weights only below a model root configured for that node."""
-        if node is None:
-            return
-        root = model_root.rstrip("/")
-        try:
-            require_removal_target(model_root=root, model_dir=model_dir)
-        except ValueError:
-            self.outside.add(node_id)
-            return
-        if root not in {item.rstrip("/") for item in node.model_roots}:
-            self.outside.add(node_id)
-            return
-        self.models.setdefault(node_id, set()).add((root, model_dir))
-        if IMAGE_REFERENCE_RE.fullmatch(image):
-            self.images.setdefault(node_id, set()).add(image)
+    @property
+    def node_ids(self) -> list[str]:
+        """Every configured node that may hold files of the recipe."""
+        node_ids = set(self.draft.placement.node_ids)
+        node_ids.update(*(item.node_ids for item in self.profiles.values()))
+        node_ids.update(*(item.node_ids for item in self.leftovers))
+        return sorted(node_ids & self.nodes.keys())
 
 
+@dataclass(frozen=True, kw_only=True)
 class DeleteRunner:
     """Runs delete-recipe operations on the recipe worker thread."""
 
-    def __init__(
-        self,
-        *,
-        journal: OperationJournal,
-        store: RecipeStore,
-        generated: GeneratedProfileStore,
-        nodes: Callable[[], Mapping[str, NodeConfig]],
-        node_ops: Callable[[], RecipeNodeOps],
-        stopping: threading.Event,
-        reviewed_profiles: Callable[[], Mapping[str, ModelProfile]],
-        on_profiles_removed: Callable[[list[str]], None],
-    ) -> None:
-        self.journal = journal
-        self.store = store
-        self.generated = generated
-        self._nodes = nodes
-        self._node_ops = node_ops
-        self._stopping = stopping
-        self._reviewed_profiles = reviewed_profiles
-        self._on_profiles_removed = on_profiles_removed
+    journal: OperationJournal
+    store: RecipeStore
+    generated: GeneratedProfileStore
+    nodes: Callable[[], Mapping[str, NodeConfig]]
+    node_ops: Callable[[], RecipeNodeOps]
+    stopping: threading.Event
+    reviewed_profiles: Callable[[], Mapping[str, ModelProfile]]
+    on_profiles_removed: Callable[[list[str]], None]
 
     def run(self, operation_id: str) -> None:
         """Run a queued delete to a terminal record, unless shutting down."""
         record: OperationRecord | None = None
-        locked = False
+        leased = False
         try:
-            if self._stopping.is_set():
+            if self.stopping.is_set():
                 return
             record, claimed = self.journal.claim_operation(operation_id)
             if not claimed:
                 if record.state.terminal:
                     self.settle_draft(record, "Deletion was cancelled.")
                 return
-            draft = self.store.get(str(record.request.get("draft_id", "")))
-            ops = self._node_ops()
-            nodes = self._nodes()
-            targets = self.generated.for_draft(draft)
-            leftovers = unregistered_prepares(
-                self.journal, self.generated, draft.draft_id, targets
-            )
-            remove_artifacts = record.request.get("remove_artifacts") is True
-            node_ids = sorted(
-                {node_id for item in targets.values() for node_id in item.node_ids}
-                | {node_id for item in leftovers for node_id in item.node_ids}
-                | set(draft.placement.node_ids)
-            )
-            configured = [node_id for node_id in node_ids if node_id in nodes]
+            run = self._plan(record)
             self.journal.advance(
                 operation_id,
                 phase=OperationPhase.DELETING,
                 code="delete_started",
                 message=(
-                    f"Deleting {draft.display_name} and {len(targets)} generated "
-                    f"profile(s) on {len(configured)} node(s)."
+                    f"Deleting {run.draft.display_name} and {len(run.profiles)} "
+                    f"generated profile(s) on {len(run.node_ids)} node(s)."
                 ),
-                details={"profile_ids": sorted(targets)},
+                details={"profile_ids": sorted(run.profiles)},
             )
-            self._lock(operation_id, configured)
-            locked = True
+            self._lease_nodes(run)
+            leased = True
             # Checked again under the node leases: a lifecycle operation that
             # was queued after the request was accepted cannot slip through.
-            self.require_not_in_use(targets)
-            deleted, kept = self._delete_profiles(
-                operation_id, ops, nodes, configured, targets
-            )
-            kept_directories = self._delete_unregistered_directories(
-                operation_id, ops, nodes, configured, leftovers
-            )
+            self.require_not_in_use(run.profiles)
+            deleted, kept = self._delete_profiles(run)
+            kept_directories = self._delete_unregistered_directories(run)
             artifacts: list[dict[str, str]] = []
-            if remove_artifacts:
-                artifacts = self._delete_artifacts(
-                    operation_id, ops, nodes, configured, draft, targets, deleted
-                )
+            if record.request.get("remove_artifacts") is True:
+                artifacts = self._delete_artifacts(run, deleted)
             result = {
-                "draft_id": draft.draft_id,
+                "draft_id": run.draft.draft_id,
                 "deleted_profiles": deleted,
                 "artifacts": artifacts,
             }
             if kept or kept_directories:
-                self._finish_incomplete(
-                    operation_id, record, kept, kept_directories, result
-                )
+                self._finish_incomplete(record, kept, kept_directories, result)
                 return
             with contextlib.suppress(RecipeError):
-                self.store.delete(draft.draft_id)
+                self.store.delete(run.draft.draft_id)
             self.journal.finish(
                 operation_id,
                 state=OperationState.SUCCEEDED,
@@ -237,29 +166,40 @@ class DeleteRunner:
                 result=result,
             )
         except Exception as error:
-            if self._stopping.is_set():
-                return
-            error_code, message, remediation = error_details(
-                error,
-                code="delete_failed",
-                message="Recipe deletion failed.",
-                remediation="Inspect the operation events, then delete again.",
-            )
-            if record is not None:
-                self.settle_draft(record, "Deletion did not finish.")
-            finish_unless_terminal(
-                self.journal,
-                operation_id,
-                state=OperationState.FAILED,
-                code="delete_failed",
-                message=message,
-                error_code=error_code,
-                remediation=remediation,
-            )
+            if not self.stopping.is_set():
+                self._fail(operation_id, record, error)
         finally:
-            if locked:
+            if leased:
                 with contextlib.suppress(Exception):
                     self.journal.release_locks(operation_id)
+
+    def _plan(self, record: OperationRecord) -> _DeleteRun:
+        draft = self.store.get(str(record.request.get("draft_id", "")))
+        return _DeleteRun(
+            operation_id=record.id,
+            draft=draft,
+            ops=self.node_ops(),
+            nodes=self.nodes(),
+            profiles=self.generated.for_draft(draft),
+            leftovers=unregistered_prepares(
+                self.journal, self.generated, draft.draft_id
+            ),
+        )
+
+    def _fail(
+        self, operation_id: str, record: OperationRecord | None, error: Exception
+    ) -> None:
+        if record is not None:
+            self.settle_draft(record, "Deletion did not finish.")
+        failure = operation_error(
+            error,
+            code="delete_failed",
+            message="Recipe deletion failed.",
+            remediation="Inspect the operation events, then delete again.",
+        )
+        finish_unless_terminal(
+            self.journal, operation_id, failure, code="delete_failed"
+        )
 
     def cancel_queued(self, operation_id: str) -> bool:
         """Cancel a delete that has not started; False if there is none."""
@@ -281,7 +221,7 @@ class DeleteRunner:
         )
         return True
 
-    def interrupted(self, record: OperationRecord) -> None:
+    def finish_interrupted(self, record: OperationRecord) -> None:
         """End a delete that a controller restart cut off while it ran."""
         self.journal.release_locks(record.id)
         self.settle_draft(record, "Deletion was interrupted by a controller restart.")
@@ -315,9 +255,9 @@ class DeleteRunner:
                 draft.with_status(status, message=message, profile_id=profile_id)
             )
 
-    def require_not_in_use(self, profiles: Mapping[str, Any]) -> None:
+    def require_not_in_use(self, profile_ids: Collection[str]) -> None:
         """Refuse while a deployment or lifecycle operation uses a profile."""
-        reason = self._in_use(set(profiles))
+        reason = self._in_use(profile_ids)
         if reason:
             raise RecipeError(
                 "profile_in_use",
@@ -326,7 +266,7 @@ class DeleteRunner:
                 "the recipe.",
             )
 
-    def _in_use(self, profile_ids: set[str]) -> str | None:
+    def _in_use(self, profile_ids: Collection[str]) -> str | None:
         """Why one of ``profile_ids`` cannot be deleted now, if it cannot."""
         if not profile_ids:
             return None
@@ -360,15 +300,14 @@ class DeleteRunner:
             return record.profile_id if record is not None else None
         return None
 
-    def _lock(self, operation_id: str, node_ids: Iterable[str]) -> None:
+    def _lease_nodes(self, run: _DeleteRun) -> None:
         """Take or renew this delete's node leases (never the cluster lease)."""
-        wanted = list(node_ids)
-        if not wanted:
+        if not run.node_ids:
             return
         try:
             self.journal.acquire_locks(
-                operation_id,
-                wanted,
+                run.operation_id,
+                run.node_ids,
                 lease_seconds=DELETE_LEASE_SECONDS,
                 cluster=False,
             )
@@ -382,7 +321,6 @@ class DeleteRunner:
 
     def _finish_incomplete(
         self,
-        operation_id: str,
         record: OperationRecord,
         kept: list[str],
         kept_directories: list[str],
@@ -391,7 +329,7 @@ class DeleteRunner:
         reasons = []
         if kept:
             reasons.append(
-                f"Profile(s) {', '.join(sorted(kept))} were kept because "
+                f"Profile(s) {', '.join(kept)} were kept because "
                 "their node files could not be removed."
             )
         if kept_directories:
@@ -401,7 +339,7 @@ class DeleteRunner:
             )
         self.settle_draft(record, "Deletion did not finish.")
         self.journal.finish(
-            operation_id,
+            record.id,
             state=OperationState.FAILED,
             code="delete_failed",
             message=" ".join(reasons),
@@ -415,111 +353,104 @@ class DeleteRunner:
         )
 
     def _skip_unconfigured(
-        self,
-        operation_id: str,
-        nodes: Mapping[str, NodeConfig],
-        node_id: str,
-        profile_id: str,
+        self, run: _DeleteRun, node_id: str, profile_id: str
     ) -> bool:
         """Whether ``node_id`` left the configuration; its files stay untouched."""
-        if node_id in nodes:
+        if node_id in run.nodes:
             return False
         note(
             self.journal,
-            operation_id,
+            run.operation_id,
             "delete_node_skipped",
             f"{node_id} is no longer configured. Files of {profile_id} "
             "there are left untouched.",
         )
         return True
 
-    def _delete_profiles(
-        self,
-        operation_id: str,
-        ops: RecipeNodeOps,
-        nodes: Mapping[str, NodeConfig],
-        configured: list[str],
-        targets: Mapping[str, GeneratedProfile],
-    ) -> tuple[list[str], list[str]]:
+    def _delete_profiles(self, run: _DeleteRun) -> tuple[list[str], list[str]]:
         """Remove each profile's node directories, then its profile file.
 
         A profile file is removed only after every configured node's directory
         is gone, so a failed delete leaves a registered profile that can be
         deleted again rather than files nothing points to.
+
+        Returns:
+            The deleted and the kept profile ids.
+
         """
         deleted: list[str] = []
         kept: list[str] = []
         homes: dict[str, str] = {}
-        for profile_id, generated in sorted(targets.items()):
-            problems: list[str] = []
-            for node_id in generated.node_ids:
-                if self._skip_unconfigured(operation_id, nodes, node_id, profile_id):
-                    continue
-                self._lock(operation_id, configured)
-                if node_id not in homes:
-                    try:
-                        homes[node_id] = ops.remote_home(node_id)
-                    except Exception:
-                        problems.append(f"{node_id} (unreachable)")
-                        continue
-                expected = working_directory_for(homes[node_id], profile_id)
-                if generated.profile.runner.working_directory != expected:
-                    problems.append(f"{node_id} (working-directory-mismatch)")
-                    continue
-                result = ops.remove_recipe_directory(
-                    node_id,
-                    homes[node_id],
-                    profile_id,
-                    prepare_id=generated.prepare_id,
-                )
-                if not result.ok:
-                    problems.append(f"{node_id} ({result.detail})")
+        for profile_id, generated in sorted(run.profiles.items()):
+            problems = self._remove_profile_directories(run, generated, homes)
             if problems:
                 kept.append(profile_id)
                 note(
                     self.journal,
-                    operation_id,
+                    run.operation_id,
                     "profile_kept",
                     f"Kept {profile_id}: its recipe directory could not be removed "
                     f"on {', '.join(problems)}.",
                 )
                 continue
-            with contextlib.suppress(FileNotFoundError):
-                generated.path.unlink()
+            generated.path.unlink(missing_ok=True)
             deleted.append(profile_id)
             note(
                 self.journal,
-                operation_id,
+                run.operation_id,
                 "profile_deleted",
                 f"Deleted generated profile {profile_id} and its recipe directories.",
             )
         if deleted:
             # A reload problem is reported by the host; the files are gone.
             with contextlib.suppress(Exception):
-                self._on_profiles_removed(deleted)
+                self.on_profiles_removed(deleted)
         return deleted, kept
 
-    def _delete_unregistered_directories(
-        self,
-        operation_id: str,
-        ops: RecipeNodeOps,
-        nodes: Mapping[str, NodeConfig],
-        configured: list[str],
-        leftovers: list[UnregisteredPrepare],
+    def _remove_profile_directories(
+        self, run: _DeleteRun, generated: GeneratedProfile, homes: dict[str, str]
     ) -> list[str]:
+        """Remove one profile's directory on each node; return what refused.
+
+        ``homes`` caches the home directory per node.
+        """
+        profile_id = generated.profile_id
+        problems: list[str] = []
+        for node_id in generated.node_ids:
+            if self._skip_unconfigured(run, node_id, profile_id):
+                continue
+            self._lease_nodes(run)
+            if node_id not in homes:
+                try:
+                    homes[node_id] = run.ops.remote_home(node_id)
+                except Exception:
+                    problems.append(f"{node_id} (unreachable)")
+                    continue
+            expected = working_directory_for(homes[node_id], profile_id)
+            if generated.profile.runner.working_directory != expected:
+                problems.append(f"{node_id} (working-directory-mismatch)")
+                continue
+            result = run.ops.remove_recipe_directory(
+                node_id, homes[node_id], profile_id, prepare_id=generated.prepare_id
+            )
+            if not result.ok:
+                problems.append(f"{node_id} ({result.detail})")
+        return problems
+
+    def _delete_unregistered_directories(self, run: _DeleteRun) -> list[str]:
         """Remove directories earlier prepares left; return the nodes that refused."""
         problems: list[str] = []
         homes: dict[str, str] = {}
-        for profile_id, prepare_id, node_ids in leftovers:
+        for profile_id, prepare_id, node_ids in run.leftovers:
             removed: list[str] = []
             for node_id in node_ids:
-                if self._skip_unconfigured(operation_id, nodes, node_id, profile_id):
+                if self._skip_unconfigured(run, node_id, profile_id):
                     continue
-                self._lock(operation_id, configured)
+                self._lease_nodes(run)
                 try:
                     if node_id not in homes:
-                        homes[node_id] = ops.remote_home(node_id)
-                    result = ops.remove_recipe_directory(
+                        homes[node_id] = run.ops.remote_home(node_id)
+                    result = run.ops.remove_recipe_directory(
                         node_id, homes[node_id], profile_id, prepare_id=prepare_id
                     )
                 except Exception:
@@ -531,163 +462,66 @@ class DeleteRunner:
             if removed:
                 note(
                     self.journal,
-                    operation_id,
+                    run.operation_id,
                     "prepare_directory_removed",
-                    f"Removed the recipe directory an earlier prepare left on "
+                    "Removed the recipe directory an earlier prepare left on "
                     f"{', '.join(removed)}.",
                 )
         return problems
 
     def _delete_artifacts(
-        self,
-        operation_id: str,
-        ops: RecipeNodeOps,
-        nodes: Mapping[str, NodeConfig],
-        configured: list[str],
-        draft: RecipeDraft,
-        targets: Mapping[str, GeneratedProfile],
-        deleted: list[str],
+        self, run: _DeleteRun, deleted: list[str]
     ) -> list[dict[str, str]]:
-        """Remove weights, images and the cache volume nothing else needs.
-
-        Candidates come from the deleted profiles and the draft itself (a
-        failed prepare may have downloaded weights). Weights are removed only
-        below a model root configured for that node, and nothing is removed
-        while another profile or a prepared or preparing draft on that node
-        still references it.
-        """
-        candidates = _artifact_candidates(nodes, draft, targets, deleted)
-        references = self._artifact_references(draft.draft_id, set(deleted))
-        remaining = self.generated.load()
+        """Remove weights, images and the cache volume nothing else needs."""
+        ops = run.ops
+        deleted_profiles = [run.profiles[profile_id] for profile_id in deleted]
+        candidates = artifact_candidates(run.nodes, run.draft, deleted_profiles)
+        remaining = self.generated.load().values()
+        profiles = [item.profile for item in remaining]
+        profiles += self.reviewed_profiles().values()
+        references = artifact_references(
+            self.nodes(),
+            [item for item in profiles if item.profile_id not in deleted],
+            [item for item in self.store.list() if item.draft_id != run.draft.draft_id],
+        )
         report: list[dict[str, str]] = []
 
         def record(node_id: str, kind: str, result: RemovalResult) -> None:
             report.append({"node_id": node_id, "kind": kind, "state": result.state})
-            label = _ARTIFACT_LABELS.get(kind, "cache volume")
-            detail = _ARTIFACT_OUTCOMES.get(result.state, f"kept ({result.detail})")
+            outcome = _ARTIFACT_OUTCOMES.get(result.state, f"kept ({result.detail})")
             note(
                 self.journal,
-                operation_id,
+                run.operation_id,
                 "artifact_" + result.state.replace("-", "_"),
-                f"{node_id}: {label} {detail}.",
+                f"{node_id}: {_ARTIFACT_LABELS[kind]} {outcome}.",
             )
 
         in_use = RemovalResult("in-use")
-        for node_id in configured:
-            self._lock(operation_id, configured)
+        for node_id in run.node_ids:
+            self._lease_nodes(run)
             if node_id in candidates.outside:
                 record(
                     node_id, "weights", RemovalResult("refused", "outside-model-root")
                 )
             for model_root, model_dir in sorted(candidates.models.get(node_id, ())):
                 model_path = f"{model_root}/{model_dir}"
-                if any(ref.needs_model(node_id, model_path) for ref in references):
-                    record(node_id, "weights", in_use)
-                else:
-                    record(
-                        node_id,
-                        "weights",
-                        ops.remove_model_directory(node_id, model_root, model_dir),
-                    )
+                needed = any(ref.needs_model(node_id, model_path) for ref in references)
+                record(
+                    node_id,
+                    "weights",
+                    in_use
+                    if needed
+                    else ops.remove_model_directory(node_id, model_root, model_dir),
+                )
             for image in sorted(candidates.images.get(node_id, ())):
-                if any(ref.needs_image(node_id, image) for ref in references):
-                    record(node_id, "image", in_use)
-                else:
-                    record(node_id, "image", ops.remove_image(node_id, image))
-            lost_profile = any(
-                node_id in targets[profile_id].node_ids for profile_id in deleted
-            )
-            still_used = any(node_id in item.node_ids for item in remaining.values())
+                needed = any(ref.needs_image(node_id, image) for ref in references)
+                record(
+                    node_id,
+                    "image",
+                    in_use if needed else ops.remove_image(node_id, image),
+                )
+            lost_profile = any(node_id in item.node_ids for item in deleted_profiles)
+            still_used = any(node_id in item.node_ids for item in remaining)
             if lost_profile and not still_used:
                 record(node_id, "cache-volume", ops.remove_cache_volume(node_id))
         return report
-
-    def _artifact_references(
-        self, draft_id: str, deleted: set[str]
-    ) -> list[_ArtifactReference]:
-        """Everything that still needs weights or images after this delete."""
-        references: list[_ArtifactReference] = []
-        profiles: list[ModelProfile] = [
-            item.profile for item in self.generated.load().values()
-        ]
-        profiles.extend(self._reviewed_profiles().values())
-        for profile in profiles:
-            if profile.profile_id in deleted:
-                continue
-            allowed = profile.node_selector.allowed_node_ids
-            references.append(
-                _ArtifactReference(
-                    node_ids=frozenset(allowed) if allowed else None,
-                    paths=frozenset(
-                        (
-                            profile.artifact.primary_path,
-                            *profile.artifact.required_files,
-                        )
-                    ),
-                    images=frozenset(
-                        {profile.runner.image_digest}
-                        if profile.runner.image_digest
-                        else ()
-                    ),
-                )
-            )
-        nodes = self._nodes()
-        for other in self.store.list():
-            if other.draft_id == draft_id or other.status not in {
-                "prepared",
-                "preparing",
-            }:
-                continue
-            paths = {
-                model_path_for(nodes[node_id].model_roots[0], other)
-                for node_id in other.placement.node_ids
-                if node_id in nodes and nodes[node_id].model_roots
-            }
-            references.append(
-                _ArtifactReference(
-                    node_ids=frozenset(other.placement.node_ids),
-                    paths=frozenset(paths),
-                    images=frozenset({other.runtime.reference}),
-                )
-            )
-        return references
-
-
-def _artifact_candidates(
-    nodes: Mapping[str, NodeConfig],
-    draft: RecipeDraft,
-    targets: Mapping[str, GeneratedProfile],
-    deleted: list[str],
-) -> _ArtifactCandidates:
-    """Weights and images of the deleted profiles and of the draft itself."""
-    candidates = _ArtifactCandidates()
-    for profile_id in deleted:
-        profile = targets[profile_id].profile
-        try:
-            model_dir = model_dir_name(
-                profile.provenance.get("hf_repo", ""),
-                profile.provenance.get("hf_revision", ""),
-            )
-        except ValueError:
-            model_dir = ""
-        suffix = f"/{model_dir}/config.json"
-        model_root = profile.artifact.primary_path.removesuffix(suffix)
-        image = profile.runner.image_digest or ""
-        for node_id in targets[profile_id].node_ids:
-            if not model_dir or model_root == profile.artifact.primary_path:
-                candidates.outside.add(node_id)
-            else:
-                candidates.add(
-                    node_id, nodes.get(node_id), model_root, model_dir, image
-                )
-    for node_id in draft.placement.node_ids:
-        node = nodes.get(node_id)
-        if node is not None and node.model_roots:
-            candidates.add(
-                node_id,
-                node,
-                node.model_roots[0],
-                model_dir_for(draft),
-                draft.runtime.reference,
-            )
-    return candidates

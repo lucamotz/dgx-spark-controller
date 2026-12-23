@@ -3,31 +3,20 @@
 
 """Recipe builder service: drafts, catalog lookups, prepare and delete.
 
-The service turns a pasted Hugging Face link plus a chosen vLLM release (or an
-operator-pinned local image) into a validated draft, then runs a journaled
-*prepare* operation that pulls the digest-pinned image (or builds the local
-one) and downloads the pinned weights on every selected node, installs the
-pinned recipe scripts, and registers a generated profile. Loading
-that profile afterwards uses the ordinary orchestrated lifecycle (preflight,
-stop conflicts, verify memory recovery, start, verify readiness).
-
-Preparation and deletion share one dedicated worker, so a long download never
-blocks an unload or load of the currently served model; neither ever stops,
-starts, or adopts a model process. A failed or cancelled prepare removes its
-own node directory, a restarted controller reattaches to prepare units that
-are still running, and a journaled *delete-recipe* operation removes a
-recipe's generated profiles and node files, optionally with the weights and
-image that nothing else on a node still references.
+A draft combines a Hugging Face model, a vLLM release or local image, and a
+placement. Preparing it downloads both on the nodes and registers a generated
+profile, which the ordinary orchestrated lifecycle then loads.
 
 This module keeps the drafts, request validation and operation bookkeeping;
 :mod:`controller.recipes.prepare` and :mod:`controller.recipes.delete` run the
-two operations on the worker.
+two journaled operations. Both share one dedicated worker, so a long download
+never blocks loading or unloading a model, and neither ever starts, stops or
+adopts a model process.
 """
 
 from __future__ import annotations
 
 import threading
-import time
 from collections.abc import Callable, Collection, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
@@ -66,7 +55,6 @@ from controller.recipes.spec import (
     RecipeRuntime,
     RecipeSettings,
     settings_from_mapping,
-    validate_node_selection,
 )
 from controller.recipes.store import RecipeStore
 
@@ -105,17 +93,14 @@ class RecipeService:
         poll_interval_seconds: float = 5.0,
         prepare_timeout_seconds: float = 6 * 3600.0,
         progress_interval_seconds: float = 15.0,
-        sleep: Callable[[float], None] | None = None,
-        monotonic: Callable[[], float] = time.monotonic,
     ) -> None:
         self.store = store
         self.journal = journal
         self.catalog = catalog
-        self.generated_profiles_dir = Path(generated_profiles_dir)
         self._nodes = nodes_provider
         self._node_ops = node_ops_provider
         self._local_images = local_images
-        self._generated = GeneratedProfileStore(self.generated_profiles_dir)
+        self._generated = GeneratedProfileStore(generated_profiles_dir)
         self._mutex = threading.RLock()
         self._cancel: dict[str, threading.Event] = {}
         self._live: set[str] = set()
@@ -133,8 +118,6 @@ class RecipeService:
             poll_interval_seconds=poll_interval_seconds,
             prepare_timeout_seconds=prepare_timeout_seconds,
             progress_interval_seconds=progress_interval_seconds,
-            sleep=sleep,
-            monotonic=monotonic,
         )
         self._delete = DeleteRunner(
             journal=journal,
@@ -155,12 +138,9 @@ class RecipeService:
     def inspect_model(self, link: Any) -> dict[str, Any]:
         """Resolve a Hugging Face link to pinned metadata and memory-fit estimates.
 
-        The estimates cover each node count up to the configured nodes (at most
-        ``MAX_PLACEMENT_NODES``) with tensor parallelism and, for a model with
-        routed experts, from two nodes with expert parallelism; for a model
-        with Engram layers, each again with the Engram tables on disk. When the
-        shard headers cannot be read, the estimates that need them are unknown
-        and a warning says why.
+        There is one estimate per node count, parallelism mode and Engram table
+        location the model supports. When the shard headers cannot be read, the
+        estimates that need them are unknown and a warning says why.
         """
         info = self._model_info(link)
         try:
@@ -207,7 +187,6 @@ class RecipeService:
         }
 
     def list_local_images(self) -> dict[str, Any]:
-        """Operator-pinned local images a draft may name by id."""
         return {"items": self._local_images.items() if self._local_images else []}
 
     # ------------------------------------------------------------------- drafts
@@ -221,7 +200,7 @@ class RecipeService:
         ]
 
     def get_draft(self, draft_id: str) -> dict[str, Any]:
-        return self._draft_resource(self.store.get(draft_id), self._generated.load())
+        return self._draft_resource(self.store.get(draft_id))
 
     def create_draft(self, body: Mapping[str, Any]) -> dict[str, Any]:
         _require_keys(body, required={"model_link", "node_ids"})
@@ -232,7 +211,7 @@ class RecipeService:
                 "invalid_request",
                 "Recipe field 'release_tag' or 'local_image' is required.",
             )
-        placement = self._placement(body["node_ids"], body.get("head_node_id"))
+        placement = self._selected_placement(body["node_ids"], body.get("head_node_id"))
         nodes = self._nodes()
         base = _default_settings(
             info, [nodes[node_id] for node_id in placement.node_ids]
@@ -240,9 +219,10 @@ class RecipeService:
         settings = settings_from_mapping(body.get("settings") or {}, base=base)
         draft = RecipeDraft(
             draft_id=self.store.new_draft_id(),
-            display_name=_display_name(body.get("display_name"), _model_name(info)),
-            served_alias=_alias(
-                body.get("served_alias"), huggingface.default_served_alias(info)
+            display_name=_name_or_default(body.get("display_name"), _model_name(info)),
+            served_alias=_alias_or_default(
+                body.get("served_alias"),
+                huggingface.default_served_alias(info),
             ),
             model=model,
             runtime=runtime,
@@ -250,7 +230,7 @@ class RecipeService:
             settings=settings,
         )
         self._check_draft_against_nodes(draft)
-        return self._draft_resource(self.store.save(draft), self._generated.load())
+        return self._draft_resource(self.store.save(draft))
 
     def update_draft(self, draft_id: str, body: Mapping[str, Any]) -> dict[str, Any]:
         _require_keys(body, required=set())
@@ -265,32 +245,30 @@ class RecipeService:
             runtime = self._selected_runtime(body, draft.runtime) or draft.runtime
             placement = draft.placement
             if "node_ids" in body or "head_node_id" in body:
-                placement = self._placement(
+                placement = self._selected_placement(
                     body.get("node_ids", list(draft.placement.node_ids)),
                     body.get("head_node_id", draft.placement.head_node_id),
                 )
             settings = settings_from_mapping(
                 body.get("settings") or {}, base=draft.settings
             )
-            updated = RecipeDraft(
-                draft_id=draft.draft_id,
-                display_name=_display_name(
+            updated = replace(
+                draft,
+                display_name=_name_or_default(
                     body.get("display_name"), draft.display_name
                 ),
-                served_alias=_alias(body.get("served_alias"), draft.served_alias),
+                served_alias=_alias_or_default(
+                    body.get("served_alias"), draft.served_alias
+                ),
                 model=model,
                 runtime=runtime,
                 placement=placement,
                 settings=settings,
                 status="draft",
-                profile_id=draft.profile_id,
-                last_operation_id=draft.last_operation_id,
-                created_at=draft.created_at,
+                message="",
             )
             self._check_draft_against_nodes(updated)
-            return self._draft_resource(
-                self.store.save(updated), self._generated.load()
-            )
+            return self._draft_resource(self.store.save(updated))
 
     def delete_draft(self, draft_id: str) -> None:
         """Delete a draft that never produced a profile; nothing runs remotely."""
@@ -321,18 +299,7 @@ class RecipeService:
         with self._mutex:
             self._require_open()
             self._require_nodes_configured("preparing")
-            if any(
-                record.action is OperationAction.UPDATE
-                for record in self.journal.list_operations(
-                    states=[OperationState.QUEUED, OperationState.RUNNING]
-                )
-            ):
-                # The update reboots the nodes under any download.
-                raise RecipeError(
-                    "update_in_progress",
-                    "A cluster update is queued or running.",
-                    "Prepare the recipe after the update finishes.",
-                )
+            self._require_no_cluster_update()
             draft = self.store.get(draft_id)
             self._check_draft_against_nodes(draft)
             if draft.runtime.local_image is not None:
@@ -367,7 +334,7 @@ class RecipeService:
                 )
             )
             cancel = self._cancel[operation.id] = threading.Event()
-            self._start(operation.id, self._prepare.run, draft.draft_id, cancel)
+            self._queue_run(operation.id, self._prepare.run, draft.draft_id, cancel)
             return operation
 
     def submit_delete(
@@ -375,20 +342,7 @@ class RecipeService:
     ) -> OperationRecord:
         """Queue a journaled delete of a recipe and everything it generated.
 
-        Args:
-            draft_id: The recipe draft to delete.
-            body: ``{}`` or ``{"remove_artifacts": bool}``.
-            idempotency_key: The validated ``Idempotency-Key`` header.
-
-        Returns:
-            The queued (or, for a repeated key, existing) operation.
-
-        Raises:
-            RecipeError: ``profile_in_use`` while a deployment of one of the
-                recipe's profiles is not stopped or a lifecycle operation for
-                it is queued or running; ``recipe_busy`` while the recipe is
-                being prepared or deleted.
-
+        ``body`` is ``{}`` or ``{"remove_artifacts": bool}``.
         """
         remove_artifacts = delete_options(body)
         with self._mutex:
@@ -423,20 +377,17 @@ class RecipeService:
                     last_operation_id=operation.id,
                 )
             )
-            self._start(operation.id, self._delete.run)
+            self._queue_run(operation.id, self._delete.run)
             return operation
 
     def cancel_operation(self, operation_id: str) -> bool:
-        """Cancel a recipe operation if this service owns it.
+        """Cancel a queued or running prepare, or a queued delete.
 
-        A queued or running prepare is signalled and stops its node units at
-        its next poll, or its local image build or copy at once. A queued
-        delete is cancelled at once; a running delete is short and finishes
-        on its own.
+        A running delete is short and finishes on its own.
 
         Returns:
-            False if this service does not own a cancellable operation with
-            that id, so the lifecycle application decides instead.
+            False if this service owns no such operation, so the lifecycle
+            application decides instead.
 
         """
         with self._mutex:
@@ -455,13 +406,9 @@ class RecipeService:
     def recover_interrupted(self) -> None:
         """Resolve recipe operations that a controller restart left unfinished.
 
-        Called once at startup, before this process can have started any
-        recipe operation. A queued prepare or delete never reached a node and
-        is cancelled. A running prepare is reattached on the recipe worker: it
-        finishes normally when every node's unit is still running or already
-        succeeded, and ends ``needs-attention`` only when a node's state
-        cannot be read. A running delete ends ``needs-attention``; deleting
-        again is safe because every removal step is idempotent.
+        Called once at startup. A queued operation never reached a node and is
+        cancelled, a running prepare is reattached on the worker, and a running
+        delete ends ``needs-attention``.
         """
         live = self.live_operation_ids()
         stale = self.journal.list_operations(
@@ -472,41 +419,17 @@ class RecipeService:
                 continue
             draft_id = str(record.request.get("draft_id", ""))
             if record.state is OperationState.QUEUED:
-                if record.action is OperationAction.PREPARE:
-                    self._prepare.settle_draft(
-                        draft_id,
-                        record.id,
-                        "draft",
-                        "The controller restarted before this preparation "
-                        "started. Prepare again.",
-                    )
-                else:
-                    self._delete.settle_draft(
-                        record,
-                        "The controller restarted before this deletion started.",
-                    )
-                finish_cancelled(
-                    self.journal,
-                    record.id,
-                    draft_id,
-                    code="queued_operation_interrupted",
-                    message="Controller restart cancelled work that had not started.",
-                )
+                self._cancel_unstarted(record, draft_id)
             elif record.action is OperationAction.PREPARE:
                 with self._mutex:
                     cancel = self._cancel[record.id] = threading.Event()
-                    self._start(record.id, self._prepare.resume, draft_id, cancel)
+                    self._queue_run(record.id, self._prepare.resume, draft_id, cancel)
             else:
-                self._delete.interrupted(record)
+                self._delete.finish_interrupted(record)
         self._settle_busy_drafts()
 
     def close(self, *, wait: bool = False) -> None:
-        """Stop local work without cancelling node-side prepare units.
-
-        A prepare that is still downloading keeps running on its nodes, and its
-        operation stays ``running`` in the journal, so the next controller
-        start reattaches to it. Only an explicit cancel stops a prepare.
-        """
+        """Stop local work; prepare units keep running for the next start."""
         with self._mutex:
             self._closed = True
             self._stopping.set()
@@ -514,7 +437,9 @@ class RecipeService:
 
     # ----------------------------------------------------------------- internal
 
-    def _start(self, operation_id: str, run: Callable[..., None], *args: Any) -> None:
+    def _queue_run(
+        self, operation_id: str, run: Callable[..., None], *args: Any
+    ) -> None:
         """Queue ``run(operation_id, *args)`` on the worker (caller holds the mutex)."""
         self._live.add(operation_id)
         self._worker.submit(self._run_tracked, operation_id, run, *args)
@@ -528,6 +453,28 @@ class RecipeService:
             with self._mutex:
                 self._cancel.pop(operation_id, None)
                 self._live.discard(operation_id)
+
+    def _cancel_unstarted(self, record: OperationRecord, draft_id: str) -> None:
+        """Cancel an operation that was still queued when the controller stopped."""
+        if record.action is OperationAction.PREPARE:
+            self._prepare.settle_draft(
+                draft_id,
+                record.id,
+                "draft",
+                "The controller restarted before this preparation started. "
+                "Prepare again.",
+            )
+        else:
+            self._delete.settle_draft(
+                record, "The controller restarted before this deletion started."
+            )
+        finish_cancelled(
+            self.journal,
+            record.id,
+            draft_id,
+            code="queued_operation_interrupted",
+            message="Controller restart cancelled work that had not started.",
+        )
 
     def _settle_busy_drafts(self) -> None:
         """Release drafts whose preparing or deleting operation already ended."""
@@ -576,6 +523,20 @@ class RecipeService:
         if self._node_ops() is None:
             raise RecipeError(
                 "setup_required", f"Configure nodes before {activity} a recipe."
+            )
+
+    def _require_no_cluster_update(self) -> None:
+        """Refuse a prepare: the update reboots the nodes under any download."""
+        if any(
+            record.action is OperationAction.UPDATE
+            for record in self.journal.list_operations(
+                states=[OperationState.QUEUED, OperationState.RUNNING]
+            )
+        ):
+            raise RecipeError(
+                "update_in_progress",
+                "A cluster update is queued or running.",
+                "Prepare the recipe after the update finishes.",
             )
 
     def _require_node_ops(self) -> RecipeNodeOps:
@@ -636,7 +597,7 @@ class RecipeService:
                     "invalid_request",
                     "Choose either a vLLM release or a local image, not both.",
                 )
-            return self._local_catalog().runtime(body["local_image"])
+            return self._require_local_images().runtime(body["local_image"])
         if "release_tag" not in body and "cuda_variant" not in body:
             return None
         if "release_tag" not in body and current and current.local_image:
@@ -644,20 +605,10 @@ class RecipeService:
                 "invalid_request",
                 "A local image has no CUDA build; choose a vLLM release with it.",
             )
-        return self._runtime(
-            body.get("release_tag", current.release_tag if current else None),
-            body.get("cuda_variant", current.cuda_variant if current else "default"),
+        release_tag = body.get("release_tag", current.release_tag if current else None)
+        cuda_variant = body.get(
+            "cuda_variant", current.cuda_variant if current else "default"
         )
-
-    def _local_build(self, runtime: RecipeRuntime) -> LocalBuild:
-        return self._local_catalog().build(runtime)
-
-    def _local_catalog(self) -> LocalImageCatalog:
-        if self._local_images is None:
-            raise RecipeError("local_image_unknown", "No local images are configured.")
-        return self._local_images
-
-    def _runtime(self, release_tag: Any, cuda_variant: Any) -> RecipeRuntime:
         if not isinstance(release_tag, str) or not isinstance(cuda_variant, str):
             raise RecipeError("invalid_release", "Choose a vLLM release from the list.")
         image = self.catalog.runtime_image(release_tag, cuda_variant)
@@ -668,14 +619,29 @@ class RecipeService:
             cuda_variant=image.cuda_variant,
         )
 
-    def _placement(self, node_ids: Any, head_node_id: Any) -> RecipePlacement:
+    def _local_build(self, runtime: RecipeRuntime) -> LocalBuild:
+        return self._require_local_images().build(runtime)
+
+    def _require_local_images(self) -> LocalImageCatalog:
+        if self._local_images is None:
+            raise RecipeError("local_image_unknown", "No local images are configured.")
+        return self._local_images
+
+    def _selected_placement(self, node_ids: Any, head_node_id: Any) -> RecipePlacement:
         if not isinstance(node_ids, list) or not all(
             isinstance(item, str) for item in node_ids
         ):
             raise RecipeError(
                 "invalid_placement", "node_ids must be a list of configured node ids."
             )
-        validate_node_selection(node_ids, list(self._nodes()))
+        configured = self._nodes()
+        missing = [node_id for node_id in node_ids if node_id not in configured]
+        if missing:
+            raise RecipeError(
+                "node_not_configured",
+                f"Node {missing[0]!r} is not configured.",
+                "Choose nodes from the configured cluster or finish setup first.",
+            )
         head = (
             head_node_id
             if isinstance(head_node_id, str) and head_node_id
@@ -689,10 +655,13 @@ class RecipeService:
     def _draft_resource(
         self,
         draft: RecipeDraft,
-        generated: Mapping[str, GeneratedProfile],
+        generated: Mapping[str, GeneratedProfile] | None = None,
         leftovers: set[str] | None = None,
     ) -> dict[str, Any]:
+        """The API form of a draft; a list reads profiles and leftovers once."""
         item = draft.to_dict()
+        if generated is None:
+            generated = self._generated.load()
         if leftovers is None:
             leftovers = drafts_with_node_files_left(self.journal, self._generated)
         item["node_files_left"] = draft.draft_id in leftovers
@@ -740,13 +709,13 @@ def _require_idle(draft: RecipeDraft, message: str) -> None:
         )
 
 
-def _alias(value: Any, default: str) -> str:
+def _alias_or_default(value: Any, default: str) -> str:
     return _text_or_default(
         value, default, "invalid_alias", "The served model name must be text."
     )
 
 
-def _display_name(value: Any, default: str) -> str:
+def _name_or_default(value: Any, default: str) -> str:
     return _text_or_default(
         value, default, "invalid_recipe", "The recipe name must be text."
     )
@@ -764,7 +733,8 @@ def _default_settings(
     info: huggingface.HFModelInfo, nodes: Collection[NodeConfig]
 ) -> RecipeSettings:
     """Create-time settings for a model on ``nodes``; the UI prefills these."""
-    max_model_len = _suggested_max_model_len(info.max_position_embeddings)
+    default = RecipeSettings.max_model_len
+    max_model_len = min(info.max_position_embeddings or default, default)
     return RecipeSettings(
         max_model_len=max_model_len,
         max_num_batched_tokens=max(8_192, min(max_model_len, 16_384)),
@@ -785,13 +755,5 @@ def _default_port(selected: Collection[NodeConfig]) -> int:
     return max(start, 1024)
 
 
-def _suggested_max_model_len(max_positions: int | None) -> int:
-    default = RecipeSettings.max_model_len
-    return min(max_positions or default, default)
-
-
 def _model_name(info: huggingface.HFModelInfo) -> str:
     return info.repo_id.split("/", 1)[1]
-
-
-__all__ = ["RecipeService", "RecipeError"]

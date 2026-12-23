@@ -1,0 +1,291 @@
+# SPDX-License-Identifier: Apache-2.0
+# SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
+
+"""Parsers and node scripts of prepare runs and of removals."""
+
+from __future__ import annotations
+
+import hashlib
+import shutil
+import tempfile
+import unittest
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from harness import BashExecutor
+from recipe_fakes import DIGEST, IMAGE_ID, stub_bin
+
+from controller.operations import bounded_node_progress
+from controller.recipes.nodeops import (
+    SSHRecipeNodeOps,
+    parse_linger,
+    parse_status,
+)
+from controller.recipes.removal_scripts import parse_removal
+
+
+class PrepareStatusTests(unittest.TestCase):
+    def test_status_parser_keeps_only_allowlisted_keys(self) -> None:
+        values, state = parse_status(
+            "STATE=running\nSECRET=x\nSTEP=pulling\nSTATE=succeeded\n"
+        )
+        self.assertEqual("succeeded", state)
+        self.assertNotIn("SECRET", values)
+
+    def test_linger_and_removal_parsers_accept_only_known_values(self) -> None:
+        self.assertTrue(parse_linger("USER=spark\nLINGER=yes\n").enabled)
+        status = parse_linger("USER=$(id)\nLINGER=maybe\n")
+        self.assertEqual(("", ""), (status.user, status.value))
+        self.assertEqual("removed", parse_removal("RESULT=removed\nREASON=\n").state)
+        refused = parse_removal("RESULT=refused\nREASON=/etc/passwd\n")
+        self.assertEqual(("refused", ""), (refused.state, refused.reason))
+        self.assertEqual("failed", parse_removal("garbage\n").state)
+
+    def test_progress_is_bounded_to_known_nodes_and_fields(self) -> None:
+        progress = bounded_node_progress(
+            {
+                "spark-a": {
+                    "state": "running",
+                    "step": "/home/spark/models",
+                    "downloaded_bytes": -1,
+                    "total_bytes": True,
+                    "path": "/home/spark",
+                },
+                "ghost": {"state": "running"},
+            },
+            ["spark-a", "spark-b"],
+        )
+        self.assertEqual(
+            {
+                "spark-a": {
+                    "state": "running",
+                    "step": "unknown",
+                    "downloaded_bytes": None,
+                    "total_bytes": None,
+                }
+            },
+            progress,
+        )
+        self.assertEqual({}, bounded_node_progress(["spark-a"], ["spark-a"]))
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is required")
+class StopPrepareScriptContractTests(unittest.TestCase):
+    """Stopping a prepare returns only once its download container is gone."""
+
+    def run_stop(self, inspections_while_present: int) -> tuple[bool, list[str]]:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            log = root / "docker.log"
+            # ``container inspect`` succeeds while the container still exists.
+            stub_bin(
+                root,
+                "docker",
+                'echo "$*" >> "$DOCKER_LOG"\n'
+                'if [ "$1 $2" = "container inspect" ]; then\n'
+                '  n=$(grep -c "^container inspect" "$DOCKER_LOG")\n'
+                '  [ "$n" -le "$PRESENT" ]\n'
+                "fi\n",
+            )
+            stub_bin(root, "systemctl", "exit 0\n")
+            bin_dir = stub_bin(root, "sleep", "exit 0\n")
+            executor = BashExecutor(
+                {
+                    "PATH": f"{bin_dir}:/usr/bin:/bin",
+                    "DOCKER_LOG": str(log),
+                    "PRESENT": str(inspections_while_present),
+                }
+            )
+            result = SSHRecipeNodeOps(executor).stop_prepare("spark-a", "00aa11bb22")
+            return result.ok, log.read_text().splitlines()
+
+    def test_waits_for_an_asynchronous_container_removal(self) -> None:
+        ok, calls = self.run_stop(inspections_while_present=3)
+        self.assertTrue(ok)
+        self.assertEqual(4, sum(c.startswith("container inspect") for c in calls))
+        self.assertIn("rm --force dgxc-prepare-00aa11bb22", calls)
+
+    def test_reports_a_container_that_never_goes_away(self) -> None:
+        ok, calls = self.run_stop(inspections_while_present=1000)
+        self.assertFalse(ok)
+        self.assertEqual(30, sum(c.startswith("container inspect") for c in calls))
+
+
+@unittest.skipUnless(shutil.which("bash"), "bash is required")
+class RemovalScriptContractTests(unittest.TestCase):
+    """Run the bounded removal scripts against stub docker and systemctl."""
+
+    PROFILE = "g-qwen3-8b-00aa11"
+    PREPARE = "00aa11bb22"
+    IMAGE = f"vllm/vllm-openai@{DIGEST}"
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.home = self.root / "home"
+        self.recipes = self.home / ".local/share/dgx-spark-controller/recipes"
+        self.models = self.root / "models"
+        self.log = self.root / "docker.log"
+        stub_bin(
+            self.root,
+            "docker",
+            'echo "$*" >> "$DOCKER_LOG"\n'
+            'case "$1 $2" in\n'
+            '  "version "*) exit 0 ;;\n'
+            '  "ps --all") if [ "$3" = --format ]; then printf "%b" "${CONTAINERS:-}";'
+            ' else printf "%b" "${USERS:-}"; fi ;;\n'
+            '  "ps --no-trunc") printf "%b" "${RUNNING:-}" ;;\n'
+            '  "image inspect") [ -n "${IMAGE_PRESENT:-}" ] || exit 1;'
+            f" echo {IMAGE_ID} ;;\n"
+            '  "volume inspect") [ -n "${VOLUME_PRESENT:-}" ] || exit 1 ;;\n'
+            "esac\n",
+        )
+        bin_dir = stub_bin(
+            self.root,
+            "systemctl",
+            'case "$*" in\n'
+            '  *is-active*) exit "${UNIT_ACTIVE:-3}" ;;\n'
+            '  *list-units*) printf "%b" "${ACTIVE_PREPARES:-}" ;;\n'
+            "esac\n",
+        )
+        self.environment = {
+            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "HOME": str(self.home),
+            "DOCKER_LOG": str(self.log),
+        }
+
+    def ops(self, **environment: str) -> tuple[SSHRecipeNodeOps, BashExecutor]:
+        executor = BashExecutor({**self.environment, **environment})
+        return SSHRecipeNodeOps(executor), executor
+
+    def recipe_directory(self, name: str = PROFILE) -> Path:
+        target = self.recipes / name
+        target.mkdir(parents=True)
+        (target / "start.sh").write_text("#!/bin/bash\n")
+        return target
+
+    def test_removes_exactly_the_generated_recipe_directory(self) -> None:
+        target = self.recipe_directory()
+        sibling = self.recipe_directory("g-other-000000")
+        ops, _executor = self.ops()
+        result = ops.remove_recipe_directory(
+            "spark-a", str(self.home), self.PROFILE, prepare_id=self.PREPARE
+        )
+        self.assertEqual("removed", result.state)
+        self.assertFalse(target.exists())
+        self.assertTrue((sibling / "start.sh").exists())
+        again = ops.remove_recipe_directory("spark-a", str(self.home), self.PROFILE)
+        self.assertEqual("absent", again.state)
+
+    def test_removing_the_last_recipe_drops_the_empty_controller_directories(
+        self,
+    ) -> None:
+        self.recipe_directory()
+        ops, _executor = self.ops()
+        result = ops.remove_recipe_directory("spark-a", str(self.home), self.PROFILE)
+        self.assertEqual("removed", result.state)
+        self.assertFalse(self.recipes.exists())
+        self.assertFalse(self.recipes.parent.exists())
+        self.assertTrue((self.home / ".local/share").is_dir())
+
+    def test_refuses_symlinks_at_the_target_and_below_home(self) -> None:
+        victim = self.root / "victim"
+        victim.mkdir()
+        (victim / "keep").write_text("x")
+        self.recipes.mkdir(parents=True)
+        (self.recipes / self.PROFILE).symlink_to(victim)
+        ops, _executor = self.ops()
+        result = ops.remove_recipe_directory("spark-a", str(self.home), self.PROFILE)
+        self.assertEqual(("refused", "symlink"), (result.state, result.reason))
+        self.assertTrue((victim / "keep").exists())
+
+        (self.recipes / self.PROFILE).unlink()
+        shutil.rmtree(self.recipes)
+        outside = self.root / "outside"
+        (outside / self.PROFILE).mkdir(parents=True)
+        (outside / self.PROFILE / "keep").write_text("x")
+        self.recipes.symlink_to(outside)
+        result = ops.remove_recipe_directory("spark-a", str(self.home), self.PROFILE)
+        self.assertEqual("refused", result.state)
+        self.assertTrue((outside / self.PROFILE / "keep").exists())
+
+    def test_refuses_while_its_container_or_prepare_unit_exists(self) -> None:
+        target = self.recipe_directory()
+        ops, _executor = self.ops(CONTAINERS=f"other\\ndgxc-{self.PROFILE}\\n")
+        result = ops.remove_recipe_directory("spark-a", str(self.home), self.PROFILE)
+        self.assertEqual(("refused", "container-exists"), (result.state, result.reason))
+        ops, _executor = self.ops(UNIT_ACTIVE="0")
+        result = ops.remove_recipe_directory(
+            "spark-a", str(self.home), self.PROFILE, prepare_id=self.PREPARE
+        )
+        self.assertEqual(("refused", "prepare-active"), (result.state, result.reason))
+        ops, _executor = self.ops()
+        result = ops.remove_recipe_directory(
+            "spark-a", str(self.root / "elsewhere"), self.PROFILE
+        )
+        self.assertEqual(("refused", "home-mismatch"), (result.state, result.reason))
+        self.assertTrue(target.exists())
+
+    def test_model_directory_is_kept_while_anything_may_use_it(self) -> None:
+        name = "Qwen--Qwen3-8B-b968826d"
+        (self.models / name).mkdir(parents=True)
+        (self.models / "Other--Model-01234567").mkdir()
+        for environment, reason in (
+            ({"ACTIVE_PREPARES": "dgx-prepare-x.service loaded active\\n"}, "prepare"),
+            ({"RUNNING": "dgxc-prepare-0123456789 python3\\n"}, "prepare"),
+            ({"RUNNING": f'dgxc-g-x "vllm serve /models/{name}"\\n'}, "in-use"),
+        ):
+            ops, _executor = self.ops(**environment)
+            result = ops.remove_model_directory("spark-a", str(self.models), name)
+            self.assertEqual("refused", result.state)
+            self.assertTrue(result.reason.startswith(reason), result.reason)
+        ops, _executor = self.ops()
+        result = ops.remove_model_directory("spark-a", str(self.models), name)
+        self.assertEqual("removed", result.state)
+        self.assertFalse((self.models / name).exists())
+        self.assertTrue((self.models / "Other--Model-01234567").exists())
+
+    def test_image_content_digests_what_docker_prints_or_is_none(self) -> None:
+        if not shutil.which("sha256sum", path=self.environment["PATH"]):
+            # macOS ships shasum, which prints the same "<hex>  -" line.
+            stub_bin(self.root, "sha256sum", 'exec shasum -a 256 "$@"\n')
+        ops, _executor = self.ops(IMAGE_PRESENT="1")
+        expected = "sha256:" + hashlib.sha256(IMAGE_ID.encode()).hexdigest()
+        self.assertEqual(expected, ops.image_content("spark-a", self.IMAGE))
+        ops, _executor = self.ops()
+        self.assertIsNone(ops.image_content("spark-a", self.IMAGE))
+
+    def test_image_is_removed_only_by_its_pinned_reference_when_unused(self) -> None:
+        ops, _executor = self.ops(IMAGE_PRESENT="1", USERS="abc123\\n")
+        self.assertEqual("refused", ops.remove_image("spark-a", self.IMAGE).state)
+        self.assertNotIn("image rm", self.log.read_text())
+        ops, _executor = self.ops(IMAGE_PRESENT="1")
+        self.assertEqual("removed", ops.remove_image("spark-a", self.IMAGE).state)
+        self.assertIn(f"image rm -- {self.IMAGE}", self.log.read_text())
+        ops, _executor = self.ops(VOLUME_PRESENT="1", USERS="abc123\\n")
+        self.assertEqual("refused", ops.remove_cache_volume("spark-a").state)
+        ops, _executor = self.ops(VOLUME_PRESENT="1")
+        self.assertEqual("removed", ops.remove_cache_volume("spark-a").state)
+
+    def test_invalid_targets_never_reach_a_node(self) -> None:
+        ops, executor = self.ops()
+        attempts: list[Callable[[], Any]] = [
+            lambda: ops.remove_recipe_directory("n", "/home/../etc", self.PROFILE),
+            lambda: ops.remove_recipe_directory("n", "/", self.PROFILE),
+            lambda: ops.remove_recipe_directory("n", "/home/spark", "../x"),
+            lambda: ops.remove_recipe_directory("n", "/home/spark", "profiles"),
+            lambda: ops.remove_model_directory("n", "/", "Org--M-01234567"),
+            lambda: ops.remove_model_directory("n", "/models/", "Org--M-01234567"),
+            lambda: ops.remove_model_directory("n", "/models", "x"),
+            lambda: ops.remove_model_directory("n", "/models", "../--M-01234567"),
+            lambda: ops.remove_image("n", "vllm/vllm-openai:latest"),
+            lambda: ops.remove_image("n", "ubuntu@" + DIGEST),
+        ]
+        for attempt in attempts:
+            with self.assertRaises(ValueError):
+                attempt()
+        self.assertEqual([], executor.calls)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -3,12 +3,10 @@
 
 """Render a validated recipe draft into remote files and a generated profile.
 
-Everything produced here is derived from a :class:`RecipeDraft` and reviewed
-node configuration. Remote files are the three pinned template scripts plus
-``KEY=value`` environment files whose values already passed the draft's
-character allowlist; the generated profile reuses the existing shared-vLLM
-lifecycle contract (pinned script hashes, digest-pinned image, per-rank image
-IDs, exact served alias, process identity, and memory-recovery gates).
+Remote files are the pinned template scripts plus ``KEY=value`` environment
+files; every value comes from the draft, the node configuration or the facts a
+prepare reported. The generated profile uses the same shared-vLLM lifecycle
+contract as a hand-reviewed one.
 """
 
 from __future__ import annotations
@@ -24,7 +22,7 @@ from typing import Any
 
 from controller.config import parse_profile_document
 from controller.domain import ModelProfile, NodeConfig
-from controller.recipes.spec import RecipeDraft, RecipeError
+from controller.recipes.spec import RecipeDraft, RecipeError, RecipeRuntime
 from controller.transport.preflight_checks import RECIPE_COMMIT_FILE
 from controller.transport.vllm_identity import VLLM_EXECUTABLE
 
@@ -34,6 +32,7 @@ CACHE_VOLUME = "dgx-spark-controller-cache"
 MASTER_PORT = "29501"
 REMOTE_RECIPES_SUBDIR = ".local/share/dgx-spark-controller/recipes"
 SAFE_VALUE_RE = re.compile(r"[A-Za-z0-9._:/@+-]+\Z")
+PREPARE_ID_RE = re.compile(r"[0-9a-f]{10}\Z")
 # Shapes produced by profile_id_for and model_dir_for. Remote deletion accepts
 # only names of exactly these shapes, never a path a profile or request names.
 GENERATED_PROFILE_ID_RE = re.compile(r"g-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-f]{6}\Z")
@@ -48,7 +47,7 @@ CANARY_TIMEOUT_S = 120
 
 
 def template_bytes(name: str) -> bytes:
-    """Return one packaged template script exactly as it will be installed."""
+    """One packaged template script, exactly as it is installed."""
     if name not in TEMPLATE_FILES:
         raise KeyError(name)
     return (
@@ -63,12 +62,10 @@ def template_sha256(name: str) -> str:
 
 
 def profile_id_for(draft: RecipeDraft, prepare_id: str) -> str:
-    """Profile id unique per prepare run that fits the 53-character deployment id.
+    """A new profile id for every prepare; ``dep-<id>`` fits in 53 characters.
 
-    Every successful prepare registers a *new* profile. A deployment that is
-    still running keeps matching its own profile's container identity, and a
-    later load of the new profile replaces it through the normal stop-verify-
-    start path instead of mutating a live deployment's contract.
+    A running deployment thus keeps matching its own profile, and loading the
+    new one replaces it through the normal stop-verify-start path.
     """
     slug = re.sub(r"[^a-z0-9]+", "-", draft.served_alias).strip("-") or "model"
     return f"g-{slug[:40].rstrip('-')}-{prepare_id[:6]}"
@@ -81,6 +78,12 @@ def is_generated_profile_id(value: object) -> bool:
         and GENERATED_PROFILE_ID_RE.fullmatch(value) is not None
         and len(value) <= 2 + 40 + 7
     )
+
+
+def prepare_unit_name(prepare_id: str) -> str:
+    if not PREPARE_ID_RE.fullmatch(prepare_id):
+        raise ValueError("invalid prepare id")
+    return f"dgx-prepare-{prepare_id}.service"
 
 
 def container_name_for(profile_id: str) -> str:
@@ -109,7 +112,7 @@ def working_directory_for(home: str, profile_id: str) -> str:
 
 @dataclass(frozen=True)
 class NodeFacts:
-    """Facts reported by a successful prepare run on one node."""
+    """What a successful prepare reported for one node."""
 
     node_id: str
     home: str
@@ -122,7 +125,7 @@ class NodeFacts:
 
 @dataclass(frozen=True)
 class RenderedRecipe:
-    """All remote files and the generated profile for one prepared draft."""
+    """The remote files and the generated profile of one prepared draft."""
 
     profile_id: str
     working_directory: str
@@ -132,18 +135,12 @@ class RenderedRecipe:
     profile_document: Mapping[str, Any]
 
     def files(self) -> dict[str, tuple[bytes, int]]:
-        """Remote files (name -> content, mode) installed in the working directory."""
+        """Content and mode of each file in the working directory, by name."""
         return {
             "start.sh": (template_bytes("start.sh"), 0o755),
             "stop.sh": (template_bytes("stop.sh"), 0o755),
-            "recipe.env": (
-                environment_text(self.base_environment).encode("utf-8"),
-                0o600,
-            ),
-            RECIPE_COMMIT_FILE: (
-                f"{self.recipe_revision}\n".encode(),
-                0o644,
-            ),
+            "recipe.env": (environment_text(self.base_environment).encode(), 0o600),
+            RECIPE_COMMIT_FILE: (f"{self.recipe_revision}\n".encode(), 0o644),
         }
 
     def profile(self) -> ModelProfile:
@@ -151,7 +148,7 @@ class RenderedRecipe:
 
 
 def environment_text(values: Mapping[str, str]) -> str:
-    """Serialise a recipe environment, refusing any value outside the allowlist."""
+    """``KEY=value`` lines, refusing any value outside the allowlist."""
     lines = []
     for key, value in values.items():
         if not re.fullmatch(
@@ -165,7 +162,7 @@ def environment_text(values: Mapping[str, str]) -> str:
     return "\n".join(lines) + "\n"
 
 
-def placement_nodes(
+def _placement_nodes(
     draft: RecipeDraft, nodes: Mapping[str, NodeConfig]
 ) -> list[NodeConfig]:
     try:
@@ -178,7 +175,7 @@ def placement_nodes(
         ) from None
 
 
-def common_model_root(selected: Sequence[NodeConfig]) -> str:
+def _common_model_root(selected: Sequence[NodeConfig]) -> str:
     roots = {node.model_roots[0] for node in selected}
     if len(roots) != 1:
         raise RecipeError(
@@ -191,7 +188,7 @@ def common_model_root(selected: Sequence[NodeConfig]) -> str:
 
 
 def single_home(homes: Iterable[str]) -> str:
-    """Return the one home directory every selected node reports."""
+    """The home directory all nodes share, or an error if they differ."""
     distinct = set(homes)
     if len(distinct) != 1:
         raise RecipeError(
@@ -202,18 +199,14 @@ def single_home(homes: Iterable[str]) -> str:
     return distinct.pop()
 
 
-def check_port(draft: RecipeDraft, selected: Sequence[NodeConfig]) -> None:
+def _require_port_in_range(port: int, selected: Sequence[NodeConfig]) -> None:
     for node in selected:
-        if (
-            not node.endpoint_ports.start
-            <= draft.settings.port
-            <= node.endpoint_ports.end
-        ):
+        allowed = node.endpoint_ports
+        if not allowed.start <= port <= allowed.end:
             raise RecipeError(
                 "port_not_allowed",
-                f"Port {draft.settings.port} is outside node {node.node_id!r}'s "
-                "endpoint range "
-                f"{node.endpoint_ports.start}-{node.endpoint_ports.end}.",
+                f"Port {port} is outside node {node.node_id!r}'s "
+                f"endpoint range {allowed.start}-{allowed.end}.",
                 "Pick a port inside every selected node's configured endpoint range.",
             )
 
@@ -221,25 +214,24 @@ def check_port(draft: RecipeDraft, selected: Sequence[NodeConfig]) -> None:
 def resolve_placement(
     draft: RecipeDraft, nodes: Mapping[str, NodeConfig]
 ) -> tuple[list[NodeConfig], str]:
-    """Return the placement's nodes (head first) and their shared model root.
+    """The placement's nodes (head first) and their shared model root.
 
     Raises:
         RecipeError: A node is no longer configured, the port is outside a
             node's endpoint range, or the nodes use different model roots.
 
     """
-    selected = placement_nodes(draft, nodes)
-    check_port(draft, selected)
-    return selected, common_model_root(selected)
+    selected = _placement_nodes(draft, nodes)
+    _require_port_in_range(draft.settings.port, selected)
+    return selected, _common_model_root(selected)
 
 
 def rank_addresses(selected: Sequence[NodeConfig]) -> dict[str, str]:
-    """Choose one address per rank, preferring a shared direct cluster subnet.
+    """One address per rank for collective traffic; a single node needs none.
 
-    For a single node no collective traffic exists and the value is ``auto``.
-    For several nodes, the first head cluster address whose /24 also contains a
-    cluster address on every worker wins (the ConnectX-7 direct link); without
-    such a subnet the management addresses are used.
+    The first head cluster address whose /24 also holds a cluster address of
+    every worker wins (the ConnectX-7 direct link); without such a subnet the
+    management addresses are used.
     """
     if len(selected) == 1:
         return {selected[0].node_id: "auto"}
@@ -316,7 +308,7 @@ def _flag(value: bool) -> str:
 def _agreed_facts(
     selected: Sequence[NodeConfig], facts: Mapping[str, NodeFacts]
 ) -> tuple[NodeFacts, str]:
-    """Check that every rank prepared identical content.
+    """Require identical content on every rank.
 
     Returns:
         The head's facts and the image ID every worker reports (the head's
@@ -340,11 +332,9 @@ def _agreed_facts(
                 "and weights.",
             )
     head_facts = facts[selected[0].node_id]
-    # Every rank pulled the same manifest digest or holds a copy of the head's
-    # local image with the same content, but the image ID depends on the Docker
-    # image store: the containerd store reports the manifest digest, the
-    # classic overlay2 store the config digest. Pin the head and the workers
-    # separately, as reviewed cluster profiles do.
+    # Every rank holds the same image content, but the image ID depends on the
+    # Docker image store: containerd reports the manifest digest, the classic
+    # overlay2 store the config digest. So head and workers are pinned apart.
     worker_image_ids = {facts[node.node_id].image_id for node in selected[1:]}
     if len(worker_image_ids) > 1:
         raise RecipeError(
@@ -358,14 +348,18 @@ def _agreed_facts(
 
 
 def _recipe_revision(
-    start_hash: str,
-    stop_hash: str,
+    start_sha256: str,
+    stop_sha256: str,
     base_environment: Mapping[str, str],
     node_environment: Mapping[str, Mapping[str, str]],
 ) -> str:
     """Hash everything installed on the nodes into the recipe commit marker."""
     revision_source = "\n".join(
-        [start_hash, stop_hash, environment_text(base_environment)]
+        [
+            start_sha256,
+            stop_sha256,
+            environment_text(base_environment),
+        ]
         + [
             f"{node_id}:{environment_text(overlay)}"
             for node_id, overlay in sorted(node_environment.items())
@@ -374,21 +368,17 @@ def _recipe_revision(
     return hashlib.sha256(revision_source.encode("utf-8")).hexdigest()[:40]
 
 
-def _command_fragments(
-    draft: RecipeDraft, model_dir: str, node_count: int, master_address: str
-) -> list[str]:
-    """The ``vllm serve`` argv that readiness requires in the running process.
+def _command_fragments(draft: RecipeDraft, master_address: str) -> list[str]:
+    """The ``vllm serve`` argv that readiness requires in every rank's process.
 
-    Expert parallelism runs one data-parallel rank per node; only the head
-    serves the API and the others add ``--data-parallel-start-rank`` and
-    ``--headless``, which the shared fragments leave out.
+    Arguments only some ranks get, such as ``--headless``, are left out.
     """
     settings = draft.settings
     expert = settings.parallelism == "expert"
     fragments = [
         VLLM_EXECUTABLE,
         "serve",
-        f"/models/{model_dir}",
+        f"/models/{model_dir_for(draft)}",
         "--served-model-name",
         draft.served_alias,
         "--host",
@@ -396,7 +386,7 @@ def _command_fragments(
         "--port",
         str(settings.port),
         "--tensor-parallel-size",
-        "1" if expert else str(node_count),
+        "1" if expert else str(draft.node_count),
         "--max-model-len",
         str(settings.max_model_len),
         "--max-num-seqs",
@@ -421,7 +411,7 @@ def _command_fragments(
         fragments += [
             "--enable-expert-parallel",
             "--data-parallel-size",
-            str(node_count),
+            str(draft.node_count),
             "--data-parallel-size-local",
             "1",
             "--data-parallel-address",
@@ -434,48 +424,30 @@ def _command_fragments(
     return fragments
 
 
-def _artifact_id(draft: RecipeDraft) -> str:
-    org_name = re.sub(
-        r"[^a-z0-9._-]+", "-", draft.model.repo_id.lower().replace("/", "-")
-    ).strip("-.")
-    return f"hf-{org_name[:100]}-{draft.model.revision[:8]}"
-
-
-def render_recipe(
+def _base_environment(
     draft: RecipeDraft,
-    nodes: Mapping[str, NodeConfig],
-    facts: Mapping[str, NodeFacts],
     *,
-    prepare_id: str,
-) -> RenderedRecipe:
-    """Build the installed environment and the generated profile after prepare."""
-    selected, model_root = resolve_placement(draft, nodes)
-    head_facts, worker_image_id = _agreed_facts(selected, facts)
-    profile_id = profile_id_for(draft, prepare_id)
-    deployment_id = f"dep-{profile_id}"
-    container_name = container_name_for(profile_id)
-    working_directory = working_directory_for(head_facts.home, profile_id)
-    model_dir = model_dir_for(draft)
+    profile_id: str,
+    head_image_id: str,
+    worker_image_id: str,
+    master_address: str,
+) -> dict[str, str]:
+    """The ``recipe.env`` every rank shares; ``start.sh`` requires each key."""
     settings = draft.settings
-    addresses = rank_addresses(selected)
-    node_count = len(selected)
-    master_address = addresses[selected[0].node_id] if node_count > 1 else "127.0.0.1"
-
-    base_environment = {
+    expert = settings.parallelism == "expert"
+    return {
         "RECIPE_FORMAT": "1",
-        "CONTAINER_NAME": container_name,
-        "DEPLOYMENT_LABEL": deployment_id,
+        "CONTAINER_NAME": container_name_for(profile_id),
+        "DEPLOYMENT_LABEL": f"dep-{profile_id}",
         "VLLM_IMAGE": draft.runtime.image,
-        "VLLM_HEAD_IMAGE_ID": head_facts.image_id,
+        "VLLM_HEAD_IMAGE_ID": head_image_id,
         "WORKER_VLLM_IMAGE_ID": worker_image_id,
-        "MODEL_DIR": model_dir,
+        "MODEL_DIR": model_dir_for(draft),
         "SERVED_MODEL_NAME": draft.served_alias,
         "PORT": str(settings.port),
         "PARALLELISM": settings.parallelism,
-        "TENSOR_PARALLEL_SIZE": str(
-            1 if settings.parallelism == "expert" else node_count
-        ),
-        "NNODES": str(node_count),
+        "TENSOR_PARALLEL_SIZE": "1" if expert else str(draft.node_count),
+        "NNODES": str(draft.node_count),
         "MASTER_ADDR": master_address,
         "MASTER_PORT": MASTER_PORT,
         "MAX_MODEL_LEN": str(settings.max_model_len),
@@ -493,6 +465,161 @@ def render_recipe(
         "ENGRAM_DISK_OFFLOAD": _flag(settings.engram_disk_offload),
         "CACHE_VOLUME": CACHE_VOLUME,
     }
+
+
+def _runtime_name(runtime: RecipeRuntime) -> str:
+    name = f"vLLM {runtime.release_tag}"
+    if runtime.local_image is not None:
+        name += f", local image {runtime.local_image}"
+    return name
+
+
+def _provenance(
+    draft: RecipeDraft, prepare_id: str, vllm_version: str
+) -> dict[str, str]:
+    runtime = draft.runtime
+    provenance = {
+        "draft_id": draft.draft_id,
+        "prepare_id": prepare_id,
+        "hf_repo": draft.model.repo_id,
+        "hf_revision": draft.model.revision,
+        "vllm_release": runtime.release_tag,
+        "vllm_image": runtime.image,
+        "vllm_version": vllm_version,
+        "template": f"{TEMPLATE_NAME}/1",
+    }
+    if runtime.local_image is not None:
+        provenance["local_image"] = runtime.local_image
+        provenance["base_image"] = runtime.reference
+    return provenance
+
+
+def _artifact_section(
+    draft: RecipeDraft, model_root: str, head_facts: NodeFacts
+) -> dict[str, Any]:
+    model = draft.model
+    org_name = re.sub(
+        r"[^a-z0-9._-]+", "-", model.repo_id.lower().replace("/", "-")
+    ).strip("-.")
+    model_path = model_path_for(model_root, draft)
+    config_path = f"{model_path}/config.json"
+    manifest_path = f"{model_path}/{head_facts.manifest_path}"
+    return {
+        "artifact_id": f"hf-{org_name[:100]}-{model.revision[:8]}",
+        "display_name": model.repo_id,
+        "format": "safetensors",
+        "quantization": model.quantization,
+        "architecture": model.architectures[0] if model.architectures else None,
+        "primary_path": config_path,
+        # Without a safetensors index, the manifest is config.json itself.
+        "required_files": list(dict.fromkeys([config_path, manifest_path])),
+        "size_bytes": model.weight_bytes,
+        "manifest_sha256": head_facts.manifest_sha256,
+    }
+
+
+def _runner_section(
+    draft: RecipeDraft,
+    *,
+    profile_id: str,
+    working_directory: str,
+    start_sha256: str,
+    stop_sha256: str,
+    base_environment: Mapping[str, str],
+    node_environment: Mapping[str, Mapping[str, str]],
+    recipe_revision: str,
+) -> dict[str, Any]:
+    container_name = container_name_for(profile_id)
+    return {
+        "kind": "allowlisted-script",
+        "script_id": f"{profile_id}-start",
+        "script_path": f"{working_directory}/start.sh",
+        "interpreter": "bash",
+        "syntax_check": True,
+        "expected_sha256": start_sha256,
+        "require_sha256": True,
+        "stop_script_path": f"{working_directory}/stop.sh",
+        "expected_stop_sha256": stop_sha256,
+        "working_directory": working_directory,
+        "environment_path": f"{working_directory}/recipe.env",
+        "required_environment": base_environment,
+        "control_node_id": draft.placement.head_node_id,
+        "project_name": container_name,
+        "container_name": container_name,
+        "expected_recipe_commit": recipe_revision,
+        "image_digest": draft.runtime.image,
+        "launch_mode": "per-node",
+        "node_environment": node_environment,
+    }
+
+
+def _readiness_section(draft: RecipeDraft, master_address: str) -> dict[str, Any]:
+    return {
+        "process_identity": {
+            "executable_path": VLLM_EXECUTABLE,
+            "required_command_fragments": _command_fragments(draft, master_address),
+        },
+        "expected_alias": draft.served_alias,
+        "startup_timeout_s": draft.settings.startup_timeout_s,
+        "poll_interval_s": 10,
+        # One bounded request after readiness proves the endpoint generates;
+        # the timeout tolerates first-request warmup (graph capture, JIT).
+        "completion_canary": {
+            "enabled": True,
+            "timeout_s": CANARY_TIMEOUT_S,
+            "max_tokens": CANARY_MAX_TOKENS,
+            "prompt": CANARY_PROMPT,
+        },
+    }
+
+
+def _safety_section(draft: RecipeDraft, smallest_node_bytes: int) -> dict[str, Any]:
+    minimum_free_mib = math.floor(
+        draft.settings.gpu_memory_utilization * smallest_node_bytes / MIB
+    )
+    local = draft.runtime.local_image is not None
+    return {
+        "require_script_hash": True,
+        "minimum_free_memory_mib_before_start": minimum_free_mib,
+        "minimum_free_memory_mib_after_stop": minimum_free_mib,
+        "maximum_swap_used_mib": 8_192,
+        "recovery_timeout_s": 180,
+        "required_invariant_ids": [
+            "generated-recipe-unqualified",
+            "local-image-build-pinned" if local else "image-digest-pinned",
+            "model-revision-pinned",
+            "start-and-stop-script-sha256-pinned",
+            "per-rank-image-id-pinned",
+            "served-alias-exact-match",
+            "health-http-200-required",
+            "memory-recovery-required",
+        ],
+    }
+
+
+def render_recipe(
+    draft: RecipeDraft,
+    nodes: Mapping[str, NodeConfig],
+    facts: Mapping[str, NodeFacts],
+    *,
+    prepare_id: str,
+) -> RenderedRecipe:
+    """Build the installed environment and the generated profile after prepare."""
+    selected, model_root = resolve_placement(draft, nodes)
+    head_facts, worker_image_id = _agreed_facts(selected, facts)
+    profile_id = profile_id_for(draft, prepare_id)
+    working_directory = working_directory_for(head_facts.home, profile_id)
+    addresses = rank_addresses(selected)
+    master_address = (
+        addresses[selected[0].node_id] if draft.node_count > 1 else "127.0.0.1"
+    )
+    base_environment = _base_environment(
+        draft,
+        profile_id=profile_id,
+        head_image_id=head_facts.image_id,
+        worker_image_id=worker_image_id,
+        master_address=master_address,
+    )
     node_environment = {
         node.node_id: {
             "NODE_RANK": str(rank),
@@ -501,109 +628,37 @@ def render_recipe(
         }
         for rank, node in enumerate(selected)
     }
-    start_hash = template_sha256("start.sh")
-    stop_hash = template_sha256("stop.sh")
+    # Hashed once, so the revision and the profile always name the same scripts.
+    start_sha256 = template_sha256("start.sh")
+    stop_sha256 = template_sha256("stop.sh")
     recipe_revision = _recipe_revision(
-        start_hash, stop_hash, base_environment, node_environment
+        start_sha256, stop_sha256, base_environment, node_environment
     )
-
-    model_path = model_path_for(model_root, draft)
-    config_path = f"{model_path}/config.json"
-    manifest_path = f"{model_path}/{head_facts.manifest_path}"
-    required_files = (
-        [config_path] if manifest_path == config_path else [config_path, manifest_path]
-    )
-    minimum_free_mib = math.floor(
-        settings.gpu_memory_utilization
-        * min(facts[node.node_id].memory_total_bytes for node in selected)
-        / MIB
-    )
-    runtime = draft.runtime
-    runtime_name = f"vLLM {runtime.release_tag}"
-    provenance = {
-        "draft_id": draft.draft_id,
-        "prepare_id": prepare_id,
-        "hf_repo": draft.model.repo_id,
-        "hf_revision": draft.model.revision,
-        "vllm_release": runtime.release_tag,
-        "vllm_image": runtime.image,
-        "vllm_version": head_facts.vllm_version,
-        "template": f"{TEMPLATE_NAME}/1",
-    }
-    image_invariant = "image-digest-pinned"
-    if runtime.local_image is not None:
-        runtime_name += f", local image {runtime.local_image}"
-        provenance |= {
-            "local_image": runtime.local_image,
-            "base_image": runtime.reference,
-        }
-        image_invariant = "local-image-build-pinned"
     document: dict[str, Any] = {
         "schema_version": 1,
         "profile_id": profile_id,
         "revision": 1,
-        "display_name": f"{draft.display_name} ({runtime_name})",
+        "display_name": f"{draft.display_name} ({_runtime_name(draft.runtime)})",
         "origin": "generated",
-        "provenance": provenance,
-        "artifact": {
-            "artifact_id": _artifact_id(draft),
-            "display_name": draft.model.repo_id,
-            "format": "safetensors",
-            "quantization": draft.model.quantization,
-            "architecture": draft.model.architectures[0]
-            if draft.model.architectures
-            else None,
-            "primary_path": config_path,
-            "required_files": required_files,
-            "size_bytes": draft.model.weight_bytes,
-            "manifest_sha256": head_facts.manifest_sha256,
-        },
+        "provenance": _provenance(draft, prepare_id, head_facts.vllm_version),
+        "artifact": _artifact_section(draft, model_root, head_facts),
         "api_alias": draft.served_alias,
         "backend": "vllm",
         "deployment_mode": "shared-vllm",
-        "node_count": node_count,
+        "node_count": draft.node_count,
         "node_selector": {"allowed_node_ids": [node.node_id for node in selected]},
-        "runner": {
-            "kind": "allowlisted-script",
-            "script_id": f"{profile_id}-start",
-            "script_path": f"{working_directory}/start.sh",
-            "interpreter": "bash",
-            "syntax_check": True,
-            "expected_sha256": start_hash,
-            "require_sha256": True,
-            "stop_script_path": f"{working_directory}/stop.sh",
-            "expected_stop_sha256": stop_hash,
-            "working_directory": working_directory,
-            "environment_path": f"{working_directory}/recipe.env",
-            "required_environment": base_environment,
-            "control_node_id": selected[0].node_id,
-            "project_name": container_name,
-            "container_name": container_name,
-            "expected_recipe_commit": recipe_revision,
-            "image_digest": runtime.image,
-            "launch_mode": "per-node",
-            "node_environment": node_environment,
-        },
-        "endpoint": {"port": settings.port},
-        "readiness": {
-            "process_identity": {
-                "executable_path": VLLM_EXECUTABLE,
-                "required_command_fragments": _command_fragments(
-                    draft, model_dir, node_count, master_address
-                ),
-            },
-            "expected_alias": draft.served_alias,
-            "startup_timeout_s": settings.startup_timeout_s,
-            "poll_interval_s": 10,
-            # One bounded request after readiness proves the endpoint generates;
-            # the timeout tolerates first-request warmup (graph capture, JIT).
-            "completion_canary": {
-                "enabled": True,
-                "timeout_s": CANARY_TIMEOUT_S,
-                "max_tokens": CANARY_MAX_TOKENS,
-                "prompt": CANARY_PROMPT,
-            },
-        },
+        "runner": _runner_section(
+            draft,
+            profile_id=profile_id,
+            working_directory=working_directory,
+            start_sha256=start_sha256,
+            stop_sha256=stop_sha256,
+            base_environment=base_environment,
+            node_environment=node_environment,
+            recipe_revision=recipe_revision,
+        ),
+        "endpoint": {"port": draft.settings.port},
+        "readiness": _readiness_section(draft, master_address),
         "runtime": {
             "name": "vLLM",
             "executable_path": VLLM_EXECUTABLE,
@@ -611,26 +666,12 @@ def render_recipe(
             "architecture": "linux/arm64",
             "required_features": [
                 "generated-recipe",
-                f"{settings.parallelism}-parallel-{node_count}",
+                f"{draft.settings.parallelism}-parallel-{draft.node_count}",
             ],
         },
-        "safety": {
-            "require_script_hash": True,
-            "minimum_free_memory_mib_before_start": minimum_free_mib,
-            "minimum_free_memory_mib_after_stop": minimum_free_mib,
-            "maximum_swap_used_mib": 8_192,
-            "recovery_timeout_s": 180,
-            "required_invariant_ids": [
-                "generated-recipe-unqualified",
-                image_invariant,
-                "model-revision-pinned",
-                "start-and-stop-script-sha256-pinned",
-                "per-rank-image-id-pinned",
-                "served-alias-exact-match",
-                "health-http-200-required",
-                "memory-recovery-required",
-            ],
-        },
+        "safety": _safety_section(
+            draft, min(facts[node.node_id].memory_total_bytes for node in selected)
+        ),
     }
     rendered = RenderedRecipe(
         profile_id=profile_id,

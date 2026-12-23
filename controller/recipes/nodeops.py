@@ -4,85 +4,53 @@
 """Remote primitives used to prepare and delete generated recipes on nodes.
 
 Preparation never touches a running model: it installs controller-owned files
-into a per-recipe directory, starts the pinned ``prepare.sh`` in a named
+into a per-recipe directory, runs the pinned ``prepare.sh`` in a named
 ``systemd --user`` unit, and reads back a ``KEY=value`` status file. All remote
-scripts below are fixed templates; every interpolated value is shell-quoted and
-was produced by :mod:`controller.recipes.render` from a validated draft.
+scripts are fixed templates whose interpolated values are shell-quoted and come
+from a validated draft. :mod:`controller.recipes.removal_scripts` holds those
+that delete.
 
 A local image is built only on the head, from the pinned archive streamed into
-``docker build`` on top of the pulled, digest-pinned base, and reaches each
-worker as ``docker save`` streamed into ``docker load`` over the controller's
-two SSH sessions. Both stop as soon as the prepare is cancelled.
-
-Deletion is bounded the same way. A recipe directory is addressed only as the
-node user's home plus the fixed controller subdirectory and a validated
-generated profile id, weights only as a configured model root plus a name of
-the exact shape :func:`~controller.recipes.render.model_dir_for` produces, and
-an image only by its pinned ``vllm/vllm-openai@sha256:<digest>`` reference.
-The removal target is always a literal, quoted path; the remote script refuses
-symlinks, requires the physical path to match, and refuses while a prepare
-unit or a container could still use the target.
+``docker build`` on top of the digest-pinned base, and reaches each worker as
+``docker save`` streamed into ``docker load`` over the controller's two SSH
+sessions. Both stop as soon as the prepare is cancelled.
 """
 
 from __future__ import annotations
 
 import base64
 import hashlib
-import posixpath
 import re
 import shlex
-from collections.abc import Callable, Collection, Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
 from controller.domain import DIGEST_RE
+from controller.recipes.removal_scripts import (
+    RemovalResult,
+    parse_removal,
+    remove_cache_volume_script,
+    remove_image_script,
+    remove_model_directory_script,
+    remove_recipe_directory_script,
+    require_image_target,
+    require_model_target,
+    require_recipe_target,
+)
 from controller.recipes.render import (
     CACHE_VOLUME,
-    MODEL_DIR_RE,
-    REMOTE_RECIPES_SUBDIR,
-    container_name_for,
-    is_generated_profile_id,
+    prepare_unit_name,
     working_directory_for,
 )
-from controller.recipes.spec import IMAGE_REFERENCE_RE
 from controller.transport.base import CommandResult
+from controller.transport.script_output import decode_b64, parse_fields
 from controller.transport.ssh import SSHExecutionError, SSHExecutor
 
-PREPARE_ID_RE = re.compile(r"[0-9a-f]{10}\Z")
 PREPARE_CONTAINER_WAIT_SECONDS = 30
 # Pulling the base release and copying the built image move many gigabytes.
 IMAGE_TRANSFER_TIMEOUT_SECONDS = 2 * 3600
 USER_RE = re.compile(r"[a-z_][a-z0-9_.-]{0,31}\Z")
-REMOVAL_STATES = frozenset({"removed", "absent", "refused", "failed"})
-_REASON_RE = re.compile(r"[a-z][a-z-]{0,31}\Z")
-_PLAIN_ABSOLUTE_RE = re.compile(r"(?:/[A-Za-z0-9._-]+)+\Z")
-# Shared shell helpers for the fixed removal scripts. ``result`` ends a script
-# with one machine-readable outcome; ``check_target`` refuses a symlink and
-# requires the target's physical path to equal the exact expected location.
-_REMOVAL_PRELUDE = r"""set -u
-result() { printf 'RESULT=%s\nREASON=%s\n' "$1" "${2:-}"; exit 0; }
-physical() { (cd -P -- "$1" 2>/dev/null && pwd -P); }
-check_target() {
-  if [ -L "$1" ]; then result refused symlink; fi
-  if [ ! -e "$1" ]; then result absent; fi
-  if [ ! -d "$1" ]; then result refused not-a-directory; fi
-  if [ "$(physical "$1")" != "$2" ]; then result refused symlink; fi
-}
-no_container() {
-  command -v docker >/dev/null 2>&1 || return 0
-  names=$(docker ps --all --format '{{.Names}}') || result refused docker-unavailable
-  for name in "$@"; do
-    if printf '%s\n' "$names" | grep -Fxq -- "$name"; then
-      result refused container-exists
-    fi
-  done
-}
-docker_ready() {
-  command -v docker >/dev/null 2>&1 || result absent no-docker
-  docker version --format '{{.Server.Version}}' >/dev/null 2>&1 \
-    || result refused docker-unavailable
-}
-"""
 FILE_NAME_RE = re.compile(r"[A-Za-z0-9._-]{1,80}\Z")
 STATUS_KEYS = frozenset(
     {
@@ -108,7 +76,6 @@ class PrepareStatus:
     message: str = ""
     facts: Mapping[str, str] = field(default_factory=dict)
     downloaded_bytes: int | None = None
-    unit_active: bool = False
 
 
 @dataclass(frozen=True)
@@ -121,23 +88,6 @@ class LingerStatus:
     @property
     def enabled(self) -> bool:
         return self.value == "yes"
-
-
-@dataclass(frozen=True)
-class RemovalResult:
-    """Outcome of one bounded remote removal."""
-
-    state: str  # removed | absent | refused | failed; delete reports add in-use
-    reason: str = ""
-
-    @property
-    def ok(self) -> bool:
-        return self.state in {"removed", "absent"}
-
-    @property
-    def detail(self) -> str:
-        """The reason if the node gave one, otherwise the state."""
-        return self.reason or self.state
 
 
 class RecipeNodeOps(Protocol):
@@ -197,67 +147,9 @@ class RecipeNodeOps(Protocol):
     def remove_cache_volume(self, node_id: str) -> RemovalResult: ...
 
 
-def prepare_unit_name(prepare_id: str) -> str:
-    if not PREPARE_ID_RE.fullmatch(prepare_id):
-        raise ValueError("invalid prepare id")
-    return f"dgx-prepare-{prepare_id}.service"
-
-
-def require_removal_target(
-    *,
-    home: str | None = None,
-    profile_id: str | None = None,
-    model_root: str | None = None,
-    model_dir: str | None = None,
-    image: str | None = None,
-) -> None:
-    """Validate deletion targets before any remote script is rendered.
-
-    Raises:
-        ValueError: A value does not have the exact shape the recipe builder
-            produces, so it must never reach ``rm`` or ``docker image rm``.
-
-    """
-    for path in (home, model_root):
-        if path is not None and (
-            len(path) > 400
-            or not _PLAIN_ABSOLUTE_RE.fullmatch(path)
-            or any(part in {".", ".."} for part in path.split("/"))
-        ):
-            raise ValueError("home and model roots must be absolute, plain paths")
-    if profile_id is not None and not is_generated_profile_id(profile_id):
-        raise ValueError("only generated recipe directories can be removed")
-    if model_dir is not None and (
-        not MODEL_DIR_RE.fullmatch(model_dir) or ".." in model_dir
-    ):
-        raise ValueError("only generated model directories can be removed")
-    if image is not None and not IMAGE_REFERENCE_RE.fullmatch(image):
-        raise ValueError("only digest-pinned vLLM images can be removed")
-
-
-def _key_values(text: str, keys: Collection[str] | None = None) -> dict[str, str]:
-    """Return the last raw value per ``KEY=value`` line, optionally allowlisted."""
-    values: dict[str, str] = {}
-    for line in text.splitlines():
-        key, separator, value = line.partition("=")
-        if separator and (keys is None or key in keys):
-            values[key] = value
-    return values
-
-
-def parse_removal(text: str) -> RemovalResult:
-    """Read the one outcome a removal script reports; anything else is a failure."""
-    values = _key_values(text, {"RESULT", "REASON"})
-    state = values.get("RESULT", "").strip()
-    reason = values.get("REASON", "").strip()
-    if state not in REMOVAL_STATES:
-        return RemovalResult("failed", "no-result")
-    return RemovalResult(state, reason if _REASON_RE.fullmatch(reason) else "")
-
-
 def parse_linger(text: str) -> LingerStatus:
     """Read ``USER=`` and ``LINGER=`` lines; unknown values become empty."""
-    values = _key_values(text)
+    values = parse_fields(text)
     user = values.get("USER", "").strip()
     linger = values.get("LINGER", "").strip().lower()
     return LingerStatus(
@@ -267,13 +159,17 @@ def parse_linger(text: str) -> LingerStatus:
 
 
 def parse_status(text: str) -> tuple[dict[str, str], str]:
-    """Return the last value per allowlisted key and the raw last state."""
-    values = {key: value[:500] for key, value in _key_values(text, STATUS_KEYS).items()}
+    """Return the last value per allowlisted key and the last state."""
+    values = {
+        key: value[:500]
+        for key, value in parse_fields(text).items()
+        if key in STATUS_KEYS
+    }
     return values, values.get("STATE", "")
 
 
 class SSHRecipeNodeOps:
-    """Execute the fixed prepare primitives over the configured SSH executor."""
+    """Runs the fixed scripts over the configured SSH executor."""
 
     def __init__(self, executor: SSHExecutor) -> None:
         self._executor = executor
@@ -383,13 +279,8 @@ fi
             )
         except SSHExecutionError as error:
             return PrepareStatus("unknown", message=str(error))
-        fields = _key_values(result.stdout)
-        try:
-            status_text = base64.b64decode(
-                fields.get("STATUS_B64", ""), validate=True
-            ).decode("utf-8", "replace")
-        except ValueError:
-            status_text = ""
+        fields = parse_fields(result.stdout)
+        status_text = decode_b64(fields.get("STATUS_B64", ""))
         values, state = parse_status(status_text)
         unit_active = fields.get("UNIT_ACTIVE") in {"active", "activating"}
         if not status_text:
@@ -406,7 +297,6 @@ fi
             message=values.get("MESSAGE", ""),
             facts=values,
             downloaded_bytes=int(downloaded) if downloaded.isdigit() else None,
-            unit_active=unit_active,
         )
 
     def stop_prepare(self, node_id: str, prepare_id: str) -> CommandResult:
@@ -444,8 +334,8 @@ exit 1
     ) -> CommandResult:
         """Build ``image`` from ``archive`` unless the tag exists.
 
-        An existing tag was built from the same pinned inputs, and profiles
-        of earlier prepares pin its image ID, so it is never rebuilt.
+        A tag names its pinned inputs, and profiles of earlier prepares pin its
+        image ID, so it is never rebuilt.
         """
         script = f"""set -eu
 image={shlex.quote(image)}
@@ -465,9 +355,9 @@ docker build --quiet --tag "$image" --file {shlex.quote(dockerfile)} - >/dev/nul
     def image_content(self, node_id: str, image: str) -> str | None:
         """Digest of ``image``'s layer diff IDs, environment and user, or None.
 
-        Unlike the image ID, it is the same in the containerd and the classic
-        overlay2 image store. The whole config is not used because its JSON
-        form differs between Docker CLI versions.
+        Unlike the image ID, it is the same in the containerd and the overlay2
+        image store. The whole config is not hashed, because its JSON form
+        differs between Docker CLI versions.
         """
         script = f"""content=$(docker image inspect --format \\
   '{{{{json .RootFS.Layers}}}} {{{{json .Config.Env}}}} {{{{json .Config.User}}}}' \\
@@ -507,92 +397,20 @@ printf '%s' "$content" | sha256sum
         *,
         prepare_id: str | None = None,
     ) -> RemovalResult:
-        require_removal_target(home=home, profile_id=profile_id)
-        target = shlex.quote(working_directory_for(home, profile_id))
-        relative = shlex.quote(f"{REMOTE_RECIPES_SUBDIR}/{profile_id}")
-        containers = [container_name_for(profile_id)]
-        lines = [
-            'case "$HOME" in /?*) ;; *) result refused home ;; esac',
-            'home=$(physical "$HOME")',
-            f'if [ -z "$home" ] || [ "$home" != "$(physical {shlex.quote(home)})" ]; '
-            "then result refused home-mismatch; fi",
-            f'check_target {target} "$home"/{relative}',
-        ]
-        if prepare_id:
-            unit = shlex.quote(prepare_unit_name(prepare_id))
-            containers.append(f"dgxc-prepare-{prepare_id}")
-            lines.append(
-                f"if systemctl --user is-active --quiet {unit}; then "
-                "result refused prepare-active; fi"
-            )
-        recipes_root = posixpath.dirname(working_directory_for(home, profile_id))
-        lines += [
-            "no_container " + " ".join(shlex.quote(name) for name in containers),
-            f"rm -rf -- {target} || result failed rm",
-            # Leave no empty controller directories behind the last recipe.
-            f"rmdir -- {shlex.quote(recipes_root)} "
-            f"{shlex.quote(posixpath.dirname(recipes_root))} 2>/dev/null || true",
-            "result removed",
-        ]
-        return self._remove(node_id, lines, timeout_seconds=120)
+        script = remove_recipe_directory_script(home, profile_id, prepare_id)
+        return self._remove(node_id, script, timeout_seconds=120)
 
     def remove_model_directory(
         self, node_id: str, model_root: str, model_dir: str
     ) -> RemovalResult:
-        require_removal_target(model_root=model_root, model_dir=model_dir)
-        target = shlex.quote(f"{model_root}/{model_dir}")
-        name = shlex.quote(model_dir)
-        argument = shlex.quote(f"/{model_dir}")
-        lines = [
-            f"root=$(physical {shlex.quote(model_root)})",
-            'if [ -z "$root" ]; then result absent; fi',
-            f'check_target {target} "$root"/{name}',
-            # A prepare may be downloading into this model root right now.
-            "if systemctl --user list-units --all --no-legend --plain "
-            "--state=active,activating 'dgx-prepare-*.service' 2>/dev/null "
-            "| grep -q .; then result refused prepare-active; fi",
-            "if command -v docker >/dev/null 2>&1; then",
-            "  running=$(docker ps --no-trunc --format '{{.Names}} {{.Command}}') "
-            "|| result refused docker-unavailable",
-            "  if printf '%s\\n' \"$running\" | grep -q '^dgxc-prepare-'; then "
-            "result refused prepare-active; fi",
-            # A hand-started container serving these weights also blocks removal.
-            f"  if printf '%s\\n' \"$running\" | grep -Fq -- {argument}; then "
-            "result refused in-use; fi",
-            "fi",
-            f"rm -rf -- {target} || result failed rm",
-            "result removed",
-        ]
-        return self._remove(node_id, lines, timeout_seconds=600)
+        script = remove_model_directory_script(model_root, model_dir)
+        return self._remove(node_id, script, timeout_seconds=600)
 
     def remove_image(self, node_id: str, image: str) -> RemovalResult:
-        require_removal_target(image=image)
-        reference = shlex.quote(image)
-        lines = [
-            "docker_ready",
-            f"docker image inspect {reference} >/dev/null 2>&1 || result absent",
-            f"id=$(docker image inspect --format '{{{{.Id}}}}' {reference}) "
-            "|| result refused docker-unavailable",
-            'users=$(docker ps --all --quiet --filter "ancestor=$id") '
-            "|| result refused docker-unavailable",
-            'if [ -n "$users" ]; then result refused in-use; fi',
-            f"docker image rm -- {reference} >/dev/null 2>&1 || result failed image-rm",
-            "result removed",
-        ]
-        return self._remove(node_id, lines, timeout_seconds=300)
+        return self._remove(node_id, remove_image_script(image), timeout_seconds=300)
 
     def remove_cache_volume(self, node_id: str) -> RemovalResult:
-        volume = shlex.quote(CACHE_VOLUME)
-        lines = [
-            "docker_ready",
-            f"docker volume inspect {volume} >/dev/null 2>&1 || result absent",
-            f"users=$(docker ps --all --quiet --filter volume={volume}) "
-            "|| result refused docker-unavailable",
-            'if [ -n "$users" ]; then result refused in-use; fi',
-            f"docker volume rm -- {volume} >/dev/null 2>&1 || result failed volume-rm",
-            "result removed",
-        ]
-        return self._remove(node_id, lines, timeout_seconds=60)
+        return self._remove(node_id, remove_cache_volume_script(), timeout_seconds=60)
 
     def _command(
         self,
@@ -643,9 +461,8 @@ printf '%s' "$content" | sha256sum
         return CommandResult(True, success)
 
     def _remove(
-        self, node_id: str, lines: list[str], *, timeout_seconds: float
+        self, node_id: str, script: str, *, timeout_seconds: float
     ) -> RemovalResult:
-        script = _REMOVAL_PRELUDE + "\n".join(lines) + "\n"
         try:
             result = self._executor.run_script(
                 node_id, script, timeout_seconds=timeout_seconds, check=False
@@ -665,10 +482,9 @@ def _require_directory(path: str) -> None:
 class FakeRecipeNodeOps:
     """Deterministic in-memory prepare simulation for fake mode and tests.
 
-    Besides files and prepare runs, the fake tracks the artifacts a prepare
-    leaves on each node (model directories, pulled images, the cache volume)
-    so deletion can be exercised. Tests flip ``linger``, ``unreachable``,
-    ``refuse_removal`` and the ``*_in_use`` sets to simulate node conditions.
+    It tracks the artifacts a prepare leaves on each node, so deletion can be
+    exercised. Tests set ``linger``, ``unreachable``, ``refuse_removal`` and the
+    ``*_in_use`` sets to simulate node conditions.
     """
 
     def __init__(self, node_ids: tuple[str, ...] | list[str]) -> None:
@@ -762,7 +578,6 @@ class FakeRecipeNodeOps:
                 "running",
                 step=steps[index],
                 downloaded_bytes=polls * 1024**3,
-                unit_active=True,
             )
         self._finished.add(key)
         image = environment.get("VLLM_IMAGE", "vllm/vllm-openai@sha256:" + "0" * 64)
@@ -833,7 +648,7 @@ class FakeRecipeNodeOps:
         *,
         prepare_id: str | None = None,
     ) -> RemovalResult:
-        require_removal_target(home=home, profile_id=profile_id)
+        require_recipe_target(home, profile_id)
         if node_id in self.unreachable:
             return RemovalResult("failed", "unreachable")
         directory = working_directory_for(home, profile_id)
@@ -852,7 +667,7 @@ class FakeRecipeNodeOps:
     def remove_model_directory(
         self, node_id: str, model_root: str, model_dir: str
     ) -> RemovalResult:
-        require_removal_target(model_root=model_root, model_dir=model_dir)
+        require_model_target(model_root, model_dir)
         if node_id in self.unreachable:
             return RemovalResult("failed", "unreachable")
         target = (node_id, f"{model_root}/{model_dir}")
@@ -863,7 +678,7 @@ class FakeRecipeNodeOps:
         return RemovalResult("removed")
 
     def remove_image(self, node_id: str, image: str) -> RemovalResult:
-        require_removal_target(image=image)
+        require_image_target(image)
         if node_id in self.unreachable:
             return RemovalResult("failed", "unreachable")
         if (node_id, image) in self.images_in_use:
@@ -891,4 +706,4 @@ class FakeRecipeNodeOps:
         content = self.files.get((node_id, directory), {}).get(
             f"prepare-{prepare_id}.env", b""
         )
-        return _key_values(content.decode("utf-8", "replace"))
+        return parse_fields(content.decode("utf-8", "replace"))

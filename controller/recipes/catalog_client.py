@@ -3,11 +3,9 @@
 
 """Cached access to Hugging Face and vLLM release metadata for the recipe builder.
 
-The controller host may hold optional ``HF_TOKEN`` / ``GITHUB_TOKEN`` environment
-variables for gated metadata or higher API limits. They are read here, passed
-only as request headers by :mod:`controller.catalog.http`, and never stored,
-logged, or returned to the browser. Weight downloads on the Sparks use the
-token stored on each node, never this one.
+The optional ``HF_TOKEN`` and ``GITHUB_TOKEN`` environment variables of the
+controller host are read here, sent only as request headers, and never stored,
+logged or returned to the browser. Weight downloads use each node's own token.
 """
 
 from __future__ import annotations
@@ -17,27 +15,23 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from controller.catalog import huggingface, vllm_releases
-from controller.catalog.http import TTLCache, get_hf_file_prefix
+from controller.catalog.http import TTLCache, get_hf_file_prefix, get_json
 
 
 class CatalogClient:
-    """Thin caching facade over the catalog modules (injectable for tests)."""
+    """Caches the catalog modules' answers; tests inject the fetchers."""
 
     def __init__(
         self,
         *,
         env: Mapping[str, str] | None = None,
-        get_json: Callable[..., Any] | None = None,
+        get_json: Callable[..., Any] = get_json,
         get_prefix: Callable[..., bytes] = get_hf_file_prefix,
-        ttl_seconds: float = 600.0,
     ) -> None:
         self._env = os.environ if env is None else env
         self._get_json = get_json
         self._get_prefix = get_prefix
-        self._cache = TTLCache(ttl_seconds=ttl_seconds, max_entries=256)
-
-    def _kwargs(self) -> dict[str, Any]:
-        return {"get_json": self._get_json} if self._get_json is not None else {}
+        self._cache = TTLCache(ttl_seconds=600.0, max_entries=256)
 
     def model_info(self, link: str) -> huggingface.HFModelInfo:
         reference = huggingface.parse_hf_link(link)
@@ -46,7 +40,7 @@ class CatalogClient:
         return self._cache.get_or_compute(
             key,
             lambda: huggingface.fetch_model_info(
-                reference, token=token, **self._kwargs()
+                reference, token=token, get_json=self._get_json
             ),
         )
 
@@ -68,7 +62,9 @@ class CatalogClient:
         return self._cache.get_or_compute(
             key,
             lambda: vllm_releases.list_releases(
-                include_prereleases=include_prereleases, token=token, **self._kwargs()
+                include_prereleases=include_prereleases,
+                token=token,
+                get_json=self._get_json,
             ),
         )
 
@@ -79,9 +75,6 @@ class CatalogClient:
         return self._cache.get_or_compute(
             key,
             lambda: vllm_releases.resolve_release_image(
-                release_tag, cuda_variant=cuda_variant, **self._kwargs()
+                release_tag, cuda_variant=cuda_variant, get_json=self._get_json
             ),
         )
-
-
-__all__ = ["CatalogClient"]
