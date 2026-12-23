@@ -16,14 +16,14 @@ import json
 import re
 import subprocess
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from controller.discovery.commands import Runner, run_captured
 from controller.discovery.network import DiscoveryError
 from controller.domain import DEFAULT_SSH_PORT
-from controller.transport.script_output import decode_b64, parse_fields
+from controller.transport.script_output import decode_b64, parse_fields, parse_int
 from controller.transport.ssh import SSH_FAILED, batch_options, ssh_failure_reason
 
 PROBE_TIMEOUT_SECONDS = 25.0
@@ -214,16 +214,17 @@ def _clean(value: str, limit: int = 200) -> str:
     return "".join(char for char in value if char.isprintable()).strip()[:limit]
 
 
-def _int_or_none(value: str) -> int | None:
-    value = value.strip()
-    return int(value) if value.isdecimal() else None
+def _parse_json(text: str) -> Any:
+    """Decode a JSON document, or return ``None`` if malformed."""
+    try:
+        return json.loads(text)
+    # More than 4300 digits raise a plain ValueError, deep nesting a RecursionError.
+    except (ValueError, RecursionError):
+        return None
 
 
 def _has_nvidia_runtime(runtimes_json: str) -> bool:
-    try:
-        runtimes = json.loads(runtimes_json or "null")
-    except json.JSONDecodeError:
-        return False
+    runtimes = _parse_json(runtimes_json)
     return isinstance(runtimes, dict) and any(
         name.startswith("nvidia") for name in runtimes
     )
@@ -236,10 +237,7 @@ def _cdi_gpu_devices(devices_json: str, devices_text: str) -> tuple[str, ...]:
     (``[{"Source": "cdi", "ID": "nvidia.com/gpu=all"}]``); the probe falls back
     to the ``cdi: nvidia.com/gpu=all`` lines of plain ``docker info``.
     """
-    try:
-        rows = json.loads(devices_json) if devices_json.strip() else None
-    except json.JSONDecodeError:
-        rows = None
+    rows = _parse_json(devices_json)
     if isinstance(rows, list):
         names = [
             str(row.get("ID", ""))
@@ -269,21 +267,24 @@ def _drivers_and_speeds(net_drivers: str) -> dict[str, tuple[str, int | None]]:
     for line in net_drivers.splitlines():
         parts = line.split()
         if len(parts) >= 2 and _INTERFACE_NAME_RE.fullmatch(parts[0]):
-            speed = _int_or_none(parts[2]) if len(parts) > 2 else None
+            speed = parse_int(parts[2]) if len(parts) > 2 else None
             drivers[parts[0]] = (_clean(parts[1], 40), speed)
     return drivers
 
 
-def _ipv4_cidrs(addr_info: Iterable[Any]) -> tuple[str, ...]:
+def _ipv4_cidrs(addr_info: Any) -> tuple[str, ...]:
     """Return the valid IPv4 addresses of one ``ip -j`` interface as CIDR strings."""
     cidrs: list[str] = []
-    for info in addr_info:
+    for info in addr_info if isinstance(addr_info, list) else []:
         if not isinstance(info, dict) or info.get("family", "inet") != "inet":
             continue
         local, prefix = info.get("local"), info.get("prefixlen")
+        # IPv4Address accepts a number too, and true is one.
+        if not isinstance(local, str):
+            continue
         try:
             ipaddress.IPv4Address(local)
-        except (TypeError, ValueError):
+        except ValueError:
             continue
         if isinstance(prefix, int) and 0 <= prefix <= 32:
             cidrs.append(f"{local}/{prefix}")
@@ -292,10 +293,7 @@ def _ipv4_cidrs(addr_info: Iterable[Any]) -> tuple[str, ...]:
 
 def _interfaces(ip_json: str, net_drivers: str) -> tuple[NetworkInterface, ...]:
     """Return the non-loopback interfaces, also those without an address."""
-    try:
-        rows = json.loads(ip_json or "[]")
-    except json.JSONDecodeError:
-        return ()
+    rows = _parse_json(ip_json)
     drivers = _drivers_and_speeds(net_drivers)
     interfaces: list[NetworkInterface] = []
     for row in rows if isinstance(rows, list) else []:
@@ -307,7 +305,7 @@ def _interfaces(ip_json: str, net_drivers: str) -> tuple[NetworkInterface, ...]:
         ):
             continue
         driver, speed = drivers.get(name, ("", None))
-        addresses = _ipv4_cidrs(row.get("addr_info") or [])
+        addresses = _ipv4_cidrs(row.get("addr_info"))
         interfaces.append(NetworkInterface(name, driver, speed, addresses))
     return tuple(interfaces)
 
@@ -407,9 +405,9 @@ def interpret_probe(target: SSHTarget, stdout: str) -> NodeIdentity:
         gpus=gpus,
         gpu_driver=gpu_driver,
         cuda_version=_clean(facts["CUDA"].replace("CUDA Version:", "")),
-        memory_total_bytes=_int_or_none(facts["MEM_TOTAL"]),
+        memory_total_bytes=parse_int(facts["MEM_TOTAL"]),
         home_dir=_clean(facts["HOME_DIR"]),
-        disk_free_bytes=_int_or_none(facts["DISK_FREE"]),
+        disk_free_bytes=parse_int(facts["DISK_FREE"]),
         docker_version=_clean(facts["DOCKER_VERSION"], 40),
         nvidia_runtime=nvidia_runtime,
         gpu_container_support=(
