@@ -436,6 +436,10 @@ class ClusterUpdateEngine:
             return failed
         try:
             status = self.node_ops.run_status(node_id)
+            if status.mode != mode or status.state == "interrupted":
+                # The helper may still be about to save its state or start its unit.
+                self._sleep(self._poll)
+                status = self.node_ops.run_status(node_id)
         except UpdateNodeError:
             return failed
         return status if status.mode == mode else failed
