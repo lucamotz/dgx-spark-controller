@@ -382,15 +382,21 @@ class SetupService:
     def _saved_nodes(self) -> list[dict[str, Any]]:
         if not self.paths.nodes_file.exists():
             return []
+        unreadable = DiscoveryError(
+            "nodes_file_unreadable",
+            "The existing nodes.json cannot be merged.",
+            "Save with 'replace' to start a fresh configuration.",
+        )
         try:
             document = json.loads(self.paths.nodes_file.read_text(encoding="utf-8"))
-            return list(document.get("nodes", []))
-        except (OSError, json.JSONDecodeError, AttributeError) as error:
-            raise DiscoveryError(
-                "nodes_file_unreadable",
-                "The existing nodes.json cannot be merged.",
-                "Save with 'replace' to start a fresh configuration.",
-            ) from error
+            nodes = document.get("nodes", [])
+        except (OSError, ValueError, AttributeError) as error:
+            raise unreadable from error
+        if not isinstance(nodes, list) or not all(
+            isinstance(node, dict) for node in nodes
+        ):
+            raise unreadable
+        return nodes
 
     def _node_entry(self, raw: Any) -> dict[str, Any]:
         """Build one ``nodes.json`` entry: the suggested one with valid overrides."""
@@ -420,8 +426,10 @@ class SetupService:
                 "invalid_model_root", "The model root must be an absolute plain path."
             )
         cluster_addresses = raw.get("cluster_addresses", entry["cluster_addresses"])
-        if not isinstance(cluster_addresses, list) or not (
-            set(cluster_addresses) <= _reported_addresses(identity)
+        reported = _reported_addresses(identity)
+        if not isinstance(cluster_addresses, list) or not all(
+            isinstance(address, str) and address in reported
+            for address in cluster_addresses
         ):
             raise DiscoveryError(
                 "invalid_cluster_address",
@@ -537,16 +545,21 @@ def _reported_addresses(identity: NodeIdentity) -> set[str]:
 def _merge_nodes(
     saved: list[dict[str, Any]], new: list[dict[str, Any]]
 ) -> list[dict[str, Any]]:
-    """Append the new entries; each replaces a saved one with its id or address."""
-    new_ids = {entry["id"] for entry in new}
-    new_addresses = {entry["management_address"] for entry in new}
+    """Append the new entries; each replaces a saved one with its id or address.
+
+    A saved id or address can be any JSON value, also an unhashable one, so the
+    values are compared in lists; the caller validates the merged entries.
+    """
+    new_ids = [entry["id"] for entry in new]
+    new_addresses = [entry["management_address"] for entry in new]
     merged = [
         entry
         for entry in saved
         if entry.get("id") not in new_ids
         and entry.get("management_address") not in new_addresses
     ] + new
-    if len({entry["id"] for entry in merged}) != len(merged):
+    ids = [entry.get("id") for entry in merged]
+    if any(ids.count(node_id) > 1 for node_id in ids):
         raise DiscoveryError("duplicate_node_id", "Node ids must be unique.")
     return merged
 
