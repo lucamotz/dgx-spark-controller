@@ -81,7 +81,7 @@ test("a rollback marks no forward phase as current", () => {
 });
 
 test("only an operation in a 202 response is followed", () => {
-  assert.equal(operationFromPayload({ operation: operationResource({ state: "queued", phase: "queued" }) }).progress, 10);
+  assert.equal(operationFromPayload({ operation: operationResource({ state: "queued", phase: "queued" }) }).progress_percent, 10);
   // A recipe cancel and a synchronous node refresh answer without an operation.
   assert.equal(operationFromPayload({ operation: { id: "op-1", cancel_requested: true } }), null);
   assert.equal(operationFromPayload(nodeResource("spark-a")), null);

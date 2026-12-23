@@ -140,7 +140,6 @@ export function normalizeDeployment(raw) {
 export function normalizeOperation(raw) {
   return {
     ...raw,
-    progress: raw.progress_percent,
     profileId: raw.profile_id,
     deploymentId: raw.deployment_id,
     nodeIds: raw.node_ids,

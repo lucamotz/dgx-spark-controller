@@ -379,7 +379,7 @@ function buildSupportContext() {
       action: operation.action,
       state: operation.state,
       phase: operation.phase,
-      progress: operation.progress,
+      progress: operation.progress_percent,
       requested_at: operation.requestedAt,
       profile_id: operation.profileId,
     })),

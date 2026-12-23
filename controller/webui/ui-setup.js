@@ -57,7 +57,7 @@ export function hostKeyConflict(keys) {
 }
 
 export function fingerprintListMarkup(keys) {
-  const items = (keys || []).map((key) => {
+  const items = keys.map((key) => {
     const note = knownHostsNote(key.user_known_hosts);
     return `<li class="fingerprint-item"><span class="fingerprint-type">${escapeHTML(key.key_type)}</span><code class="fingerprint-value">${escapeHTML(key.fingerprint_sha256)}</code>${note ? `<span class="known-hosts-note" data-tone="${note.tone}">${escapeHTML(note.text)}</span>` : ""}</li>`;
   }).join("");
