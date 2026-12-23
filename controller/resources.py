@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Browser-safe JSON resources for the local controller API.
+"""Browser-safe JSON resources of the API, shaped by pure functions.
 
-Every function here is pure: it shapes reviewed configuration, journal records,
-and cached observations into the documented response objects without reading
-the journal or calling a transport. Free text reaches the browser only through
-:func:`safe_text`, and operation results only through the allowlist in
-:func:`safe_result`. Remote paths and executable recipe details never appear.
+Free text reaches the browser only through ``safe_text`` and operation results
+only through the allowlist in ``safe_result``. Remote paths and executable
+recipe details never appear.
 """
 
 from __future__ import annotations
@@ -23,7 +21,6 @@ from controller.operations import (
     OperationEvent,
     OperationPhase,
     OperationRecord,
-    OperationState,
     bounded_artifact_report,
     bounded_update_report,
     latest_node_progress,
@@ -42,6 +39,7 @@ _HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")
 _COMMAND_LINE_RE = re.compile(
     r"(?i)^\s*(?:ssh|bash|sh|systemctl|systemd-run|journalctl|curl)\b"
 )
+_REDACTED_COMMAND = "Remote command detail redacted."
 _MAX_EVENTS = 100
 _PROFILE_PROVENANCE_KEYS = (
     "hf_repo",
@@ -83,15 +81,16 @@ _LIST_RESULT_KEYS = frozenset(
         "restored_deployments",
     }
 )
-_RELAY_COUNTERS = (
-    "files",
-    "bytes",
-    "cache_hits",
-    "upstream_bytes",
-    "tunnels",
-    "missing",
-    "errors",
-)
+_AUTO_RECOVERY_FIELDS = {"attempt": int, "max_attempts": int, "not_before": str}
+_RELAY_FIELDS = {
+    "files": int,
+    "bytes": int,
+    "cache_hits": int,
+    "upstream_bytes": int,
+    "tunnels": int,
+    "missing": int,
+    "errors": int,
+}
 _PHASE_PROGRESS = {
     OperationPhase.QUEUED: 0,
     OperationPhase.VALIDATING: 5,
@@ -117,45 +116,37 @@ _PHASE_PROGRESS = {
 }
 
 
-REDACTED_COMMAND = "Remote command detail redacted."
-
-
 def safe_text(
     value: object, *, fallback: str = "No additional safe detail is available."
 ) -> str:
-    """Bound error/log text before it crosses the local browser boundary."""
+    """Redact and bound text before the browser sees it."""
     text = str(value or "").strip()
     if not text:
         return fallback
     if _COMMAND_LINE_RE.search(text):
-        return REDACTED_COMMAND
+        return _REDACTED_COMMAND
     text = redact_secrets(text)
     text = _ABSOLUTE_PATH_RE.sub("[redacted path]", text)
-    # Remote command output can contain shell fragments without starting with a
-    # command.  Avoid presenting those verbatim in the browser.
+    # Remote output can contain shell fragments without starting with a command.
     if " --" in text or ";" in text or "$(" in text:
-        return REDACTED_COMMAND
+        return _REDACTED_COMMAND
     return text[:1_000]
 
 
 def redact_secrets(text: str) -> str:
-    """Replace secret-looking ``key=value`` and ``key: value`` values and HF tokens."""
+    """Replace Hugging Face tokens and the values of secret-looking keys."""
     return _HF_TOKEN_RE.sub(
         "[redacted]", _SENSITIVE_VALUE_RE.sub(r"\1=[redacted]", text)
     )
 
 
 def readable_lines(lines: Sequence[str], limit: int = 5) -> list[str]:
-    """The last ``limit`` log lines as the browser can show them.
-
-    The API hides any text that reads like a command, so each line is cleaned
-    on its own and lines that would be hidden are dropped.
-    """
+    """The last ``limit`` log lines, without those ``safe_text`` would hide."""
     return [
         cleaned[:160]
         for line in lines[-limit:]
         if (cleaned := safe_text(line, fallback=""))
-        and cleaned != REDACTED_COMMAND
+        and cleaned != _REDACTED_COMMAND
         and not cleaned.startswith("--")
     ]
 
@@ -163,7 +154,6 @@ def readable_lines(lines: Sequence[str], limit: int = 5) -> list[str]:
 def model_resource(
     profile: ModelProfile, compatible_node_ids: Sequence[str]
 ) -> dict[str, Any]:
-    """Informative artifact facts for one profile, never paths or recipes."""
     artifact = profile.artifact
     return {
         "id": artifact.artifact_id,
@@ -187,7 +177,6 @@ def model_resource(
 
 
 def profile_resource(profile: ModelProfile) -> dict[str, Any]:
-    """Reviewed serving facts and provenance of one profile, never its recipe."""
     return {
         "id": profile.profile_id,
         "display_name": profile.display_name,
@@ -238,8 +227,7 @@ def _context_length(profile: ModelProfile) -> int | None:
 
 
 def _gpu_memory_utilization(profile: ModelProfile) -> float | None:
-    # Only generated profiles carry the exact launched argv as identity
-    # fragments; reviewed profiles list evidence fragments, not argv.
+    # Only a generated profile's identity fragments are the exact launched argv.
     if profile.origin.value != "generated":
         return None
     value = _flag_value(profile, {"--gpu-memory-utilization"})
@@ -253,9 +241,8 @@ def _gpu_memory_utilization(profile: ModelProfile) -> float | None:
 def _reserved_memory_bytes(profile: ModelProfile) -> int | None:
     """Unified memory a generated recipe reserves on each node.
 
-    The recipe renderer pins the start gate to gpu_memory_utilization times
-    the smallest node memory of the placement, so the gate is the
-    reservation. Reviewed profiles use the gate as a plain safety margin.
+    The renderer sets the start gate to exactly this reservation; for reviewed
+    profiles the gate is only a safety margin.
     """
     if _gpu_memory_utilization(profile) is None:
         return None
@@ -319,7 +306,6 @@ def _node_state(observation: NodeObservation, has_known_deployment: bool) -> str
     if not observation.reachable:
         return "offline"
     if not observation.managed and observation.shows_workload:
-        # Something the controller cannot prove it started occupies the node.
         return "unmanaged"
     if (
         observation.endpoint_healthy
@@ -335,7 +321,7 @@ def _node_state(observation: NodeObservation, has_known_deployment: bool) -> str
 
 
 def _foreign_alias(facts: Mapping[str, Any]) -> str | None:
-    """Display-only alias of an unmanaged endpoint; never used for gating."""
+    """The alias an unmanaged endpoint serves, for display only."""
     endpoints = facts.get("foreign_endpoints")
     if not isinstance(endpoints, Mapping):
         return None
@@ -354,7 +340,6 @@ def _integer_fact(facts: Mapping[str, Any], name: str) -> int:
 
 
 def deployment_resource(record: DeploymentRecord) -> dict[str, Any]:
-    """Desired and observed state of one persisted deployment."""
     return {
         "id": record.id,
         "profile_id": record.profile_id,
@@ -373,9 +358,7 @@ def operation_resource(
     record: OperationRecord, events: Sequence[OperationEvent]
 ) -> dict[str, Any]:
     """One operation with its newest events; ``events`` is the full trail."""
-    # ``updated_at`` changes at every checkpoint and terminal transition.
-    # The immutable claim event is the only durable fact for when execution
-    # actually started, including after a controller restart.
+    # Only the claim event tells when execution started; ``updated_at`` moves on.
     started_at = next(
         (event.created_at for event in events if event.code == "operation_started"),
         None,
@@ -387,7 +370,9 @@ def operation_resource(
         "action": record.action.value,
         "state": record.state.value,
         "phase": record.phase.value,
-        "progress_percent": _progress_percent(record.phase, record.state),
+        "progress_percent": 100
+        if record.state.terminal
+        else _PHASE_PROGRESS.get(record.phase, 0),
         "message": safe_text(record.error_message or latest),
         "profile_id": _operation_profile_id(record),
         "deployment_id": operation_deployment_id(record),
@@ -429,44 +414,26 @@ def operation_deployment_id(record: OperationRecord) -> str | None:
         OperationAction.CRASH_REPORT,
         OperationAction.QUALITY_REPORT,
     }:
-        value = record.request.get("deployment_id")
-        return value if isinstance(value, str) else None
-    deployment = record.request.get("deployment")
-    if isinstance(deployment, Mapping):
-        value = deployment.get("deployment_id")
-        return value if isinstance(value, str) else None
-    return None
+        return _text_field(record.request, "deployment_id")
+    return _text_field(record.request.get("deployment"), "deployment_id")
 
 
 def _operation_profile_id(record: OperationRecord) -> str | None:
     if record.action is OperationAction.PREPARE and record.result:
-        value = record.result.get("profile_id")
-        return value if isinstance(value, str) else None
-    deployment = record.request.get("deployment")
-    if isinstance(deployment, Mapping):
-        value = deployment.get("profile_id")
-        return value if isinstance(value, str) else None
-    return None
+        return _text_field(record.result, "profile_id")
+    return _text_field(record.request.get("deployment"), "profile_id")
 
 
-def _progress_percent(phase: OperationPhase, state: OperationState) -> int:
-    if state.terminal:
-        return 100
-    return _PHASE_PROGRESS.get(phase, 0)
+def _text_field(value: object, name: str) -> str | None:
+    """``value[name]`` if ``value`` is an object and the field is text."""
+    field = value.get(name) if isinstance(value, Mapping) else None
+    return field if isinstance(field, str) else None
 
 
 def safe_result(result: Mapping[str, Any]) -> dict[str, Any]:
-    """Allowlisted operation result fields; anything unknown is dropped."""
+    """The allowlisted fields of an operation result; anything else is dropped."""
     safe: dict[str, Any] = {}
     for key, value in result.items():
-        if key == "completion_canary" and isinstance(value, Mapping):
-            # Text-free canary evidence only; never prompt or response text.
-            safe[key] = {
-                field: value.get(field)
-                for field in _CANARY_EVIDENCE_KEYS
-                if field in value
-            }
-            continue
         if key in _SCALAR_RESULT_KEYS:
             safe[key] = value
         elif key in _LIST_RESULT_KEYS:
@@ -483,27 +450,30 @@ def safe_result(result: Mapping[str, Any]) -> dict[str, Any]:
             safe[key] = bounded_update_report(value)
         elif key == "ranks":
             safe[key] = _bounded_ranks(value)
+        elif key == "completion_canary" and isinstance(value, Mapping):
+            # Never the prompt or the response text.
+            safe[key] = {
+                field: value[field] for field in _CANARY_EVIDENCE_KEYS if field in value
+            }
         elif key == "auto_recovery" and isinstance(value, Mapping):
-            safe[key] = {
-                field: value[field]
-                for field, kind in (
-                    ("attempt", int),
-                    ("max_attempts", int),
-                    ("not_before", str),
-                )
-                if isinstance(value.get(field), kind)
-            }
+            safe[key] = _fields_of_type(value, _AUTO_RECOVERY_FIELDS)
         elif key == "relay" and isinstance(value, Mapping):
-            safe[key] = {
-                field: value[field]
-                for field in _RELAY_COUNTERS
-                if isinstance(value.get(field), int)
-            }
+            safe[key] = _fields_of_type(value, _RELAY_FIELDS)
     return safe
 
 
+def _fields_of_type(
+    value: Mapping[str, Any], fields: Mapping[str, type]
+) -> dict[str, Any]:
+    return {
+        name: value[name]
+        for name, kind in fields.items()
+        if isinstance(value.get(name), kind)
+    }
+
+
 def _bounded_ranks(value: object) -> list[dict[str, object]]:
-    """A crash report's per-rank summary with known fields and types only."""
+    """A crash report's per-rank summary, with known fields and types only."""
     ranks: list[dict[str, object]] = []
     for item in value[:64] if isinstance(value, (list, tuple)) else ():
         if not isinstance(item, Mapping):

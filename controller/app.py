@@ -1,13 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Local application service for the controller HTTP boundary.
+"""The application service behind the HTTP API.
 
-This module deliberately contains no HTTP parsing and no remote command
-construction.  It validates small identifier-only requests, projects reviewed
-configuration into :mod:`controller.operations`, and queues the synchronous
-engine on one local worker. :mod:`controller.resources` shapes the safe
-resource representations it returns.
+It validates identifier-only requests, projects reviewed configuration into
+journaled operations and runs them on one local worker. It neither parses HTTP
+nor builds remote commands.
 """
 
 from __future__ import annotations
@@ -79,7 +77,7 @@ OperationRunner = Callable[[str], object]
 
 
 class ApplicationError(ControllerError, ValueError):
-    """A safe, status-aware error suitable for the stable API envelope."""
+    """An API error with its HTTP status."""
 
     def __init__(
         self,
@@ -110,7 +108,7 @@ class ApplicationError(ControllerError, ValueError):
 
 @dataclass(frozen=True)
 class CachedObservation:
-    """A fresh observation and the time the local controller recorded it."""
+    """An observation and when the controller recorded it."""
 
     observation: NodeObservation
     observed_at: str
@@ -126,27 +124,8 @@ def require_idempotency_key(value: str) -> None:
         )
 
 
-def _operation_not_found() -> ApplicationError:
-    return ApplicationError(
-        "operation_not_found",
-        "The requested operation does not exist.",
-        "Refresh operation history and choose an existing operation.",
-        status=404,
-    )
-
-
-def _idempotency_conflict() -> ApplicationError:
-    return ApplicationError(
-        "idempotency_conflict",
-        "This idempotency key was already used for a different operation.",
-        "Retry the original request with the existing key, or use a new key for a "
-        "new action.",
-        status=409,
-    )
-
-
 class ControllerApplication:
-    """Durable local controller service with a single background operation worker."""
+    """Serves one node configuration; one worker runs its journaled operations."""
 
     def __init__(
         self,
@@ -167,8 +146,7 @@ class ControllerApplication:
             raise ValueError(
                 "ControllerApplication requires at least one configured node"
             )
-        # A freshly onboarded cluster has nodes but no profile until a recipe is
-        # prepared; the catalog is then simply empty.
+        # No profile is valid: a new cluster has none until a recipe is prepared.
         self.nodes = {node.node_id: node for node in nodes}
         self.profiles = {profile.profile_id: profile for profile in profiles}
         if len(self.nodes) != len(nodes) or len(self.profiles) != len(profiles):
@@ -224,10 +202,10 @@ class ControllerApplication:
             self.journal.close()
 
     def has_active_lifecycle_operation(self) -> bool:
-        """Whether a load/unload/recover/reconcile is queued or running here.
+        """Whether an operation other than a recipe's is queued or running.
 
-        The worker also counts as busy between the operations of one queued
-        run, such as a watchdog recovery and the load that follows it.
+        The worker also counts as busy between the operations of one run, such
+        as a watchdog recovery and the load that follows it.
         """
         with self._mutex:
             if self._scheduled_runs:
@@ -241,8 +219,8 @@ class ControllerApplication:
 
     def lifecycle_idle(self) -> bool:
         """Whether no lifecycle work is queued or running and no lease is held."""
-        return not self.has_active_lifecycle_operation() and not (
-            self.journal.active_locks()
+        return not (
+            self.has_active_lifecycle_operation() or self.journal.active_locks()
         )
 
     def bootstrap(self) -> dict[str, Any]:
@@ -275,15 +253,14 @@ class ControllerApplication:
     def refresh_observations(
         self, node_ids: Iterable[str] | None = None
     ) -> dict[str, NodeObservation]:
-        """Update the in-memory observed view; failures become safe offline facts."""
-        selected = tuple(node_ids or self.nodes.keys())
+        """Observe nodes and cache the result; a failure counts as offline."""
+        selected = tuple(node_ids or self.nodes)
         observations: dict[str, NodeObservation] = {}
         for node_id in selected:
             self._node(node_id)
             try:
                 observation = self.transport.observe(node_id)
             except Exception as error:
-                # An unreachable or failing node is an observed offline state.
                 observation = NodeObservation(
                     node_id=node_id,
                     reachable=False,
@@ -297,7 +274,6 @@ class ControllerApplication:
         return observations
 
     def list_models(self) -> list[dict[str, Any]]:
-        """Expose informative artifacts, never remote paths or executable recipes."""
         return [
             model_resource(
                 profile,
@@ -325,10 +301,7 @@ class ControllerApplication:
         ]
 
     def get_operation(self, operation_id: str) -> dict[str, Any]:
-        record = self.journal.get_operation(operation_id)
-        if record is None:
-            raise _operation_not_found()
-        return self._operation_resource(record)
+        return self._operation_resource(self._operation(operation_id))
 
     def get_logs(
         self,
@@ -337,6 +310,7 @@ class ControllerApplication:
         node_id: str | None = None,
         cursor: str | None = None,
     ) -> dict[str, Any]:
+        self._require_public_id(operation_id, "operation")
         record = self._operation(operation_id)
         selected_node = node_id or (
             record.node_ids[0] if len(record.node_ids) == 1 else None
@@ -346,7 +320,6 @@ class ControllerApplication:
                 "node_not_in_operation",
                 "Select a node that belongs to the requested operation.",
                 "Refresh the operation and select one of its assigned nodes.",
-                status=400,
             )
         if cursor is not None and (not cursor.isdecimal() or len(cursor) > 10):
             raise ApplicationError(
@@ -407,38 +380,36 @@ class ControllerApplication:
         spec = self._project(
             profile, tuple(self._node(node_id) for node_id in node_ids)
         )
-        try:
-            operation, created = self.orchestrator.submit_load(
+        return self._submit(
+            lambda: self.orchestrator.submit_load(
                 spec, idempotency_key=idempotency_key
-            )
-        except ValueError as error:
-            raise _idempotency_conflict() from error
-        return self._accepted(operation, created, self.orchestrator.run)
+            ),
+            self.orchestrator.run,
+        )
 
     def submit_unload(
         self, deployment_id: str, *, idempotency_key: str
     ) -> dict[str, Any]:
         require_idempotency_key(idempotency_key)
         self._require_public_id(deployment_id, "deployment")
-        try:
-            operation, created = self.orchestrator.submit_unload(
-                deployment_id, idempotency_key=idempotency_key
-            )
-        except KeyError as error:
+        if self.journal.get_deployment(deployment_id) is None:
             raise ApplicationError(
                 "deployment_not_found",
                 "The requested deployment does not exist.",
                 "Refresh deployments and choose an existing deployment.",
                 status=404,
-            ) from error
-        except ValueError as error:
-            raise _idempotency_conflict() from error
-        return self._accepted(operation, created, self.orchestrator.run)
+            )
+        return self._submit(
+            lambda: self.orchestrator.submit_unload(
+                deployment_id, idempotency_key=idempotency_key
+            ),
+            self.orchestrator.run,
+        )
 
     def submit_recover(
         self, body: Mapping[str, Any], *, idempotency_key: str
     ) -> dict[str, Any]:
-        """Reset a reviewed shared placement without accepting runtime input."""
+        """Queue the baseline recovery of a shared-vLLM profile's placement."""
         require_idempotency_key(idempotency_key)
         self._require_body_keys(body, {"profile_id", "confirmation"})
         profile_id = body.get("profile_id")
@@ -468,27 +439,25 @@ class ControllerApplication:
                 if not allowed or node.node_id in allowed
             ),
         )
-        try:
-            operation, created = self.orchestrator.submit_recover(
+        return self._submit(
+            lambda: self.orchestrator.submit_recover(
                 spec, idempotency_key=idempotency_key
-            )
-        except ValueError as error:
-            raise _idempotency_conflict() from error
-        return self._accepted(operation, created, self.orchestrator.run)
+            ),
+            self.orchestrator.run,
+        )
 
     def submit_reconcile(self, *, idempotency_key: str) -> dict[str, Any]:
-        """Persist and run a read-only reconciliation pass for all configured nodes."""
+        """Queue a read-only reconciliation of every configured node."""
         require_idempotency_key(idempotency_key)
-        try:
-            operation, created = self.journal.create_or_get_operation(
+        return self._submit(
+            lambda: self.journal.create_or_get_operation(
                 action=OperationAction.RECONCILE,
                 idempotency_key=idempotency_key,
                 request={},
                 node_ids=tuple(self.nodes),
-            )
-        except ValueError as error:
-            raise _idempotency_conflict() from error
-        return self._accepted(operation, created, self._run_reconcile_operation)
+            ),
+            self._run_reconcile,
+        )
 
     def submit_update(
         self,
@@ -507,23 +476,23 @@ class ControllerApplication:
                 "Run the controller in live or fake mode with configured nodes.",
                 status=409,
             )
-        active = [
-            record
-            for record in self.journal.list_operations(
-                states=[OperationState.QUEUED, OperationState.RUNNING]
-            )
-            if record.action is OperationAction.UPDATE
-            and record.idempotency_key != idempotency_key
-        ]
-        if active:
-            raise ApplicationError(
-                "update_in_progress",
-                "A cluster update is already queued or running.",
-                "Wait for it to finish.",
-                status=409,
-                operation_id=active[0].id,
-            )
+        for record in self.journal.list_operations(
+            states=[OperationState.QUEUED, OperationState.RUNNING]
+        ):
+            if (
+                record.action is OperationAction.UPDATE
+                and record.idempotency_key != idempotency_key
+            ):
+                raise ApplicationError(
+                    "update_in_progress",
+                    "A cluster update is already queued or running.",
+                    "Wait for it to finish.",
+                    status=409,
+                    operation_id=record.id,
+                )
         with self._mutex:
+            # Refuse before journaling: a cancelled record would use up the key
+            # of a scheduled slot.
             if self._closed:
                 raise ApplicationError(
                     "controller_shutting_down",
@@ -532,17 +501,16 @@ class ControllerApplication:
                     status=503,
                     retryable=True,
                 )
-        try:
-            operation, created = self.journal.create_or_get_operation(
+        return self._submit(
+            lambda: self.journal.create_or_get_operation(
                 action=OperationAction.UPDATE,
                 idempotency_key=idempotency_key,
                 request={"node_ids": list(self.nodes)},
                 node_ids=tuple(self.nodes),
                 requester=requester,
-            )
-        except ValueError as error:
-            raise _idempotency_conflict() from error
-        return self._accepted(operation, created, self.update_engine.run)
+            ),
+            self.update_engine.run,
+        )
 
     def submit_report(
         self,
@@ -553,8 +521,8 @@ class ControllerApplication:
     ) -> dict[str, Any]:
         """Queue the watchdog's crash or quality report on a deployment.
 
-        ``after_operation_id`` is the operation that last left the deployment
-        in its current state; the key counts earlier reports after it.
+        ``after_operation_id`` last left the deployment in its current state;
+        the idempotency key counts the earlier reports after it.
         """
         record = self.journal.get_deployment(deployment_id)
         assert record is not None
@@ -564,32 +532,31 @@ class ControllerApplication:
             if other.action is action
             and other.request.get("after_operation_id") == after_operation_id
         )
-        operation, created = self.journal.create_or_get_operation(
-            action=action,
-            idempotency_key=watchdog_key(
-                after_operation_id, f"{action.value}:{earlier + 1}"
+        return self._submit(
+            lambda: self.journal.create_or_get_operation(
+                action=action,
+                idempotency_key=watchdog_key(
+                    after_operation_id, f"{action.value}:{earlier + 1}"
+                ),
+                request={
+                    "deployment_id": deployment_id,
+                    "after_operation_id": after_operation_id,
+                    **evidence,
+                },
+                node_ids=record.node_ids,
+                requester=WATCHDOG,
             ),
-            request={
-                "deployment_id": deployment_id,
-                "after_operation_id": after_operation_id,
-                **evidence,
-            },
-            node_ids=record.node_ids,
-            requester=WATCHDOG,
+            self.crash_reporter.run,
         )
-        return self._accepted(operation, created, self.crash_reporter.run)
 
     def submit_recovery(
         self, report_id: str, proceed: Callable[[], bool]
     ) -> dict[str, Any]:
         """Queue the recovery attempt a crash or quality report scheduled.
 
-        One worker run executes baseline recovery of the deployment's profile
-        and, once it succeeds, a load of the same profile on the same nodes.
-        The run cancels the recovery unless the report still owns the
-        deployment, ``proceed()`` holds and the nodes still show what let the
-        report schedule it, and skips the load unless ``proceed()`` still
-        holds.
+        One worker run recovers the baseline, unless that is refused by now,
+        and then, if ``proceed()`` still holds, loads the same profile on the
+        same nodes.
         """
         report = self._operation(report_id)
         record = self.journal.get_deployment(str(report.request["deployment_id"]))
@@ -598,14 +565,12 @@ class ControllerApplication:
             self.profiles[record.profile_id],
             tuple(self.nodes[node_id] for node_id in record.node_ids),
         )
-        operation, created = self.orchestrator.submit_recover(
-            spec,
-            idempotency_key=watchdog_key(report_id, "recover"),
-            requester=WATCHDOG,
-        )
-        return self._accepted(
-            operation,
-            created,
+        return self._submit(
+            lambda: self.orchestrator.submit_recover(
+                spec,
+                idempotency_key=watchdog_key(report_id, "recover"),
+                requester=WATCHDOG,
+            ),
             lambda recover_id: self._run_recovery(recover_id, spec, report, proceed),
         )
 
@@ -615,47 +580,53 @@ class ControllerApplication:
         spec: DeploymentSpec,
         report: OperationRecord,
         proceed: Callable[[], bool],
-    ) -> OperationRecord:
+    ) -> None:
+        if refusal := self._recovery_refusal(spec, report, proceed):
+            self._finish_cancelled(
+                recover_id, "recovery_not_started", f"{refusal} Nothing was stopped."
+            )
+            return
+        recovered = self.orchestrator.run(recover_id)
+        if recovered.state is not OperationState.SUCCEEDED or not proceed():
+            return
+        load, created = self.orchestrator.submit_load(
+            spec, idempotency_key=watchdog_key(report.id, "load"), requester=WATCHDOG
+        )
+        if created:
+            self.orchestrator.run(load.id)
+
+    def _recovery_refusal(
+        self,
+        spec: DeploymentSpec,
+        report: OperationRecord,
+        proceed: Callable[[], bool],
+    ) -> str | None:
+        """Why the recovery ``report`` scheduled must not start any more."""
         record = self.journal.get_deployment(spec.deployment_id)
         assert record is not None
         observations = self.refresh_observations(spec.node_ids)
         if record.owning_operation_id != report.id:
-            reason = "Another operation changed the deployment after its report."
-        elif not proceed():
-            reason = "The watchdog is paused."
-        elif report.action is OperationAction.CRASH_REPORT and not crash_proven(
+            return "Another operation changed the deployment after its report."
+        if not proceed():
+            return "The watchdog is paused."
+        if report.action is OperationAction.CRASH_REPORT and not crash_proven(
             spec.deployment_id, observations
         ):
-            reason = "The nodes no longer show a crash the watchdog may recover."
-        elif report.action is OperationAction.QUALITY_REPORT and not (
-            only_own_workload(spec.deployment_id, observations)
+            return "The nodes no longer show a crash the watchdog may recover."
+        if report.action is OperationAction.QUALITY_REPORT and not only_own_workload(
+            spec.deployment_id, observations
         ):
-            reason = (
+            return (
                 "A node is unreachable or runs a workload the controller cannot "
                 "prove is this deployment's."
             )
-        else:
-            reason = ""
-        if reason:
-            return self.journal.finish(
-                recover_id,
-                state=OperationState.CANCELLED,
-                code="recovery_not_started",
-                message=f"{reason} Nothing was stopped.",
-                result={"cancelled": True},
-            )
-        recovered = self.orchestrator.run(recover_id)
-        if recovered.state is not OperationState.SUCCEEDED or not proceed():
-            return recovered
-        load, created = self.orchestrator.submit_load(
-            spec, idempotency_key=watchdog_key(report.id, "load"), requester=WATCHDOG
-        )
-        return self.orchestrator.run(load.id) if created else load
+        return None
 
     def cancel_operation(
         self, operation_id: str, *, idempotency_key: str
     ) -> dict[str, Any]:
         require_idempotency_key(idempotency_key)
+        self._require_public_id(operation_id, "operation")
         record = self._operation(operation_id)
         if record.state.terminal:
             return self._operation_resource(record)
@@ -668,12 +639,10 @@ class ControllerApplication:
                 status=409,
                 operation_id=record.id,
             )
-        cancelled = self.journal.finish(
+        cancelled = self._finish_cancelled(
             record.id,
-            state=OperationState.CANCELLED,
-            code="operation_cancelled",
-            message="Operation cancelled before any remote lifecycle work started.",
-            result={"cancelled": True},
+            "operation_cancelled",
+            "Operation cancelled before any remote lifecycle work started.",
         )
         return self._operation_resource(cancelled)
 
@@ -702,71 +671,101 @@ class ControllerApplication:
                 error.code, error.message, error.remediation
             ) from error
 
-    def _accepted(
-        self, operation: OperationRecord, created: bool, runner: OperationRunner
+    def _submit(
+        self,
+        create: Callable[[], tuple[OperationRecord, bool]],
+        runner: OperationRunner,
     ) -> dict[str, Any]:
-        """Queue a newly journaled operation; a replay only reports its state."""
-        if created:
-            try:
-                self._schedule(operation.id, runner)
-            except ApplicationError:
-                # Never leave work queued that no worker will run.
-                self.journal.finish(
-                    operation.id,
-                    state=OperationState.CANCELLED,
-                    code="queued_operation_interrupted",
-                    message="The controller was shutting down, so nothing started.",
-                    result={"cancelled": True},
-                )
-                raise
-        return self._operation_resource(
-            self.journal.get_operation(operation.id) or operation
-        )
+        """Journal an operation with ``create`` and queue ``runner`` for it.
 
-    def _schedule(self, operation_id: str, runner: OperationRunner) -> None:
+        A replay of a known idempotency key only reports the operation's state.
+        """
+        try:
+            operation, created = create()
+        except ValueError as error:
+            raise ApplicationError(
+                "idempotency_conflict",
+                "This idempotency key was already used for a different operation.",
+                "Retry the original request with the existing key, or use a new key "
+                "for a new action.",
+                status=409,
+            ) from error
+        if created and not self._schedule(operation.id, runner):
+            # Never leave work queued that no worker will run.
+            self._finish_cancelled(
+                operation.id,
+                "queued_operation_interrupted",
+                "The controller was shutting down, so nothing started.",
+            )
+            raise ApplicationError(
+                "controller_shutting_down",
+                "The local controller is shutting down and cannot accept a new "
+                "operation.",
+                "Wait for the controller to restart, then retry with a new "
+                "idempotency key.",
+                status=503,
+                retryable=True,
+                operation_id=operation.id,
+            )
+        return self.get_operation(operation.id)
+
+    def _schedule(self, operation_id: str, runner: OperationRunner) -> bool:
+        """Hand an operation to the worker, unless the application is closed."""
         with self._mutex:
             if self._closed:
-                raise ApplicationError(
-                    "controller_shutting_down",
-                    "The local controller is shutting down and cannot accept a new "
-                    "operation.",
-                    "Wait for the controller to restart, then retry with a new "
-                    "idempotency key.",
-                    status=503,
-                    retryable=True,
-                    operation_id=operation_id,
-                )
+                return False
             self._workers.submit(self._run_scheduled, operation_id, runner)
             self._scheduled_runs += 1
+            return True
 
     def _run_scheduled(self, operation_id: str, runner: OperationRunner) -> None:
-        # Exceptions escaping here end in the worker's discarded future.
         try:
             runner(operation_id)
         except Exception:
-            # Preserve a durable, safe terminal result if a service bug escapes.
-            record = self.journal.get_operation(operation_id)
-            if record is not None and not record.state.terminal:
-                if record.state is OperationState.QUEUED:
-                    record, _ = self.journal.claim_operation(operation_id)
-                if not record.state.terminal:
-                    self.journal.finish(
-                        operation_id,
-                        state=OperationState.FAILED,
-                        code="application_worker_failed",
-                        message="The local operation worker stopped unexpectedly.",
-                        error_code="application_worker_failed",
-                        remediation=(
-                            "Inspect the operation journal and run "
-                            "reconciliation before another mutation."
-                        ),
-                    )
+            # The worker's future is discarded, so only the journal can tell.
+            self._fail_unfinished(
+                operation_id,
+                "application_worker_failed",
+                "The local operation worker stopped unexpectedly.",
+                "Inspect the operation journal and run reconciliation before another "
+                "mutation.",
+            )
         finally:
             with self._mutex:
                 self._scheduled_runs -= 1
             record = self.journal.get_operation(operation_id)
             if record is not None:
                 self.refresh_observations(self._affected_node_ids(record))
+
+    def _finish_cancelled(
+        self, operation_id: str, code: str, message: str
+    ) -> OperationRecord:
+        return self.journal.finish(
+            operation_id,
+            state=OperationState.CANCELLED,
+            code=code,
+            message=message,
+            result={"cancelled": True},
+        )
+
+    def _fail_unfinished(
+        self, operation_id: str, code: str, message: str, remediation: str
+    ) -> None:
+        """End an operation as failed, unless it has already ended."""
+        record = self.journal.get_operation(operation_id)
+        if record is not None and record.state is OperationState.QUEUED:
+            # Only a running operation may fail.
+            record, _ = self.journal.claim_operation(operation_id)
+        if record is None or record.state.terminal:
+            return
+        self.journal.finish(
+            operation_id,
+            state=OperationState.FAILED,
+            code=code,
+            message=message,
+            error_code=code,
+            remediation=remediation,
+        )
 
     def _affected_node_ids(self, record: OperationRecord) -> tuple[str, ...]:
         """Requested nodes plus configured nodes a switch stopped outside them."""
@@ -783,20 +782,18 @@ class ControllerApplication:
             )
         return tuple(node_ids)
 
-    def _run_reconcile_operation(self, operation_id: str) -> OperationRecord:
-        # ``Reconciler`` terminally resolves every *running* operation it sees.
-        # Keep this own observation-only request queued until that pass is done,
-        # otherwise the reconciler would correctly-but-unhelpfully mark itself
-        # ``needs-attention`` as an interrupted action.
+    def _run_reconcile(self, operation_id: str) -> None:
+        # The reconciler resolves every *running* operation as interrupted, so
+        # this one stays queued until that pass is done.
         queued = self.journal.get_operation(operation_id)
         assert queued is not None
         if queued.state is not OperationState.QUEUED:
-            return queued
+            return
         try:
             report = self.reconciler.reconcile(queued.node_ids)
-            record, claimed = self.journal.claim_operation(operation_id)
+            _, claimed = self.journal.claim_operation(operation_id)
             if not claimed:
-                return record
+                return
             self.journal.advance(
                 operation_id,
                 phase=OperationPhase.LOCKING,
@@ -809,14 +806,14 @@ class ControllerApplication:
                 code="reconcile_refreshing",
                 message="Refreshing configured node observations.",
             )
-            self.refresh_observations(record.node_ids)
+            self.refresh_observations(queued.node_ids)
             self.journal.advance(
                 operation_id,
                 phase=OperationPhase.RECONCILING,
                 code="reconcile_started",
                 message="Reconciling persisted deployments against fresh observations.",
             )
-            finished = self.journal.finish(
+            self.journal.finish(
                 operation_id,
                 state=OperationState.SUCCEEDED,
                 code="reconcile_succeeded",
@@ -828,23 +825,13 @@ class ControllerApplication:
                     "unmanaged_nodes": list(report.unmanaged_nodes),
                 },
             )
-            return finished
         except Exception:
-            current = self.journal.get_operation(operation_id)
-            if current is not None and not current.state.terminal:
-                if current.state is OperationState.QUEUED:
-                    current, _ = self.journal.claim_operation(operation_id)
-                return self.journal.finish(
-                    operation_id,
-                    state=OperationState.FAILED,
-                    code="reconcile_failed",
-                    message="Reconciliation could not complete.",
-                    error_code="reconcile_failed",
-                    remediation=(
-                        "Inspect node observations and retry the read-only refresh."
-                    ),
-                )
-            return current or queued
+            self._fail_unfinished(
+                operation_id,
+                "reconcile_failed",
+                "Reconciliation could not complete.",
+                "Inspect node observations and retry the read-only refresh.",
+            )
 
     def _startup_reconcile(self) -> None:
         try:
@@ -852,12 +839,10 @@ class ControllerApplication:
             for queued in self.journal.list_operations(states=[OperationState.QUEUED]):
                 if queued.action in RECIPE_ACTIONS:
                     continue
-                self.journal.finish(
+                self._finish_cancelled(
                     queued.id,
-                    state=OperationState.CANCELLED,
-                    code="queued_operation_interrupted",
-                    message="Controller restart cancelled work that had not started.",
-                    result={"cancelled": True},
+                    "queued_operation_interrupted",
+                    "Controller restart cancelled work that had not started.",
                 )
             self.refresh_observations()
         except Exception:
@@ -891,10 +876,14 @@ class ControllerApplication:
         return operation_resource(record, self.journal.events(record.id))
 
     def _operation(self, operation_id: str) -> OperationRecord:
-        self._require_public_id(operation_id, "operation")
         record = self.journal.get_operation(operation_id)
         if record is None:
-            raise _operation_not_found()
+            raise ApplicationError(
+                "operation_not_found",
+                "The requested operation does not exist.",
+                "Refresh operation history and choose an existing operation.",
+                status=404,
+            )
         return record
 
     def _node(self, node_id: str) -> NodeConfig:
@@ -937,8 +926,7 @@ class ControllerApplication:
         return profile
 
     def _configured_endpoint(self, node: NodeConfig) -> str | None:
-        # Endpoint details are derived from reviewed profiles, never submitted
-        # by a browser.
+        """The endpoint of the first profile the node admits, independent ones first."""
         profiles = sorted(
             self.profiles.values(),
             key=lambda item: item.deployment_mode is not DeploymentMode.INDEPENDENT,
@@ -950,8 +938,7 @@ class ControllerApplication:
 
     @staticmethod
     def _require_body_keys(body: Mapping[str, Any], allowed: set[str]) -> None:
-        unknown = set(body).difference(allowed)
-        if unknown:
+        if set(body) - allowed:
             raise ApplicationError(
                 "invalid_request",
                 "The request contains unsupported fields.",

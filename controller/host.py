@@ -3,14 +3,11 @@
 
 """Process-level owner of the controller services.
 
-The host lets the controller start before any node is configured (setup mode),
-rebuilds the lifecycle application when onboarding saves ``nodes.json`` or a
-recipe registers a generated profile, and keeps the onboarding wizard and the
-recipe builder alive across those rebuilds. Rebuilds happen only while no
-load, unload, recover, or reconcile is queued or running, and never run the
-startup reconciliation again, so an in-flight recipe prepare is never mistaken
-for interrupted work. After a restart the recipe service, not reconciliation,
-reattaches to or settles recipe operations.
+Without a ``nodes.json`` the host serves only setup, catalog and recipes. It
+rebuilds the lifecycle application when onboarding saves nodes or a recipe
+registers a profile, but only while no lifecycle operation is queued or
+running, and never repeats the startup reconciliation, which would take an
+operation of this process for interrupted work.
 """
 
 from __future__ import annotations
@@ -30,7 +27,12 @@ from controller.discovery.setup import (
     RealDiscoveryBackend,
     SetupService,
 )
-from controller.domain import ModelProfile, NodeConfig, profile_matches_node
+from controller.domain import (
+    DeploymentMode,
+    ModelProfile,
+    NodeConfig,
+    profile_matches_node,
+)
 from controller.paths import AppPaths
 from controller.persistence import OperationJournal
 from controller.recipes.catalog_client import CatalogClient
@@ -44,6 +46,7 @@ from controller.recipes.service import RecipeService
 from controller.recipes.store import RecipeStore
 from controller.runners.systemd_user import ScriptUnitRecipe, SystemdUserRunner
 from controller.transport.base import NodeTransport
+from controller.transport.fake import FakeNode, FakeNodeTransport
 from controller.transport.managed_ssh import (
     ClusterScriptRecipe,
     ManagedSSHNode,
@@ -69,7 +72,7 @@ TransportFactory = Callable[
 
 
 class ServiceHost:
-    """Owns the journal, setup wizard, recipe builder, and current application."""
+    """Owns the long-lived services and the current application."""
 
     def __init__(
         self,
@@ -258,13 +261,13 @@ class ServiceHost:
                 update_settings=self.updates.settings,
                 crash_reports_dir=self.paths.log_dir / "crash-reports",
             )
-        except (ConfigError, ValueError) as error:
+        except ValueError as error:
             logger.warning("controller configuration is invalid: %s", error)
             with self._mutex:
                 self._config_error = {
-                    "code": getattr(
-                        getattr(error, "code", None), "value", "config_invalid"
-                    ),
+                    "code": error.code.value
+                    if isinstance(error, ConfigError)
+                    else "config_invalid",
                     "message": str(error),
                 }
             return
@@ -289,13 +292,11 @@ def fake_transport_factory(
     profiles: tuple[ModelProfile, ...],
     paths: AppPaths,
 ) -> tuple[NodeTransport, RecipeNodeOps, UpdateNodeOps]:
-    from controller.transport.fake import FakeNode, FakeNodeTransport
-
     del profiles, paths
     transport = FakeNodeTransport(
         {
             node.node_id: FakeNode(
-                node.node_id, baseline_free_memory_bytes=128 * 1024 * 1024 * 1024
+                node.node_id, baseline_free_memory_bytes=128 * 1024**3
             )
             for node in nodes
         }
@@ -309,23 +310,7 @@ def live_transport_factory(
     profiles: tuple[ModelProfile, ...],
     paths: AppPaths,
 ) -> tuple[NodeTransport, RecipeNodeOps, UpdateNodeOps]:
-    known_hosts = ssh_known_hosts_options(paths.known_hosts_file)
-    transport, executor = build_live_transport(
-        nodes, profiles, extra_ssh_options=known_hosts
-    )
-    update_ops = SSHUpdateNodeOps(
-        executor, {node.node_id: node.cluster_addresses for node in nodes}
-    )
-    return transport, SSHRecipeNodeOps(executor), update_ops
-
-
-def build_live_transport(
-    nodes: Sequence[NodeConfig],
-    profiles: Sequence[ModelProfile],
-    *,
-    extra_ssh_options: tuple[str, ...] = (),
-) -> tuple[ManagedSSHTransport, SSHExecutor]:
-    """Create the fixed SSH/systemd transport from reviewed configuration only."""
+    """Build the SSH transport and node operations from configuration alone."""
     endpoints = {node.node_id: _observed_endpoint(node, profiles) for node in nodes}
     recipes = _script_unit_recipes(profiles)
     executor = SSHExecutor(
@@ -339,7 +324,7 @@ def build_live_transport(
             )
             for node in nodes
         },
-        extra_options=extra_ssh_options,
+        extra_options=ssh_known_hosts_options(paths.known_hosts_file),
     )
     runner = SystemdUserRunner(executor, recipes)
     managed_nodes = {
@@ -359,7 +344,10 @@ def build_live_transport(
         if (cluster := _cluster_recipe(profile, nodes)) is not None
     ]
     transport = ManagedSSHTransport(executor, runner, managed_nodes, cluster_recipes)
-    return transport, executor
+    update_ops = SSHUpdateNodeOps(
+        executor, {node.node_id: node.cluster_addresses for node in nodes}
+    )
+    return transport, SSHRecipeNodeOps(executor), update_ops
 
 
 class _ObservedEndpoint(NamedTuple):
@@ -371,11 +359,7 @@ class _ObservedEndpoint(NamedTuple):
 def _observed_endpoint(
     node: NodeConfig, profiles: Sequence[ModelProfile]
 ) -> _ObservedEndpoint:
-    """The endpoint observed on ``node``: its independent profile's, if any.
-
-    Without one, the node is observed on port 11434 when its range allows it
-    and otherwise on the first port of its range.
-    """
+    """The endpoint of the node's independent profile, or else a default one."""
     independent = {
         _ObservedEndpoint(
             profile.endpoint.port,
@@ -384,7 +368,7 @@ def _observed_endpoint(
         )
         for profile in profiles
         if profile_matches_node(profile, node)
-        and profile.deployment_mode.value == "independent"
+        and profile.deployment_mode is DeploymentMode.INDEPENDENT
     }
     if len(independent) > 1:
         raise ValueError(
@@ -401,10 +385,10 @@ def _observed_endpoint(
 def _script_unit_recipes(
     profiles: Sequence[ModelProfile],
 ) -> dict[str, ScriptUnitRecipe]:
-    """Pinned systemd unit recipes for the independent (single-node) profiles."""
+    """The pinned scripts of the independent profiles, by script ID."""
     recipes: dict[str, ScriptUnitRecipe] = {}
     for profile in profiles:
-        if profile.deployment_mode.value != "independent":
+        if profile.deployment_mode is not DeploymentMode.INDEPENDENT:
             continue
         expected_hash = profile.runner.expected_sha256
         if not expected_hash:
@@ -430,7 +414,7 @@ def _script_unit_recipes(
 def _cluster_recipe(
     profile: ModelProfile, nodes: Sequence[NodeConfig]
 ) -> ClusterScriptRecipe | None:
-    if profile.deployment_mode.value != "shared-vllm":
+    if profile.deployment_mode is not DeploymentMode.SHARED_VLLM:
         return None
     selected_node_ids = tuple(
         node.node_id

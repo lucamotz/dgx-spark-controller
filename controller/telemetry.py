@@ -51,7 +51,7 @@ class NodeTelemetry:
 
 
 class TelemetryCache:
-    """Share bounded samples across browsers; idle dashboards cause no remote work."""
+    """Shares one sample per node and interval across all browser tabs."""
 
     def __init__(
         self,
@@ -67,7 +67,7 @@ class TelemetryCache:
         self._lock = threading.Lock()
 
     def snapshot(self) -> dict:
-        # One collector across every requesting tab, including slow/failing SSH.
+        # The lock also covers slow or failing SSH, so one tab collects for all.
         with self._lock:
             items = []
             for node_id in self._node_ids:
