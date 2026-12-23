@@ -10,7 +10,7 @@ import {
   refreshRecipes,
   runtimeBody,
 } from "../../controller/webui/ui-recipes.js";
-import { answerWith, enter, openPage, settle } from "./dom.mjs";
+import { answerWith, check, enter, openPage, settle } from "./dom.mjs";
 import { GIB, countMatches, nodeResource } from "./helpers.mjs";
 
 const settings = {
@@ -46,6 +46,61 @@ async function openRecipes(routes) {
   const save = async () => { act("save").click(); await settle(); return requests.findLast(([route]) => route === "POST /recipes")[1]; };
   return { page, root, requests, failures, act, save };
 }
+
+// The releases are loaded once and then kept, so this test comes first.
+test("a form that was opened without a release list gets the newest release on retry", async () => {
+  const inspection = {
+    model: { ...recipe.model, warnings: [] }, fit: [], suggested: { served_alias: "qwen3-8b", display_name: "Qwen3 8B", settings },
+  };
+  const releases = [new Error("Rate limited."), { items: [{ tag: "v0.35.0", published_at: "2026-12-01T00:00:00Z" }] }];
+  const { root, act, save } = await openRecipes({ "GET /catalog/vllm-releases": () => releases.shift(), "POST /catalog/models/inspect": inspection });
+  enter(root.querySelector("#recipe-link"), "Qwen/Qwen3-8B");
+  act("inspect").click();
+  await settle();
+  assert.equal(act("save").disabled, true);
+  act("reload-releases").click();
+  await settle();
+  assert.equal(root.querySelector("[data-recipe-runtime]").value, "release:v0.35.0");
+  assert.equal(act("save").disabled, false);
+  assert.equal((await save()).release_tag, "v0.35.0");
+});
+
+test("a copied recipe shows and keeps a release that is not in the list", async () => {
+  const old = { ...recipe, runtime: { ...recipe.runtime, release_tag: "v0.31.0" } };
+  const { root, act, save } = await openRecipes({ "GET /recipes": { items: [old] } });
+  act("copy").click();
+  const runtime = root.querySelector("[data-recipe-runtime]");
+  assert.equal(runtime.value, "release:v0.31.0");
+  assert.match(runtime.textContent, /v0\.31\.0 \(not in the release list\)/);
+  assert.equal((await save()).release_tag, "v0.31.0");
+
+  act("copy").click();
+  enter(root.querySelector("[data-recipe-runtime]"), "release:v0.35.0");
+  assert.doesNotMatch(root.querySelector("[data-recipe-runtime]").textContent, /not in the release list/);
+  act("discard").click();
+});
+
+test("a copied recipe shows and keeps each CUDA build that the controller accepts", async () => {
+  for (const cuda of ["default", "cu129", "cu130"]) {
+    const old = { ...recipe, runtime: { ...recipe.runtime, cuda_variant: cuda } };
+    const { root, act, save } = await openRecipes({ "GET /recipes": { items: [old] } });
+    act("copy").click();
+    assert.equal(root.querySelector(`[data-recipe-field="cuda_variant"]`).value, cuda);
+    assert.equal((await save()).cuda_variant, cuda);
+  }
+});
+
+test("a copied recipe uses only nodes that are still configured", async () => {
+  const old = { ...recipe, node_count: 2, placement: { node_ids: ["spark-gone", "spark-b"], head_node_id: "spark-gone" } };
+  const { root, act, save } = await openRecipes({ "GET /recipes": { items: [old] } });
+  const box = (id) => root.querySelector(`[data-recipe-node="${id}"]`);
+  act("copy").click();
+  assert.ok(!root.querySelector(`[data-recipe-field="head_node_id"]`), "one node is left, so there is no head to choose");
+  check(box("spark-a"), true);
+  assert.equal(root.querySelector(`[data-recipe-field="head_node_id"]`).value, "spark-b");
+  const { node_ids, head_node_id } = await save();
+  assert.deepEqual({ node_ids, head_node_id }, { node_ids: ["spark-a", "spark-b"], head_node_id: "spark-b" });
+});
 
 test("a preparing recipe shows one progress bar per node", () => {
   const markup = nodeProgressMarkup({
