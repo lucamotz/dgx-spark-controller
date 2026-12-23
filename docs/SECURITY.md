@@ -222,8 +222,8 @@ profile file:
   `--force`, only on the exact pinned `vllm/vllm-openai@sha256:<64 hex>`
   reference (local images are never removed), and only when no container, running or stopped, was created
   from that image. The `dgx-spark-controller-cache` volume is removed with
-  `docker volume rm` without `--force`, only after the last generated profile
-  on that node is deleted and no container uses the volume.
+  `docker volume rm` without `--force`, only when that node has no
+  generated profile left and no container uses the volume.
 - **Profiles last.** A generated profile file is deleted only after its
   directory is gone on every configured node, so a failed delete leaves a
   registered profile that can be deleted again, not node files that nothing

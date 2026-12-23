@@ -623,13 +623,14 @@ class DeleteRunner:
                     any(ref.needs_image(node_id, image) for ref in references),
                     partial(ops.remove_image, node_id, image),
                 )
-            lost_profile = any(node_id in item.node_ids for item in deleted_profiles)
+            # Not only after this run deleted a profile: an earlier one that did not
+            # finish may have deleted it.
             still_used = any(
                 profile.origin is ProfileOrigin.GENERATED
                 and node_id in profile.node_selector.allowed_node_ids
                 for profile in users.profiles
             )
-            if lost_profile and not still_used:
+            if not still_used:
                 remove(
                     node_id,
                     "cache-volume",
