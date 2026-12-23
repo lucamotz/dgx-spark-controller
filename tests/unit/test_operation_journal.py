@@ -6,10 +6,13 @@
 from __future__ import annotations
 
 import sqlite3
+import threading
 import time
 import unittest
 from dataclasses import replace
+from unittest.mock import patch
 
+from controller.leases import OperationLeases
 from controller.operations import (
     DeploymentRecord,
     IllegalTransition,
@@ -174,6 +177,34 @@ class OperationJournalTests(unittest.TestCase):
         self.journal.release_locks(first.id)
         self.journal.acquire_locks(second.id, ["node-a"], lease_seconds=30)
         self.assertEqual(second.id, self.journal.active_locks()["node:node-a"])
+
+    def test_late_lease_renewal_cannot_outlast_the_release(self) -> None:
+        operation = self._operation("late-renewal")
+        self.journal.claim_operation(operation.id)
+        leases = OperationLeases(self.journal)
+        acquire, release = self.journal.acquire_locks, self.journal.release_locks
+        renewing, released = threading.Event(), threading.Event()
+
+        def slow_acquire(*args, **options) -> None:
+            renewing.set()
+            released.wait(timeout=0.2)
+            acquire(*args, **options)
+
+        def signalled_release(operation_id: str) -> None:
+            release(operation_id)
+            released.set()
+
+        renewal = threading.Thread(target=leases.renew, args=(operation.id,))
+        with (
+            patch.object(self.journal, "release_locks", signalled_release),
+            leases.hold(operation.id, ["node-a"], "Acquiring leases."),
+            patch.object(self.journal, "acquire_locks", slow_acquire),
+        ):
+            renewal.start()
+            self.assertTrue(renewing.wait(timeout=5))
+        renewal.join(timeout=5)
+
+        self.assertEqual({}, self.journal.active_locks())
 
     def test_terminal_state_cannot_be_reopened(self) -> None:
         operation = self._operation("terminal")

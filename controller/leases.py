@@ -65,10 +65,11 @@ class OperationLeases:
 
     def renew(self, operation_id: str) -> None:
         """Renew every lease the operation holds, if any."""
+        # Under the mutex, so that no renewal can outlast the release.
         with self._mutex:
             node_ids = self._held_node_ids.get(operation_id)
-        if node_ids is not None:
-            self._acquire(operation_id, node_ids)
+            if node_ids is not None:
+                self._acquire(operation_id, node_ids)
 
     def _acquire(self, operation_id: str, node_ids: tuple[str, ...]) -> None:
         self._journal.acquire_locks(
