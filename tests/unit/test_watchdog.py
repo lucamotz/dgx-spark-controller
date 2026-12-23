@@ -800,6 +800,49 @@ class CrashDetectionTests(WatchdogTestCase):
                 self.assertIs(OperationState.SUCCEEDED, recovery.state)
                 self.assertEqual("stopped", self.deployment().observed_state)
 
+    def test_a_model_replaced_by_a_recovery_stays_silent(self) -> None:
+        policy = AutoRecovery(enabled=True, backoff_s=0)
+        other = replace(OTHER, display_name="Other", auto_recover=policy)
+        # A refresh changes the order in which the watchdog checks the deployments.
+        for refresh in (False, True):
+            with self.subTest(refresh=refresh):
+                self.build(policy, other)
+                self.kill_the_controller_during_a_load(other)
+                for _crash in range(2):
+                    for _tick in range(CONFIRM_PROBES + 3):
+                        self.tick()
+                        if refresh:
+                            self.app.reconciler.reconcile((HEAD, WORKER))
+                    self.assertEqual("ready", self.deployment().observed_state)
+                    self.exit_containers()
+
+                self.assertEqual(
+                    [DEPLOYMENT, DEPLOYMENT],
+                    [
+                        report.request["deployment_id"]
+                        for report in self.operations(CRASH_REPORT)
+                    ],
+                )
+                self.assert_notified(*["stopped serving", "is serving again"] * 2)
+
+    def exit_containers(self) -> None:
+        for node_id in (WORKER, HEAD):
+            exit_container(self.transport, node_id)
+
+    def kill_the_controller_during_a_load(self, profile: ModelProfile) -> None:
+        """Load over the crashed deployment, so that both are wanted afterwards."""
+        self.exit_containers()
+        load, _ = self.app.orchestrator.submit_load(
+            self.app._project(profile, tuple(NODES)), idempotency_key="killed"
+        )
+        with (
+            mock.patch.object(self.transport, "start", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.app.orchestrator.run(load.id)
+        self.app = self.application(self.profile, profile)
+        self.app.reconciler.reconcile((HEAD, WORKER))
+
     def test_nothing_is_queued_while_paused_and_the_pause_persists(self) -> None:
         self.build(AUTO_RECOVER)
         self.watchdog.save({"paused": True})
