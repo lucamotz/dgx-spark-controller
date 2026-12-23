@@ -99,6 +99,19 @@ test("the connection of a node cannot change while a request for it runs", async
   await settle();
 });
 
+test("what surrounds the field in use follows a new identification", async () => {
+  const { page, root, field } = await openIdentifiedNode("192.0.2.11");
+  const card = () => field("nodeId").closest(".setup-identity").getAttribute("data-spark");
+  assert.equal(card(), "true");
+  field("nodeId").focus();
+  identity.is_dgx_spark = false;
+  root.querySelector(`[data-setup-action="identify"][data-host="192.0.2.11"]`).dispatch("click"); // Without moving the focus.
+  await settle();
+  identity.is_dgx_spark = true;
+  assert.equal(card(), "false");
+  assert.ok(page.activeElement === field("nodeId"));
+});
+
 test("an emptied field stays empty, and shows a default that is filled in later", async () => {
   const { page, requests, field, run } = await openIdentifiedNode("192.0.2.10");
   enter(field("port"), "2222");
