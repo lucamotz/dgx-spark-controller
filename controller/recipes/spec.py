@@ -494,18 +494,6 @@ def settings_from_mapping(
     current = asdict(base or RecipeSettings())
     for key, item in value.items():
         # start.sh leaves an option out when its value is "none".
-        if key in NAME_SETTINGS and item in {"", "none", None}:
-            item = None
-        if (
-            key == "gpu_memory_utilization"
-            and isinstance(item, int)
-            and not isinstance(item, bool)
-        ):
-            item = float(item)
-        current[key] = item
-    try:
-        return RecipeSettings(**current)
-    except TypeError as error:
-        raise RecipeError(
-            "invalid_setting", "A recipe setting has the wrong type."
-        ) from error
+        unset = key in NAME_SETTINGS and item in ("", "none")
+        current[key] = None if unset else item
+    return RecipeSettings(**current)
