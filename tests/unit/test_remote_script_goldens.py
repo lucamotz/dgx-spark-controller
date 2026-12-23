@@ -20,6 +20,8 @@ from pathlib import Path
 
 from transport_specs import (
     HEAD,
+    NO_CONTAINER,
+    NO_UNIT,
     SINGLE,
     WORKER,
     cluster_recipe,
@@ -43,7 +45,7 @@ UPDATE = os.environ.get("DGX_UPDATE_SCRIPT_GOLDENS") == "1"
 
 
 class RecordingExecutor:
-    """Record every remote script and answer with canned results."""
+    """Record every remote script; answer like an idle node unless told otherwise."""
 
     def __init__(self, results: dict[int, SSHExecution] | None = None) -> None:
         self.results = results or {}
@@ -51,7 +53,8 @@ class RecordingExecutor:
 
     def run_script(self, node_id, script, *, timeout_seconds, check=False):
         self.calls.append((node_id, timeout_seconds, check, script))
-        return self.results.get(len(self.calls), SSHExecution(0, "", ""))
+        idle = SSHExecution(0, f"{NO_UNIT}\n{NO_CONTAINER}", "")
+        return self.results.get(len(self.calls), idle)
 
     def transcript(self) -> str:
         parts = [

@@ -22,7 +22,12 @@ from controller.transport.managed_config import (
     required_mapping,
     required_string,
 )
-from controller.transport.script_output import decode_b64, parse_fields, parse_int
+from controller.transport.script_output import (
+    UnreadableOutput,
+    decode_b64,
+    parse_fields,
+    required_int,
+)
 from controller.transport.ssh import SSHExecutionError, SSHExecutor
 
 # Written by the recipe renderer for a working directory that is no git checkout.
@@ -331,6 +336,8 @@ def _memory_check(
     deferred = observation.is_process_running and (
         observation.managed or bool(observation.active_alias)
     )
+    if not observation.reachable:
+        return PreflightCheck("memory", False, observation.message, remediation)
     return PreflightCheck(
         "memory",
         deferred or observation.free_memory_bytes >= required_free_bytes,
@@ -344,7 +351,10 @@ def _memory_check(
 def _swap_check(
     fields: Mapping[str, str], max_swap_bytes: int, remediation: str
 ) -> PreflightCheck:
-    swap_used = parse_int(fields.get("SWAP_USED"))
+    try:
+        swap_used = required_int(fields, "SWAP_USED")
+    except UnreadableOutput as error:
+        return PreflightCheck("swap_bound", False, str(error), remediation)
     return PreflightCheck(
         "swap_bound",
         swap_used <= max_swap_bytes,

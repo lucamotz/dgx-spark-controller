@@ -13,7 +13,7 @@ into the other without updating clients and tests.
 | State | Meaning | Safe next action |
 | --- | --- | --- |
 | `unknown` | no trusted observation yet | refresh; do not mutate from stale data |
-| `offline` | transport unavailable | check network and SSH; do not stop anything remotely |
+| `offline` | transport unavailable, or the node answered without a value the controller needs; the node's warning says which | check network and SSH, or the named value on the node; do not stop anything remotely |
 | `idle` | reachable, no managed workload | preflight a profile |
 | `ready` | a known managed deployment serves its alias | load another profile or unload |
 | `busy` | a known workload is active | inspect ownership; drain before a switch |

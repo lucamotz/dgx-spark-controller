@@ -22,7 +22,14 @@ from controller.transport.managed_config import (
     ClusterScriptRecipe,
     ManagedSSHNode,
 )
-from controller.transport.script_output import decode_b64, parse_fields, parse_int
+from controller.transport.script_output import (
+    decode_b64,
+    parse_fields,
+    parse_int,
+    required_flag,
+    required_int,
+    required_text,
+)
 from controller.transport.vllm_identity import (
     command_has_exact_tokens,
     container_environment,
@@ -130,28 +137,38 @@ printf '%s\\n' \\
 
 
 def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation:
-    """Build the observation of the unit probe; only a live named unit is managed."""
+    """Build the observation of the unit probe; only a live named unit is managed.
+
+    Raises:
+        UnreadableOutput: The output lacks a value that a decision rests on.
+
+    """
     fields = parse_fields(output)
-    unit = fields.get("UNIT", "")
+    unit = required_text(fields, "UNIT", may_be_empty=True)
     deployment_id = _deployment_from_unit(unit)
-    pid = parse_int(fields.get("PID"))
-    legacy_pid = parse_int(fields.get("LEGACY_PID"))
+    pid = required_int(fields, "PID")
+    legacy_pid = required_int(fields, "LEGACY_PID")
     state = _unit_state(
-        fields.get("ACTIVE", "inactive"), fields.get("SUB", "dead"), legacy_pid
+        required_text(fields, "ACTIVE"), required_text(fields, "SUB"), legacy_pid
     )
-    aliases = _model_aliases(decode_b64(fields.get("MODELS_B64", "")))
+    aliases = _served_aliases(fields)
     managed = bool(
         unit
         and deployment_id
         and pid
         and state in {UnitState.STARTING, UnitState.RUNNING}
     )
-    free_memory = parse_int(fields.get("MEM_AVAILABLE"))
+    free_memory = required_int(fields, "MEM_AVAILABLE")
     swap_total = parse_int(fields.get("SWAP_TOTAL"))
-    foreign_containers = tuple(fields.get("FOREIGN_CONTAINERS", "").split())
+    swap_free = parse_int(fields.get("SWAP_FREE"))
+    foreign_containers = tuple(
+        required_text(fields, "FOREIGN_CONTAINERS", may_be_empty=True).split()
+    )
     host_gpu_processes = tuple(
         entry.rpartition(":")[0] or entry
-        for entry in fields.get("HOST_GPU_PROCESSES", "").split()
+        for entry in required_text(
+            fields, "HOST_GPU_PROCESSES", may_be_empty=True
+        ).split()
     )
     foreign_endpoints = _foreign_endpoints(fields.get("FOREIGN_ENDPOINTS", ""))
     foreign_workload = not managed and bool(foreign_containers or host_gpu_processes)
@@ -175,7 +192,7 @@ def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation
         deployment_id=deployment_id if managed else None,
         active_alias=aliases[0] if aliases else None,
         served_aliases=aliases,
-        endpoint_healthy=fields.get("HEALTH_CODE") == "200",
+        endpoint_healthy=required_int(fields, "HEALTH_CODE") == 200,
         managed=managed,
         message=message,
         facts={
@@ -192,7 +209,9 @@ def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation
             "memory_total_bytes": parse_int(fields.get("MEM_TOTAL")),
             "memory_available_bytes": free_memory,
             "swap_total_bytes": swap_total,
-            "swap_used_bytes": max(0, swap_total - parse_int(fields.get("SWAP_FREE"))),
+            "swap_used_bytes": None
+            if swap_total is None or swap_free is None
+            else max(0, swap_total - swap_free),
             "uptime_seconds": parse_int(fields.get("UPTIME_SECONDS")),
             "endpoint": node.endpoint_root,
         },
@@ -294,18 +313,23 @@ def parse_cluster_observation(
     is_head: bool,
     reads_launcher: bool,
 ) -> NodeObservation | None:
-    """Build the observation of a cluster probe; ``None`` when nothing is there."""
+    """Build the observation of a cluster probe; ``None`` when nothing is there.
+
+    Raises:
+        UnreadableOutput: The output lacks a value that a decision rests on.
+
+    """
     fields = parse_fields(output)
     launcher = _launcher_state(fields) if reads_launcher else UnitState.UNKNOWN
-    owned = fields.get("OWNER") == recipe.deployment_id
-    if fields.get("CONTAINER_PRESENT") != "1":
+    owned = required_text(fields, "OWNER", may_be_empty=True) == recipe.deployment_id
+    if not required_flag(fields, "CONTAINER_PRESENT"):
         return _launcher_only_observation(node_id, recipe, launcher) if owned else None
-    running = fields.get("RUNNING") == "true"
-    aliases = _model_aliases(decode_b64(fields.get("MODELS_B64", "")))
+    running = required_flag(fields, "RUNNING")
+    aliases = _served_aliases(fields)
     command = decode_b64(fields.get("CMD_B64", ""))
     environment = environment_identity(
         recipe.required_environment,
-        container_environment(decode_b64(fields.get("ENV_B64", ""))),
+        container_environment(decode_b64(required_text(fields, "ENV_B64"))),
         command,
     )
     expected_image_id = recipe.required_environment.get(
@@ -323,7 +347,7 @@ def parse_cluster_observation(
     # container proves no exit, so the branch above reports none.
     exited = (
         launcher is UnitState.STOPPED
-        and fields.get("RUNNING") == "false"
+        and not running
         and fields.get("CONTAINER_STATUS") in {"exited", "dead"}
         and owned
         and identity_matches
@@ -349,20 +373,18 @@ def parse_cluster_observation(
     return NodeObservation(
         node_id=node_id,
         reachable=True,
-        free_memory_bytes=parse_int(fields.get("MEM_AVAILABLE")),
+        free_memory_bytes=required_int(fields, "MEM_AVAILABLE"),
         unit_state=unit_state,
         deployment_id=recipe.deployment_id if managed else None,
         active_alias=aliases[0] if aliases else worker_alias,
         served_aliases=aliases,
-        endpoint_healthy=fields.get("HEALTH_CODE") == "200",
+        endpoint_healthy=required_int(fields, "HEALTH_CODE") == 200,
         managed=managed,
         message=message,
         facts={
             "container": recipe.container_name,
             "container_status": fields.get("CONTAINER_STATUS"),
-            "container_exit_code": parse_int(fields["CONTAINER_EXIT_CODE"])
-            if fields.get("CONTAINER_EXIT_CODE")
-            else None,
+            "container_exit_code": parse_int(fields.get("CONTAINER_EXIT_CODE")),
             "exited_deployment_id": recipe.deployment_id if exited else None,
             "image": fields.get("IMAGE"),
             "image_id": fields.get("IMAGE_ID"),
@@ -386,13 +408,14 @@ def parse_cluster_observation(
 
 def _launcher_state(fields: Mapping[str, str]) -> UnitState:
     """State of the oneshot launcher unit; ``STOPPED`` means that it succeeded."""
-    active = fields.get("LAUNCHER_ACTIVE")
-    result = fields.get("LAUNCHER_RESULT", "")
+    active = required_text(fields, "LAUNCHER_ACTIVE")
+    sub = required_text(fields, "LAUNCHER_SUB")
+    result = required_text(fields, "LAUNCHER_RESULT", may_be_empty=True)
     if active == "failed" or result not in {"", "success"}:
         return UnitState.FAILED
     if active != "active":
         return UnitState.UNKNOWN
-    if fields.get("LAUNCHER_SUB") != "exited":
+    if sub != "exited":
         return UnitState.STARTING
     return UnitState.STOPPED if result == "success" else UnitState.UNKNOWN
 
@@ -431,6 +454,13 @@ def _unit_state(active: str, sub: str, legacy_pid: int) -> UnitState:
     if legacy_pid:
         return UnitState.RUNNING
     return UnitState.STOPPED
+
+
+def _served_aliases(fields: Mapping[str, str]) -> tuple[str, ...]:
+    """The model ids of the observed endpoint; no answer is an empty value."""
+    return _model_aliases(
+        decode_b64(required_text(fields, "MODELS_B64", may_be_empty=True))
+    )
 
 
 def _model_aliases(payload: str) -> tuple[str, ...]:

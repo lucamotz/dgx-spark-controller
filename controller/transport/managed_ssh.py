@@ -51,7 +51,11 @@ from controller.transport.observation import (
     unit_observe_script,
 )
 from controller.transport.preflight_checks import cluster_preflight, unit_preflight
-from controller.transport.script_output import decode_b64, parse_fields
+from controller.transport.script_output import (
+    UnreadableOutput,
+    decode_b64,
+    parse_fields,
+)
 from controller.transport.ssh import SSHExecutionError, SSHExecutor
 from controller.transport.telemetry import sample_ssh_telemetry
 
@@ -121,9 +125,9 @@ class ManagedSSHTransport:
                 timeout_seconds=15,
                 check=True,
             )
-        except SSHExecutionError as exc:
+            unit = parse_unit_observation(node, result.stdout)
+        except (SSHExecutionError, UnreadableOutput) as exc:
             return _unreachable(node_id, exc)
-        unit = parse_unit_observation(node, result.stdout)
         clusters = [
             observation
             for recipe in own_recipes
@@ -146,15 +150,15 @@ class ManagedSSHTransport:
                 timeout_seconds=15,
                 check=True,
             )
-        except SSHExecutionError as exc:
+            return parse_cluster_observation(
+                node_id,
+                recipe,
+                result.stdout,
+                is_head=is_head,
+                reads_launcher=reads_launcher,
+            )
+        except (SSHExecutionError, UnreadableOutput) as exc:
             return _unreachable(node_id, exc, {"cluster_probe_failed": True})
-        return parse_cluster_observation(
-            node_id,
-            recipe,
-            result.stdout,
-            is_head=is_head,
-            reads_launcher=reads_launcher,
-        )
 
     def preflight(
         self, node_id: str, spec: DeploymentSpec, assignment: NodeAssignment
@@ -508,7 +512,7 @@ def _is_shared_vllm(spec: DeploymentSpec) -> bool:
 
 
 def _unreachable(
-    node_id: str, error: SSHExecutionError, facts: Mapping[str, Any] | None = None
+    node_id: str, error: Exception, facts: Mapping[str, Any] | None = None
 ) -> NodeObservation:
     return NodeObservation(
         node_id=node_id,

@@ -1,16 +1,25 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Lenient parsers for the ``KEY=VALUE`` output of fixed remote scripts.
+"""Parsers for the ``KEY=VALUE`` output of fixed remote scripts.
 
-Remote output is evidence, not trusted input: malformed lines are skipped and
-malformed values decode to an empty or zero value instead of raising.
+Remote output is evidence, not trusted input. A value that decides whether a
+node is free, owned or ready is read with a ``required_`` function, which raises
+``UnreadableOutput``: a probe that did not work never looks like a free node.
+Any other value that is missing or malformed is unknown, never zero.
 """
 
 from __future__ import annotations
 
 import base64
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
+
+
+class UnreadableOutput(ValueError):
+    """A script's output lacks a value that a decision rests on."""
+
+    def __init__(self, key: str) -> None:
+        super().__init__(f"the node answered without a readable {key}")
 
 
 def parse_key_values(items: Iterable[str]) -> dict[str, str]:
@@ -35,9 +44,37 @@ def decode_b64(value: str) -> str:
         return ""
 
 
-def parse_int(value: str | None) -> int:
-    """Read a number without its fraction; a missing or malformed one is 0."""
+def parse_int(value: str | None) -> int | None:
+    """Read a count, which awk may print as ``1.28e+11``; None if there is none."""
     try:
-        return int(float(value or "0"))
+        number = float(value or "")
     except ValueError:
-        return 0
+        return None
+    return int(number) if number >= 0 and number.is_integer() else None
+
+
+def required_int(fields: Mapping[str, str], key: str) -> int:
+    value = parse_int(fields.get(key))
+    if value is None:
+        raise UnreadableOutput(key)
+    return value
+
+
+def required_text(
+    fields: Mapping[str, str], key: str, *, may_be_empty: bool = False
+) -> str:
+    """Read a text; ``may_be_empty`` is for scripts that print "" for nothing."""
+    value = fields.get(key)
+    if value is None or not (value or may_be_empty):
+        raise UnreadableOutput(key)
+    return value
+
+
+def required_flag(fields: Mapping[str, str], key: str) -> bool:
+    """Read ``1`` or ``true``, ``0`` or ``false``."""
+    value = {"1": True, "true": True, "0": False, "false": False}.get(
+        fields.get(key, "")
+    )
+    if value is None:
+        raise UnreadableOutput(key)
+    return value
