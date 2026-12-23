@@ -1,15 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""The one way the onboarding wizard runs a local command.
-
-Every discovery command is a fixed argv list built from validated values and
-is never passed through a shell. It runs with a timeout, captures text output,
-and never raises for a non-zero exit, so each caller maps exit codes and
-failures to its own safe error. A command without ``input`` gets
-``stdin=DEVNULL``, so a tool that would prompt (for example ``ssh-keygen``
-before overwriting a file) reads EOF instead of waiting on a terminal.
-"""
+"""The one way the onboarding wizard runs a local command."""
 
 from __future__ import annotations
 
@@ -29,18 +21,11 @@ def run_captured(
     input: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> Any:
-    """Run ``argv`` with captured text output and return the completed process.
+    """Run a fixed argv without a shell and return the completed process.
 
-    Args:
-        runner: ``subprocess.run`` or a test double with the same signature.
-        argv: Program and arguments; never interpreted by a shell.
-        timeout: Seconds before ``subprocess.TimeoutExpired`` is raised.
-        input: Text written to stdin; without it stdin is ``DEVNULL``.
-        env: Complete child environment; the parent's when omitted.
-
-    Returns:
-        The runner's result, normally a ``subprocess.CompletedProcess``.
-
+    A non-zero exit never raises, so each caller maps it to its own safe error.
+    Without ``input`` stdin is ``DEVNULL``: a tool that would prompt (for example
+    ``ssh-keygen`` before an overwrite) reads EOF instead of waiting on a terminal.
     """
     options: dict[str, Any] = {
         "capture_output": True,

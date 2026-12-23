@@ -4,13 +4,9 @@
 """Local IPv4 interface discovery and scan-target validation.
 
 Safety boundary: this module decides *where* the onboarding scanner may probe.
-It only reads this host's interface table (``ip -j -4 addr show`` on Linux,
-``ifconfig`` elsewhere) with a short timeout and never sends a packet itself; the
-fallback uses a UDP ``connect()`` to a TEST-NET address, which selects a route
-without transmitting anything. Every scan target must be an IPv4 network that
-lies entirely inside a private range (RFC 1918, RFC 6598 CGNAT, or RFC 3927
-link-local) and contains at most ``MAX_SCAN_HOSTS`` addresses, so a typo or a
-hostile request can never turn the wizard into an Internet scanner.
+Every target lies entirely inside a private range and has at most
+``MAX_SCAN_HOSTS`` addresses, so neither a typo nor a hostile request can turn the
+wizard into an Internet scanner. The module itself never sends a packet.
 """
 
 from __future__ import annotations
@@ -23,12 +19,12 @@ import shutil
 import socket
 import subprocess
 import sys
-from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Sequence
+from dataclasses import asdict, dataclass
+from typing import Any
 
+from controller.discovery.commands import Runner, run_captured
 from controller.errors import ControllerError
-
-from .commands import Runner, run_captured
 
 MAX_SCAN_HOSTS = 1024  # one /22
 COMMAND_TIMEOUT_SECONDS = 3.0
@@ -73,26 +69,14 @@ class DiscoveryError(ControllerError, ValueError):
 
 @dataclass(frozen=True)
 class LocalNetwork:
-    """One IPv4 address assigned to a local interface and its on-link network.
-
-    Attributes:
-        interface: Interface name such as ``en0`` or ``eth0``.
-        address: This host's IPv4 address on that interface.
-        network: CIDR string such as ``192.168.1.0/24``.
-
-    """
+    """This host's IPv4 address on one interface and its on-link network."""
 
     interface: str
     address: str
-    network: str
+    network: str  # CIDR
 
     def to_dict(self) -> dict[str, str]:
-        """Return a JSON-ready mapping."""
-        return {
-            "interface": self.interface,
-            "address": self.address,
-            "network": self.network,
-        }
+        return asdict(self)
 
 
 def local_ipv4_networks(
@@ -101,39 +85,25 @@ def local_ipv4_networks(
     platform: str | None = None,
     udp_probe: Callable[[], str | None] | None = None,
 ) -> list[LocalNetwork]:
-    """Return usable local IPv4 networks; command failures never raise.
+    """Return the usable local IPv4 networks; command failures never raise.
 
-    Linux parses ``ip -j -4 addr show`` and falls back to ``ifconfig``; macOS and
-    other systems parse ``ifconfig``. If neither yields a network, the
-    default-route source address (UDP connect, no packet sent) is reported as a
-    /24 on interface ``"default"``. Loopback, multicast, unspecified, reserved,
-    and /32 addresses are dropped, as are interfaces matching
-    ``SKIPPED_INTERFACE_PREFIXES``. Link-local 169.254/16 entries are kept.
-
-    Args:
-        runner: ``subprocess.run`` compatible callable, injectable for tests.
-        platform: ``sys.platform`` value; defaults to the running platform.
-        udp_probe: Returns the default-route source address; injectable.
-
-    Returns:
-        Deduplicated networks in interface order.
-
+    If no command yields a network, the default route's source address is
+    reported as a /24 on interface ``"default"``.
     """
     system = sys.platform if platform is None else platform
     networks: list[LocalNetwork] = []
     if system.startswith("linux"):
-        ip_tool = _tool("ip", ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"))
-        output = _run_command(runner, (ip_tool, "-j", "-4", "addr", "show"))
+        ip_tool = _find_tool("ip", ("/usr/sbin/ip", "/sbin/ip", "/usr/bin/ip"))
+        output = _command_output(runner, (ip_tool, "-j", "-4", "addr", "show"))
         if output is not None:
             networks = parse_ip_json(output)
     if not networks:
-        ifconfig = _tool("ifconfig", ("/sbin/ifconfig", "/usr/sbin/ifconfig"))
-        output = _run_command(runner, (ifconfig,))
+        ifconfig = _find_tool("ifconfig", ("/sbin/ifconfig", "/usr/sbin/ifconfig"))
+        output = _command_output(runner, (ifconfig,))
         if output is not None:
             networks = parse_ifconfig(output)
     if not networks:
-        probe = _default_route_address if udp_probe is None else udp_probe
-        address = probe()
+        address = (udp_probe or _default_route_address)()
         fallback = _usable_network("default", address, 24) if address else None
         if fallback is not None:
             networks = [fallback]
@@ -141,43 +111,36 @@ def local_ipv4_networks(
 
 
 def parse_ip_json(text: str) -> list[LocalNetwork]:
-    """Parse iproute2 ``ip -j -4 addr show`` output.
-
-    Args:
-        text: JSON printed by ``ip``.
-
-    Returns:
-        Usable networks; ``[]`` for malformed input.
-
-    """
+    """Parse ``ip -j -4 addr show`` output; malformed parts are skipped."""
     try:
         document = json.loads(text)
     except ValueError:
         return []
-    if not isinstance(document, list):
-        return []
     found: list[LocalNetwork] = []
-    for entry in document:
-        if not isinstance(entry, dict):
+    for entry in document if isinstance(document, list) else []:
+        if isinstance(entry, dict):
+            found.extend(_interface_networks(entry))
+    return list(dict.fromkeys(found))
+
+
+def _interface_networks(entry: dict[str, Any]) -> Iterator[LocalNetwork]:
+    """Yield the usable networks of one ``ip -j`` interface that is up."""
+    name = entry.get("ifname")
+    flags = entry.get("flags")
+    addr_info = entry.get("addr_info")
+    if not isinstance(name, str) or not name or not isinstance(addr_info, list):
+        return
+    if isinstance(flags, list) and "UP" not in flags:
+        return
+    for info in addr_info:
+        if not isinstance(info, dict) or info.get("family", "inet") != "inet":
             continue
-        name = entry.get("ifname")
-        flags = entry.get("flags")
-        addr_info = entry.get("addr_info")
-        if not isinstance(name, str) or not name or not isinstance(addr_info, list):
+        local, prefix = info.get("local"), info.get("prefixlen")
+        if not isinstance(local, str) or type(prefix) is not int:
             continue
-        if isinstance(flags, list) and "UP" not in flags:
-            continue
-        for info in addr_info:
-            if not isinstance(info, dict) or info.get("family", "inet") != "inet":
-                continue
-            local = info.get("local")
-            prefix = info.get("prefixlen")
-            if not isinstance(local, str) or type(prefix) is not int:
-                continue
-            network = _usable_network(name, local, prefix)
-            if network is not None:
-                found.append(network)
-    return _dedupe(found)
+        network = _usable_network(name, local, prefix)
+        if network is not None:
+            yield network
 
 
 _IFCONFIG_HEADER_RE = re.compile(
@@ -190,19 +153,11 @@ _IFCONFIG_MASK_RE = re.compile(
 
 
 def parse_ifconfig(text: str) -> list[LocalNetwork]:
-    """Parse BSD/macOS or Linux net-tools ``ifconfig`` output.
+    """Parse ``ifconfig`` output; malformed lines are skipped.
 
     Accepted address lines: ``inet 192.168.1.5 netmask 0xffffff00 ...``
     (macOS), ``inet 192.168.1.5  netmask 255.255.255.0`` (net-tools 2.x), and
     ``inet addr:192.168.1.5 ... Mask:255.255.255.0`` (net-tools 1.x).
-    Interfaces whose flags lack ``UP`` are skipped.
-
-    Args:
-        text: Output of ``ifconfig`` with no arguments.
-
-    Returns:
-        Usable networks; malformed lines are ignored.
-
     """
     found: list[LocalNetwork] = []
     interface: str | None = None
@@ -224,10 +179,11 @@ def parse_ifconfig(text: str) -> list[LocalNetwork]:
         network = _usable_network(interface, inet.group(1), prefix)
         if network is not None:
             found.append(network)
-    return _dedupe(found)
+    return list(dict.fromkeys(found))
 
 
 def _netmask_prefix(raw: str) -> int | None:
+    """Return the prefix length of a hex or dotted netmask, None if invalid."""
     try:
         if raw.lower().startswith("0x"):
             value = int(raw, 16)
@@ -241,6 +197,7 @@ def _netmask_prefix(raw: str) -> int | None:
 
 
 def _usable_network(interface: str, address: str, prefix: int) -> LocalNetwork | None:
+    """Return the network unless its interface or address is never worth scanning."""
     if _skipped_interface(interface) or not 0 <= prefix < 32:
         return None
     try:
@@ -276,7 +233,7 @@ def _default_route_address() -> str | None:
     return address if isinstance(address, str) else None
 
 
-def _tool(name: str, fallbacks: Sequence[str]) -> str:
+def _find_tool(name: str, fallbacks: Sequence[str]) -> str:
     """Resolve a system tool even when an app bundle starts with a minimal PATH."""
     found = shutil.which(name)
     if found:
@@ -287,43 +244,23 @@ def _tool(name: str, fallbacks: Sequence[str]) -> str:
     return name
 
 
-def _run_command(runner: Runner, argv: Sequence[str]) -> str | None:
-    environment = dict(os.environ)
-    environment["LC_ALL"] = "C"  # net-tools localizes "inet addr:" and "Mask:"
+def _command_output(runner: Runner, argv: Sequence[str]) -> str | None:
+    # net-tools localizes "inet addr:" and "Mask:".
+    environment = {**os.environ, "LC_ALL": "C"}
     try:
         completed = run_captured(
             runner, argv, timeout=COMMAND_TIMEOUT_SECONDS, env=environment
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    if getattr(completed, "returncode", 1) != 0:
-        return None
-    stdout = getattr(completed, "stdout", None)
-    return stdout if isinstance(stdout, str) else None
-
-
-def _dedupe(networks: Sequence[LocalNetwork]) -> list[LocalNetwork]:
-    return list(dict.fromkeys(networks))
+    return completed.stdout if completed.returncode == 0 else None
 
 
 def validate_scan_target(cidr: str) -> ipaddress.IPv4Network:
-    """Validate an operator-entered scan target.
+    """Validate an operator-entered scan target: private and at most a /22.
 
     Host bits are tolerated (``192.168.1.7/24`` means ``192.168.1.0/24``) and a
     bare address becomes a /32.
-
-    Args:
-        cidr: IPv4 CIDR or single IPv4 address.
-
-    Returns:
-        The validated network.
-
-    Raises:
-        DiscoveryError: ``invalid_scan_target`` for unparsable or non-IPv4
-            text, ``scan_target_not_private`` unless the network lies entirely
-            in 10/8, 172.16/12, 192.168/16, 100.64/10, or 169.254/16, and
-            ``scan_target_too_large`` above ``MAX_SCAN_HOSTS`` addresses.
-
     """
     text = cidr.strip() if isinstance(cidr, str) else ""
     if not text or len(text) > _MAX_TARGET_TEXT or any(c.isspace() for c in text):
@@ -365,16 +302,9 @@ def validate_scan_target(cidr: str) -> ipaddress.IPv4Network:
 def default_scan_targets(
     networks: Sequence[LocalNetwork],
 ) -> list[ipaddress.IPv4Network]:
-    """Choose safe default scan targets from local networks.
+    """Return the private local networks as scan targets.
 
-    Args:
-        networks: Local networks, usually from ``local_ipv4_networks``.
-
-    Returns:
-        A network with prefix /22 or longer as-is; a larger one clamped to the
-        /24 containing this host's address. Non-private networks are skipped;
-        the result is deduplicated in input order.
-
+    A network larger than a /22 is clamped to the /24 around this host's address.
     """
     targets: list[ipaddress.IPv4Network] = []
     for local in networks:

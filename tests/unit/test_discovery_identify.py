@@ -17,9 +17,17 @@ import tempfile
 import unittest
 from pathlib import Path
 
+from discovery_fakes import FakeRunner
 from harness import install_stubs
 
-from controller.discovery.identify import PROBE_SCRIPT, SSHTarget, interpret_probe
+from controller.discovery.identify import (
+    PROBE_SCRIPT,
+    SSHTarget,
+    check_cluster_links,
+    classify_ssh_failure,
+    interpret_probe,
+    probe_identity,
+)
 
 TARGET = SSHTarget(host="192.0.2.10", user="spark", key_path="/tmp/id_ed25519")
 
@@ -90,6 +98,58 @@ esac""",
     "nvidia-smi": "exit 1",
     "ip": "exit 1",
 }
+
+
+class ProbeCommandTests(unittest.TestCase):
+    OPTIONS = ("-o", "StrictHostKeyChecking=yes")
+
+    def test_probe_sends_the_fixed_script_with_key_only_ssh(self) -> None:
+        runner = FakeRunner({"ssh": probe_output()})
+        identity = probe_identity(
+            TARGET, known_hosts_options=self.OPTIONS, runner=runner
+        )
+        self.assertTrue(identity.ok and identity.is_dgx_spark)
+        argv, kwargs = runner.calls[0]
+        self.assertEqual(PROBE_SCRIPT, kwargs["input"])
+        self.assertIn("BatchMode=yes", argv)
+        self.assertIn("StrictHostKeyChecking=yes", argv)
+        self.assertEqual(["--", TARGET.host, "bash -s"], argv[-3:])
+
+    def test_ssh_failures_have_stable_codes(self) -> None:
+        for answer, code in (
+            (FileNotFoundError("ssh"), "ssh_missing"),
+            (subprocess.TimeoutExpired("ssh", 25), "unreachable"),
+            (255, "ssh_failed"),
+            (1, "probe_failed"),
+        ):
+            with self.subTest(answer=answer):
+                identity = probe_identity(
+                    TARGET, known_hosts_options=(), runner=FakeRunner({"ssh": answer})
+                )
+                self.assertEqual((False, code), (identity.ok, identity.error_code))
+        for stderr, code in (
+            ("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!", "host_key_changed"),
+            ("Host key verification failed.", "host_key_untrusted"),
+            ("spark@node: Permission denied (publickey).", "auth_failed"),
+            ("ssh: Could not resolve hostname node", "host_unresolvable"),
+            ("connect to host node port 22: Connection refused", "ssh_refused"),
+            ("connect to host node port 22: No route to host", "unreachable"),
+        ):
+            with self.subTest(stderr=stderr):
+                self.assertEqual(code, classify_ssh_failure(255, stderr)[0])
+
+    def test_cluster_links_are_down_unless_the_node_reports_ok(self) -> None:
+        peers = ["10.0.0.1", "10.0.0.2", "10.0.0.3"]
+        report = "LINK 10.0.0.1 ok\nLINK 10.0.0.2 failed\nLINK 10.9.9.9 ok\n"
+        for answer, first_link in ((report, True), (FileNotFoundError("ssh"), False)):
+            with self.subTest(answer=answer):
+                links = check_cluster_links(
+                    TARGET,
+                    peers,
+                    known_hosts_options=(),
+                    runner=FakeRunner({"ssh": answer}),
+                )
+                self.assertEqual(dict(zip(peers, (first_link, False, False))), links)
 
 
 class GPUContainerSupportTests(unittest.TestCase):

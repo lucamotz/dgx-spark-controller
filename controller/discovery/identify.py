@@ -3,15 +3,10 @@
 
 """Authenticated, read-only identification of a candidate DGX Spark node.
 
-After the operator picks a scanned host, confirms its SSH host key, and selects
-a local key, the controller runs one fixed probe script over SSH. The script
-only reads system facts (hardware, GPU, memory, Docker access, network links,
-systemd user-manager state); it never installs, starts, or changes anything.
-Results classify the host and supply the reviewed values for ``nodes.json``.
-
-Passwords never pass through the controller: authentication is key-only with
-``BatchMode=yes``. If the key is not yet authorised on the node, the wizard shows
-the operator an ``ssh-copy-id`` command to run themselves.
+One fixed probe script runs over SSH after the operator confirmed the node's host
+key and selected a local key. It only reads system facts; it never installs, starts
+or changes anything. Authentication is key-only (``BatchMode=yes``), so a password
+never passes through the controller.
 """
 
 from __future__ import annotations
@@ -20,14 +15,18 @@ import ipaddress
 import json
 import re
 import subprocess
-from collections.abc import Mapping, Sequence
-from dataclasses import asdict, dataclass, field
+from collections import defaultdict
+from collections.abc import Iterable, Sequence
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
+from controller.discovery.commands import Runner, run_captured
+from controller.discovery.hostkeys import DEFAULT_SSH_PORT
 from controller.transport.script_output import decode_b64, parse_fields
 from controller.transport.ssh import batch_options
 
-from .commands import Runner, run_captured
+PROBE_TIMEOUT_SECONDS = 25.0
+LINK_CHECK_TIMEOUT_SECONDS = 30.0
 
 PROBE_SCRIPT = r"""set -u
 emit() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | base64 -w0)"; }
@@ -70,12 +69,8 @@ emit HF_TOKEN_PRESENT "$(test -r "$HOME/.cache/huggingface/token" && printf yes)
 _CDI_GPU_RE = re.compile(r"nvidia\.com/gpu=[A-Za-z0-9._:-]{1,80}")
 _INTERFACE_NAME_RE = re.compile(r"[A-Za-z0-9._@-]{1,32}")
 
-SPARK_PRODUCT_PATTERNS = (
-    re.compile(r"dgx\s*spark", re.I),
-    re.compile(r"ascent\s*gx10", re.I),
-    re.compile(r"pro\s*max.*gb10", re.I),
-    re.compile(r"gb10", re.I),
-)
+# NVIDIA's own system, the ASUS Ascent GX10, and any OEM system named after GB10.
+_SPARK_PRODUCT_RE = re.compile(r"dgx\s*spark|ascent\s*gx10|gb10", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -85,7 +80,7 @@ class SSHTarget:
     host: str
     user: str
     key_path: str
-    port: int = 22
+    port: int = DEFAULT_SSH_PORT
 
     def __post_init__(self) -> None:
         if not 1 <= self.port <= 65535:
@@ -140,11 +135,10 @@ class NodeIdentity:
     is_dgx_spark: bool = False
     spark_evidence: tuple[str, ...] = ()
     warnings: tuple[str, ...] = ()
-    cluster_addresses: tuple[str, ...] = field(default=())
+    cluster_addresses: tuple[str, ...] = ()
 
     @classmethod
     def failed(cls, target: SSHTarget, code: str, message: str) -> NodeIdentity:
-        """A probe of ``target`` that did not run, with a stable error code."""
         return cls(target.host, target.user, False, code, message)
 
     def to_dict(self) -> dict[str, Any]:
@@ -156,10 +150,8 @@ class NodeIdentity:
         return value
 
 
-def ssh_argv(
-    target: SSHTarget, *, known_hosts_options: Sequence[str] = ()
-) -> list[str]:
-    """Exact argv for an onboarding probe; host/user/key are validated by the caller."""
+def ssh_argv(target: SSHTarget, known_hosts_options: Sequence[str]) -> list[str]:
+    """Return the probe's argv; the caller validated host, user and key."""
     return [
         "ssh",
         *batch_options(8),
@@ -180,8 +172,7 @@ def ssh_argv(
 
 def classify_ssh_failure(returncode: int, stderr: str) -> tuple[str, str]:
     """Map an OpenSSH failure to a stable code and an operator-facing message."""
-    text = stderr or ""
-    lowered = text.lower()
+    lowered = stderr.lower()
     if "remote host identification has changed" in lowered:
         return (
             "host_key_changed",
@@ -225,16 +216,15 @@ def classify_ssh_failure(returncode: int, stderr: str) -> tuple[str, str]:
 def probe_identity(
     target: SSHTarget,
     *,
-    known_hosts_options: Sequence[str] = (),
+    known_hosts_options: Sequence[str],
     runner: Runner = subprocess.run,
-    timeout_seconds: float = 25.0,
 ) -> NodeIdentity:
     """Run the fixed read-only probe and interpret its output."""
     try:
         completed = run_captured(
             runner,
-            ssh_argv(target, known_hosts_options=known_hosts_options),
-            timeout=timeout_seconds,
+            ssh_argv(target, known_hosts_options),
+            timeout=PROBE_TIMEOUT_SECONDS,
             input=PROBE_SCRIPT,
         )
     except FileNotFoundError:
@@ -245,18 +235,15 @@ def probe_identity(
         return NodeIdentity.failed(
             target, "unreachable", "The read-only probe timed out."
         )
-    if completed.returncode != 0 and "HOSTNAME=" not in (completed.stdout or ""):
-        code, message = classify_ssh_failure(
-            completed.returncode, completed.stderr or ""
-        )
+    if completed.returncode != 0 and "HOSTNAME=" not in completed.stdout:
+        code, message = classify_ssh_failure(completed.returncode, completed.stderr)
         return NodeIdentity.failed(target, code, message)
-    return interpret_probe(target, completed.stdout or "")
+    return interpret_probe(target, completed.stdout)
 
 
 def _clean(value: str, limit: int = 200) -> str:
-    return "".join(character for character in value if character.isprintable()).strip()[
-        :limit
-    ]
+    """Return the printable characters of untrusted text, at most ``limit``."""
+    return "".join(char for char in value if char.isprintable()).strip()[:limit]
 
 
 def _int_or_none(value: str) -> int | None:
@@ -270,12 +257,12 @@ def _has_nvidia_runtime(runtimes_json: str) -> bool:
     except json.JSONDecodeError:
         return False
     return isinstance(runtimes, dict) and any(
-        isinstance(name, str) and name.startswith("nvidia") for name in runtimes
+        name.startswith("nvidia") for name in runtimes
     )
 
 
 def _cdi_gpu_devices(devices_json: str, devices_text: str) -> tuple[str, ...]:
-    """NVIDIA GPU devices Docker discovered through CDI.
+    """Return the NVIDIA GPU devices Docker discovered through CDI.
 
     Docker 28+ reports ``DiscoveredDevices`` as JSON
     (``[{"Source": "cdi", "ID": "nvidia.com/gpu=all"}]``); the probe falls back
@@ -285,7 +272,6 @@ def _cdi_gpu_devices(devices_json: str, devices_text: str) -> tuple[str, ...]:
         rows = json.loads(devices_json) if devices_json.strip() else None
     except json.JSONDecodeError:
         rows = None
-    names: list[str] = []
     if isinstance(rows, list):
         names = [
             str(row.get("ID", ""))
@@ -293,93 +279,96 @@ def _cdi_gpu_devices(devices_json: str, devices_text: str) -> tuple[str, ...]:
             if isinstance(row, dict) and str(row.get("Source", "")).lower() == "cdi"
         ]
     else:
-        for line in devices_text.splitlines():
-            source, separator, name = line.strip().partition(":")
-            if separator and source == "cdi":
-                names.append(name.strip())
+        entries = (line.strip().partition(":") for line in devices_text.splitlines())
+        names = [
+            name.strip()
+            for source, separator, name in entries
+            if separator and source == "cdi"
+        ]
     return tuple(name for name in names[:32] if _CDI_GPU_RE.fullmatch(name))
 
 
-def _gpus(fields: Mapping[str, str]) -> tuple[tuple[str, ...], str]:
-    """GPU names and the first GPU's driver version from ``nvidia-smi``."""
-    gpu_lines = [
-        line.strip() for line in fields.get("GPU", "").splitlines() if line.strip()
-    ]
-    gpus = tuple(_clean(line.split(",")[0]) for line in gpu_lines)
-    driver = (
-        _clean(gpu_lines[0].split(",")[1]) if gpu_lines and "," in gpu_lines[0] else ""
-    )
-    return gpus, driver
+def _gpus(nvidia_smi_csv: str) -> tuple[tuple[str, ...], str]:
+    """Return the GPU names and the first GPU's driver version."""
+    rows = [line.split(",") for line in nvidia_smi_csv.splitlines() if line.strip()]
+    driver = _clean(rows[0][1]) if rows and len(rows[0]) > 1 else ""
+    return tuple(_clean(row[0]) for row in rows), driver
 
 
-def _interfaces(fields: Mapping[str, str]) -> tuple[NetworkInterface, ...]:
-    """Non-loopback interfaces with their IPv4 addresses, drivers and speeds."""
+def _drivers_and_speeds(net_drivers: str) -> dict[str, tuple[str, int | None]]:
+    """Map interface names to the driver and speed on their ``NET_DRIVERS`` line."""
     drivers: dict[str, tuple[str, int | None]] = {}
-    for line in fields.get("NET_DRIVERS", "").splitlines():
+    for line in net_drivers.splitlines():
         parts = line.split()
         if len(parts) >= 2 and _INTERFACE_NAME_RE.fullmatch(parts[0]):
-            speed = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None
+            speed = _int_or_none(parts[2]) if len(parts) > 2 else None
             drivers[parts[0]] = (_clean(parts[1], 40), speed)
-    interfaces: list[NetworkInterface] = []
-    try:
-        ip_rows = json.loads(fields.get("IP_JSON") or "[]")
-    except json.JSONDecodeError:
-        ip_rows = []
-    for row in ip_rows if isinstance(ip_rows, list) else []:
-        if not isinstance(row, dict):
+    return drivers
+
+
+def _ipv4_cidrs(addr_info: Iterable[Any]) -> tuple[str, ...]:
+    """Return the valid IPv4 addresses of one ``ip -j`` interface as CIDR strings."""
+    cidrs: list[str] = []
+    for info in addr_info:
+        if not isinstance(info, dict) or info.get("family", "inet") != "inet":
             continue
-        name = row.get("ifname")
+        local, prefix = info.get("local"), info.get("prefixlen")
+        try:
+            ipaddress.IPv4Address(local)
+        except (TypeError, ValueError):
+            continue
+        if isinstance(prefix, int) and 0 <= prefix <= 32:
+            cidrs.append(f"{local}/{prefix}")
+    return tuple(cidrs)
+
+
+def _interfaces(ip_json: str, net_drivers: str) -> tuple[NetworkInterface, ...]:
+    """Return the non-loopback interfaces, also those without an address."""
+    try:
+        rows = json.loads(ip_json or "[]")
+    except json.JSONDecodeError:
+        return ()
+    drivers = _drivers_and_speeds(net_drivers)
+    interfaces: list[NetworkInterface] = []
+    for row in rows if isinstance(rows, list) else []:
+        name = row.get("ifname") if isinstance(row, dict) else None
         if (
             not isinstance(name, str)
             or name == "lo"
             or not _INTERFACE_NAME_RE.fullmatch(name)
         ):
             continue
-        addresses = []
-        for info in row.get("addr_info") or []:
-            if isinstance(info, dict) and info.get("family", "inet") == "inet":
-                local, prefix = info.get("local"), info.get("prefixlen")
-                try:
-                    ipaddress.IPv4Address(local)
-                except (ipaddress.AddressValueError, TypeError, ValueError):
-                    continue
-                if isinstance(prefix, int) and 0 <= prefix <= 32:
-                    addresses.append(f"{local}/{prefix}")
-        driver_name, speed = drivers.get(name, ("", None))
-        interfaces.append(NetworkInterface(name, driver_name, speed, tuple(addresses)))
+        driver, speed = drivers.get(name, ("", None))
+        addresses = _ipv4_cidrs(row.get("addr_info") or [])
+        interfaces.append(NetworkInterface(name, driver, speed, addresses))
     return tuple(interfaces)
 
 
 def _cluster_addresses(
     interfaces: Sequence[NetworkInterface], management: str
 ) -> tuple[str, ...]:
-    """Sorted ConnectX IPv4 addresses other than management and link-local."""
+    """Return the ConnectX IPv4 addresses other than management and link-local."""
+    addresses = {
+        cidr.split("/")[0]
+        for interface in interfaces
+        if interface.is_connectx
+        for cidr in interface.addresses
+        if not cidr.startswith("169.254.")
+    }
     return tuple(
         sorted(
-            {
-                address.split("/")[0]
-                for interface in interfaces
-                if interface.is_connectx
-                for address in interface.addresses
-                if address.split("/")[0] != management
-                and not address.startswith("169.254.")
-            },
-            key=lambda item: tuple(int(part) for part in item.split(".")),
+            addresses - {management},
+            key=lambda address: tuple(int(part) for part in address.split(".")),
         )
     )
 
 
-def interpret_probe(target: SSHTarget, stdout: str) -> NodeIdentity:
-    fields = {key: decode_b64(value) for key, value in parse_fields(stdout).items()}
-    gpus, driver = _gpus(fields)
-    cuda = _clean(fields.get("CUDA", "").replace("CUDA Version:", ""))
-    interfaces = _interfaces(fields)
-    product = _clean(fields.get("PRODUCT_NAME", ""))
-    vendor = _clean(fields.get("SYS_VENDOR", ""))
-    dgx_release = _clean(fields.get("DGX_RELEASE", ""), 400)
-    arch = _clean(fields.get("ARCH", ""), 32)
+def _recognize_spark(
+    gpus: Sequence[str], product: str, dgx_release: str, arch: str
+) -> tuple[bool, tuple[str, ...]]:
+    """Return whether the host is a DGX Spark or an OEM version, and the evidence."""
     gb10_gpu = any("GB10" in gpu.upper() for gpu in gpus)
-    spark_product = any(pattern.search(product) for pattern in SPARK_PRODUCT_PATTERNS)
+    spark_product = bool(_SPARK_PRODUCT_RE.search(product))
     evidence: list[str] = []
     if gb10_gpu:
         evidence.append("GPU reports NVIDIA GB10")
@@ -389,75 +378,86 @@ def interpret_probe(target: SSHTarget, stdout: str) -> NodeIdentity:
         evidence.append("DGX OS release file present")
     if arch == "aarch64":
         evidence.append("aarch64 (Grace CPU)")
-    is_spark = bool(evidence) and arch == "aarch64" and (gb10_gpu or spark_product)
-    docker_version = _clean(fields.get("DOCKER_VERSION", ""), 40)
-    nvidia_runtime = _has_nvidia_runtime(fields.get("DOCKER_RUNTIMES", ""))
-    cdi_gpus = _cdi_gpu_devices(
-        fields.get("DOCKER_CDI_JSON", ""), fields.get("DOCKER_CDI_TEXT", "")
-    )
-    gpu_container_support = "runtime" if nvidia_runtime else "cdi" if cdi_gpus else None
-    linger_raw = _clean(fields.get("LINGER", ""), 8).lower()
-    linger = True if linger_raw == "yes" else False if linger_raw == "no" else None
-    systemd_state = _clean(fields.get("SYSTEMD_USER", ""), 32)
+    return arch == "aarch64" and (gb10_gpu or spark_product), tuple(evidence)
+
+
+def _onboarding_warnings(identity: NodeIdentity) -> tuple[str, ...]:
+    """Say what keeps the controller from serving models on this node."""
     warnings: list[str] = []
-    if not docker_version:
+    if not identity.docker_version:
         warnings.append(
             "Docker is not usable by this user (install Docker or add the user to the "
             "'docker' group)."
         )
-    if docker_version and gpu_container_support is None:
+    elif identity.gpu_container_support is None:
         warnings.append(
             "Docker reports neither the NVIDIA runtime nor an NVIDIA CDI device; "
             "GPU containers need the NVIDIA Container Toolkit."
         )
-    if linger is False:
+    if identity.linger is False:
         warnings.append(
             "systemd lingering is off: controller-started units stop when the last SSH "
             "session ends. "
-            f"Run `sudo loginctl enable-linger {target.user}` on the node."
+            f"Run `sudo loginctl enable-linger {identity.user}` on the node."
         )
-    if systemd_state not in {"running", "degraded"}:
+    if identity.systemd_user_state not in {"running", "degraded"}:
         warnings.append("The systemd user manager is not available over SSH.")
-    if not gpus:
+    if not identity.gpus:
         warnings.append("nvidia-smi reported no GPU.")
-    if not is_spark:
+    if not identity.is_dgx_spark:
         warnings.append(
             "This host does not look like a DGX Spark (GB10); continue only if you "
             "know it is compatible."
         )
-    return NodeIdentity(
+    return tuple(warnings)
+
+
+def interpret_probe(target: SSHTarget, stdout: str) -> NodeIdentity:
+    """Turn the ``KEY=<base64>`` output of ``PROBE_SCRIPT`` into node facts."""
+    facts = defaultdict(
+        str, {key: decode_b64(value) for key, value in parse_fields(stdout).items()}
+    )
+    gpus, gpu_driver = _gpus(facts["GPU"])
+    product = _clean(facts["PRODUCT_NAME"])
+    dgx_release = _clean(facts["DGX_RELEASE"], 400)
+    arch = _clean(facts["ARCH"], 32)
+    is_spark, spark_evidence = _recognize_spark(gpus, product, dgx_release, arch)
+    nvidia_runtime = _has_nvidia_runtime(facts["DOCKER_RUNTIMES"])
+    cdi_gpus = _cdi_gpu_devices(facts["DOCKER_CDI_JSON"], facts["DOCKER_CDI_TEXT"])
+    interfaces = _interfaces(facts["IP_JSON"], facts["NET_DRIVERS"])
+    identity = NodeIdentity(
         host=target.host,
         user=target.user,
         ok=True,
-        hostname=_clean(fields.get("HOSTNAME", ""), 64),
-        os_pretty=_clean(fields.get("OS_PRETTY", "")),
-        kernel=_clean(fields.get("KERNEL", ""), 80),
+        hostname=_clean(facts["HOSTNAME"], 64),
+        os_pretty=_clean(facts["OS_PRETTY"]),
+        kernel=_clean(facts["KERNEL"], 80),
         arch=arch,
         dgx_release=dgx_release,
         product_name=product,
-        sys_vendor=vendor,
+        sys_vendor=_clean(facts["SYS_VENDOR"]),
         gpus=gpus,
-        gpu_driver=driver,
-        cuda_version=cuda,
-        memory_total_bytes=_int_or_none(fields.get("MEM_TOTAL", "")),
-        home_dir=_clean(fields.get("HOME_DIR", ""), 200),
-        disk_free_bytes=_int_or_none(fields.get("DISK_FREE", "")),
-        docker_version=docker_version,
+        gpu_driver=gpu_driver,
+        cuda_version=_clean(facts["CUDA"].replace("CUDA Version:", "")),
+        memory_total_bytes=_int_or_none(facts["MEM_TOTAL"]),
+        home_dir=_clean(facts["HOME_DIR"]),
+        disk_free_bytes=_int_or_none(facts["DISK_FREE"]),
+        docker_version=_clean(facts["DOCKER_VERSION"], 40),
         nvidia_runtime=nvidia_runtime,
-        gpu_container_support=gpu_container_support,
-        systemd_user_state=systemd_state,
-        linger=linger,
-        interfaces=interfaces,
-        rdma_devices=tuple(
-            _clean(item, 32) for item in fields.get("RDMA", "").split() if item.strip()
+        gpu_container_support=(
+            "runtime" if nvidia_runtime else "cdi" if cdi_gpus else None
         ),
-        models_dir_exists=fields.get("MODELS_DIR", "") == "yes",
-        hf_token_present=fields.get("HF_TOKEN_PRESENT", "") == "yes",
+        systemd_user_state=_clean(facts["SYSTEMD_USER"], 32),
+        linger={"yes": True, "no": False}.get(_clean(facts["LINGER"], 8).lower()),
+        interfaces=interfaces,
+        rdma_devices=tuple(_clean(item, 32) for item in facts["RDMA"].split()),
+        models_dir_exists=facts["MODELS_DIR"] == "yes",
+        hf_token_present=facts["HF_TOKEN_PRESENT"] == "yes",
         is_dgx_spark=is_spark,
-        spark_evidence=tuple(evidence),
-        warnings=tuple(warnings),
+        spark_evidence=spark_evidence,
         cluster_addresses=_cluster_addresses(interfaces, target.host),
     )
+    return replace(identity, warnings=_onboarding_warnings(identity))
 
 
 LINK_SCRIPT_TEMPLATE = """set -u
@@ -475,28 +475,24 @@ def check_cluster_links(
     target: SSHTarget,
     peers: Sequence[str],
     *,
-    known_hosts_options: Sequence[str] = (),
+    known_hosts_options: Sequence[str],
     runner: Runner = subprocess.run,
-    timeout_seconds: float = 30.0,
 ) -> dict[str, bool]:
-    """From one node, ping peer cluster addresses (read-only reachability check)."""
-    validated = []
-    for peer in peers[:16]:
-        validated.append(str(ipaddress.IPv4Address(peer)))
-    if not validated:
+    """Ping peer cluster addresses from ``target``; a failed check reads as no link."""
+    addresses = [str(ipaddress.IPv4Address(peer)) for peer in peers[:16]]
+    if not addresses:
         return {}
-    script = LINK_SCRIPT_TEMPLATE.format(peers=" ".join(validated))
+    results = dict.fromkeys(addresses, False)
     try:
         completed = run_captured(
             runner,
-            ssh_argv(target, known_hosts_options=known_hosts_options),
-            timeout=timeout_seconds,
-            input=script,
+            ssh_argv(target, known_hosts_options),
+            timeout=LINK_CHECK_TIMEOUT_SECONDS,
+            input=LINK_SCRIPT_TEMPLATE.format(peers=" ".join(addresses)),
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
-        return {peer: False for peer in validated}
-    results = {peer: False for peer in validated}
-    for line in (completed.stdout or "").splitlines():
+        return results
+    for line in completed.stdout.splitlines():
         parts = line.split()
         if len(parts) == 3 and parts[0] == "LINK" and parts[1] in results:
             results[parts[1]] = parts[2] == "ok"
