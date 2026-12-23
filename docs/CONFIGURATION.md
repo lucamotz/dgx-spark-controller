@@ -39,10 +39,10 @@ XDG values are ignored. Directories are created with mode `0700`.
 | `controller-app.log` | logs | the desktop launcher |
 | `crash-reports/<operation-id>.json` (support bundles) | logs | the watchdog's crash and quality reports |
 
-The service reads profiles from both profile directories and ignores files whose
-name starts with a dot; a profile ID must be unique across them. Command-line options override the defaults:
-`--nodes PATH`, `--profiles DIR` (repeatable; replaces both default
-directories), and `--database PATH`.
+The service reads profiles from both profile directories and ignores files
+whose name starts with a dot; a profile ID must be unique across them.
+Command-line options override the defaults: `--nodes PATH`, `--profiles DIR`
+(repeatable; replaces both default directories), and `--database PATH`.
 
 The repository's `config/examples/` holds a single-node and a two-node
 `nodes` example, a `local-images` example and, in `config/examples/profiles/`,
