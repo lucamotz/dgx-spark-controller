@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import itertools
+import re
 import tempfile
 import threading
 import unittest
@@ -412,6 +413,26 @@ class ControllerApplicationTests(unittest.TestCase):
         )
         self.assertNotIn("/private/key", safe_text("failed at /private/key"))
         self.assertIn("[redacted]", safe_text("token=top-secret"))
+
+    def test_a_refused_stop_stays_readable_but_not_the_command_around_it(self) -> None:
+        script = EXAMPLES.parents[1] / "controller/recipes/templates/vllm-release"
+        [refusal] = re.findall(
+            r'echo "([^"]*;[^"]*)"', (script / "stop.sh").read_text()
+        )
+        refusal = refusal.replace("$CONTAINER_NAME", "dgxc-g-qwen3-8b-1a2b3c")
+        shown = refusal.replace(";", ",")
+        report = "Rollback could not be proven: permission denied on node-a. {}. Retry."
+        self.assertEqual(shown, safe_text(refusal))
+        self.assertEqual(report.format(shown), safe_text(report.format(refusal)))
+        for command in (
+            f"docker login -p hunter2; {refusal}; cd x",
+            f"{refusal} --password x",
+            f"ssh node {refusal}",
+            refusal.replace("dgxc-g-qwen3-8b-1a2b3c", "192.0.2.7"),
+            refusal.replace("dgxc-g-qwen3-8b-1a2b3c", "dgxc-spark.example"),
+        ):
+            with self.subTest(command):
+                self.assertEqual("Remote command detail redacted.", safe_text(command))
 
     def test_live_factory_wires_only_configured_ssh_and_systemd_boundaries(
         self,

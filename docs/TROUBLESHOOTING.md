@@ -14,9 +14,11 @@ Where to look:
 - On a node, as the SSH user: `systemctl --user list-units 'dgx-*'` and
   `journalctl --user -u <unit>`.
 
-Messages that contain paths or shell fragments are shown as
-`[redacted path]` or `Remote command detail redacted.` in the UI. The detail
-is on the node, in the unit journal or the prepare status file.
+Paths are shown as `[redacted path]` in the UI. A text that looks like a shell
+command is shown only as `Remote command detail redacted.`: it contains `;`,
+`$(` or an option such as `--all`, or starts with `ssh`, `bash`, `sh`,
+`systemctl`, `systemd-run`, `journalctl` or `curl`. The detail is on the node,
+in the unit journal or the prepare status file.
 
 ## Setup
 

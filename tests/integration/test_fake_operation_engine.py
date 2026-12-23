@@ -134,20 +134,29 @@ class LoadAndUnloadTests(LifecycleTestCase):
 
     def test_incomplete_rollback_reaches_the_browser_readable(self) -> None:
         self.transport.node("node-a").alias_override = "wrong-model"
-        self.transport.node("node-a").fail_stop = True
+        refusal = (
+            "container dgxc-g-qwen3-8b-1a2b3c is not owned by this recipe; "
+            "leaving it untouched"
+        )
+        refused = CommandResult(False, refusal, "cluster_stop_failed")
 
-        operation = self.load(spec("stuck"))
+        with patch.object(self.transport, "stop", return_value=refused):
+            operation = self.load(spec("stuck"))
 
         self.assertEqual("rollback_incomplete", operation.error_code)
         events = self.journal.events(operation.id)
         resource = operation_resource(operation, events)
+        shown = refusal.replace(";", ",")
+        self.assertIn(f"{refusal}. Node node-a", operation.error_message)
         self.assertEqual(
-            {"message": operation.error_message, "remediation": operation.remediation},
+            {
+                "message": operation.error_message.replace(refusal, shown),
+                "remediation": operation.remediation,
+            },
             {key: resource["error"][key] for key in ("message", "remediation")},
         )
-        self.assertIn("simulated stop failure. Node node-a", operation.error_message)
         self.assertEqual(
-            [event.message for event in events],
+            [event.message.replace(refusal, shown) for event in events],
             [event["message"] for event in resource["events"]],
         )
 
