@@ -11,7 +11,7 @@ the model root is configured for the node is checked elsewhere, in
 :meth:`controller.recipes.artifacts.ArtifactCandidates.add`; a caller that
 removes weights needs both. Each script holds its target as a literal, quoted
 path, refuses symlinks, requires the physical path to match, and refuses while
-a prepare unit or a container could still use the target.
+a prepare unit, a container or another profile could still use the target.
 """
 
 from __future__ import annotations
@@ -19,7 +19,7 @@ from __future__ import annotations
 import posixpath
 import re
 import shlex
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
 from controller.recipes.render import (
@@ -161,8 +161,14 @@ def remove_recipe_directory_script(
     return _script(lines)
 
 
-def remove_model_directory_script(model_root: str, model_dir: str) -> str:
-    """Remove weights unless a prepare or a running container may use them."""
+def remove_model_directory_script(
+    model_root: str, model_dir: str, needed_paths: Iterable[str]
+) -> str:
+    """Remove weights unless something may use them.
+
+    That is a prepare, a running container, or one of ``needed_paths`` that leads
+    into the directory under another name, such as through a symlinked model root.
+    """
     require_model_target(model_root, model_dir)
     target = shlex.quote(f"{model_root}/{model_dir}")
     name = shlex.quote(model_dir)
@@ -172,6 +178,15 @@ def remove_model_directory_script(model_root: str, model_dir: str) -> str:
             f"root=$(physical {shlex.quote(model_root)})",
             'if [ -z "$root" ]; then result absent; fi',
             f'check_target {target} "$root"/{name}',
+            "refuse_if_needed() {",
+            '  for path in "$1" "$(readlink -f -- "$1")"; do',
+            '    while [ "$path" != "${path%/*}" ]; do',
+            f'      if [ "$path" -ef {target} ]; then result refused in-use; fi',
+            "      path=${path%/*}",
+            "    done",
+            "  done",
+            "}",
+            *(f"refuse_if_needed {shlex.quote(path)}" for path in sorted(needed_paths)),
             # A prepare may be downloading into this model root right now.
             "if systemctl --user list-units --all --no-legend --plain "
             "--state=active,activating 'dgx-prepare-*.service' 2>/dev/null "

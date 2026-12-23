@@ -250,14 +250,67 @@ class RemovalScriptContractTests(unittest.TestCase):
             ({"RUNNING": f'dgxc-g-x "vllm serve /models/{name}"\\n'}, "in-use"),
         ):
             ops, _executor = self.ops(**environment)
-            result = ops.remove_model_directory("spark-a", str(self.models), name)
+            result = ops.remove_model_directory("spark-a", str(self.models), name, ())
             self.assertEqual("refused", result.state)
             self.assertTrue(result.reason.startswith(reason), result.reason)
         ops, _executor = self.ops()
-        result = ops.remove_model_directory("spark-a", str(self.models), name)
+        result = ops.remove_model_directory("spark-a", str(self.models), name, ())
         self.assertEqual("removed", result.state)
         self.assertFalse((self.models / name).exists())
         self.assertTrue((self.models / "Other--Model-01234567").exists())
+
+    def test_model_directory_is_kept_while_a_needed_path_leads_into_it(self) -> None:
+        name = "Qwen--Qwen3-8B-b968826d"
+        (self.models / name).mkdir(parents=True)
+        (self.models / name / "config.json").write_text("{}")
+        (self.models / f"{name}-other").mkdir()
+        linked_root = self.root / "linked models"
+        linked_root.symlink_to(self.models)
+        linked_file = self.root / "config.json"
+        linked_file.symlink_to(self.models / name / "config.json")
+
+        def remove(model_root: Path, needed_path: object) -> tuple[str, str]:
+            ops, _executor = self.ops()
+            result = ops.remove_model_directory(
+                "spark-a", str(model_root), name, [str(needed_path)]
+            )
+            return result.state, result.reason
+
+        for needed_path in (
+            linked_root / name / "config.json",
+            linked_root / name / "not-downloaded-yet.json",
+            linked_root / name,
+            linked_file,
+        ):
+            with self.subTest(needed_path.relative_to(self.root)):
+                self.assertEqual(
+                    ("refused", "in-use"), remove(self.models, needed_path)
+                )
+        with self.subTest("the node is configured with the linked root"):
+            plain_link = self.root / "linked"
+            plain_link.symlink_to(self.models)
+            needed_path = self.models / name / "config.json"
+            self.assertEqual(("refused", "in-use"), remove(plain_link, needed_path))
+        for needed_path in (
+            linked_root / f"{name}-other" / "config.json",
+            self.root / "missing" / name / "config.json",
+        ):
+            with self.subTest(needed_path.relative_to(self.root)):
+                self.assertEqual(("removed", ""), remove(self.models, needed_path))
+                (self.models / name).mkdir()
+
+    def test_too_many_needed_paths_give_their_own_reason(self) -> None:
+        name = "Qwen--Qwen3-8B-b968826d"
+        (self.models / name).mkdir(parents=True)
+        ops, executor = self.ops()
+        needed_paths = [
+            f"/data/models/{index:0100}/config.json" for index in range(600)
+        ]
+        result = ops.remove_model_directory(
+            "spark-a", str(self.models), name, needed_paths
+        )
+        self.assertEqual(("refused", "too-many-paths"), (result.state, result.reason))
+        self.assertEqual([], executor.calls)
 
     def test_image_content_digests_what_docker_prints_or_is_none(self) -> None:
         if not shutil.which("sha256sum", path=self.environment["PATH"]):
@@ -288,10 +341,10 @@ class RemovalScriptContractTests(unittest.TestCase):
             lambda: ops.remove_recipe_directory("n", "/", self.PROFILE),
             lambda: ops.remove_recipe_directory("n", "/home/spark", "../x"),
             lambda: ops.remove_recipe_directory("n", "/home/spark", "profiles"),
-            lambda: ops.remove_model_directory("n", "/", "Org--M-01234567"),
-            lambda: ops.remove_model_directory("n", "/models/", "Org--M-01234567"),
-            lambda: ops.remove_model_directory("n", "/models", "x"),
-            lambda: ops.remove_model_directory("n", "/models", "../--M-01234567"),
+            lambda: ops.remove_model_directory("n", "/", "Org--M-01234567", ()),
+            lambda: ops.remove_model_directory("n", "/models/", "Org--M-01234567", ()),
+            lambda: ops.remove_model_directory("n", "/models", "x", ()),
+            lambda: ops.remove_model_directory("n", "/models", "../--M-01234567", ()),
             lambda: ops.remove_image("n", "vllm/vllm-openai:latest"),
             lambda: ops.remove_image("n", "ubuntu@" + DIGEST),
         ]

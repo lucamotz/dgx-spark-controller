@@ -90,6 +90,16 @@ docker_ready() {
 root=$(physical /home/spark/models)
 if [ -z "$root" ]; then result absent; fi
 check_target /home/spark/models/Qwen--Qwen3-8B-b968826d "$root"/Qwen--Qwen3-8B-b968826d
+refuse_if_needed() {
+  for path in "$1" "$(readlink -f -- "$1")"; do
+    while [ "$path" != "${path%/*}" ]; do
+      if [ "$path" -ef /home/spark/models/Qwen--Qwen3-8B-b968826d ]; then result refused in-use; fi
+      path=${path%/*}
+    done
+  done
+}
+refuse_if_needed /data/models/Qwen--Qwen3-8B-b968826d/config.json
+refuse_if_needed '/srv/it'"'"'s here'
 if systemctl --user list-units --all --no-legend --plain --state=active,activating 'dgx-prepare-*.service' 2>/dev/null | grep -q .; then result refused prepare-active; fi
 if command -v docker >/dev/null 2>&1; then
   running=$(docker ps --no-trunc --format '{{.Names}} {{.Command}}') || result refused docker-unavailable

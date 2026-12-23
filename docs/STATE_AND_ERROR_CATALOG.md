@@ -340,8 +340,11 @@ Node-side removals report one reason when they refuse or fail: `symlink`,
 `outside-model-root`, `working-directory-mismatch`,
 `unreachable`, `script-failed`, `no-result`, `rm`, `image-rm` or `volume-rm`.
 `usage-unknown` means that no removal was tried, because the file of a recipe or
-profile, or the folder with it, became unreadable during the delete. These
-reasons appear in event messages only.
+profile, or the folder with it, became unreadable during the delete.
+`too-many-paths` means that the other profiles, recipes and deployments on the
+node name more files than one script can check. To remove the weights, retire a
+profile that you no longer need, create the recipe again and delete it with the
+option. These reasons appear in event messages only.
 
 ## Update codes
 

@@ -391,8 +391,9 @@ Otherwise the delete also removes, on each node:
   recipe's profiles and of the draft itself (a failed prepare may have
   downloaded part of it), unless another profile, another prepared or
   preparing recipe, or a deployment on that node references the same directory.
-  The node refuses while any prepare unit or download container runs, or while a
-  running container's command names the directory.
+  The node refuses while any prepare unit or download container runs, while a
+  running container's command names the directory, or while a path that one of
+  them needs leads into it through a symlink (`in-use`).
 - The pinned image `vllm/vllm-openai@sha256:<digest>`, unless another profile,
   prepared or preparing recipe or deployment on that node uses the same
   reference, or any container (running or stopped) was created from it.
