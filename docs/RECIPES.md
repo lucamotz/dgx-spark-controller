@@ -354,11 +354,16 @@ missing or cannot be listed: the delete would leave the profile and its recipe
 directories behind. Repair or remove the file, or restore the folder, then
 delete again.
 
+If the profile file is gone, the recipe directories are still on the nodes. The
+recipe then reports `node_files_left`, and only the journaled delete accepts it.
+As after a failed prepare, that delete needs every node with such a directory to
+be reachable, or no longer configured.
+
 The request is refused with `409 profile_in_use` while any deployment of one
-of the recipe's profiles is not `stopped`, or while a load, unload or
-recovery for one of them is queued or running. Unload first. The operation
-runs on the recipe worker, after any prepare that is already running, and
-never starts or stops a model. It holds the node leases of the affected nodes
+of the recipe's profiles is not `stopped`, even if the profile file is gone, or
+while a load, unload or recovery for one of them is queued or running. Unload
+first. The operation runs on the recipe worker, after any prepare that is already
+running, and never starts or stops a model. It holds the node leases of the affected nodes
 while it removes files, so a lifecycle operation cannot start a profile that
 is being deleted. Every removal step is idempotent; a failed or interrupted
 delete can simply be run again.

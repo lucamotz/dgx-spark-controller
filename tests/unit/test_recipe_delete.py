@@ -27,6 +27,7 @@ from controller.operations import (
     OperationState,
     utc_now,
 )
+from controller.persistence import OperationJournal
 from controller.projection import project_deployment
 from controller.recipes.generated import read_profiles
 from controller.recipes.nodeops import FakeRecipeNodeOps
@@ -280,6 +281,57 @@ class RecipeDeleteTests(RecipeServiceTestCase):
         self.assertEqual({}, self.ops.files)
         self.assertEqual([], list(self.profiles_dir.iterdir()))
 
+    def test_the_current_profile_is_checked_without_its_prepare_operation(self) -> None:
+        draft_id, profile_id = self._prepared()
+        (self.profiles_dir / f"{profile_id}.json").write_text("{")
+        self.journal = OperationJournal()
+        self.addCleanup(self.journal.close)
+        self.service = self._service()
+        with recipe_error(self, "invalid_recipe"):
+            self.service.delete_draft(draft_id)
+
+    def test_a_recipe_whose_profile_file_is_gone_still_has_node_files(self) -> None:
+        draft_id, profile_id = self._prepared()
+        self._save_deployment(profile_id, "ready")
+        (self.profiles_dir / f"{profile_id}.json").unlink()
+        self.assertTrue(self.service.get_draft(draft_id)["node_files_left"])
+        with recipe_error(self, "recipe_prepared"):
+            self.service.delete_draft(draft_id)
+        # Another recipe is not affected.
+        self.service.delete_draft(self._create()["draft_id"])
+        with recipe_error(self, "profile_in_use"):
+            self.service.submit_delete(draft_id, {}, idempotency_key="loaded")
+        self._save_deployment(profile_id, "stopped")
+        self.ops.refuse_removal["spark-b"] = "container-exists"
+        self._delete(draft_id, OperationState.FAILED)
+        self.assertEqual(["spark-b"], [node_id for node_id, _ in self.ops.files])
+        self.assertTrue(self.service.get_draft(draft_id)["node_files_left"])
+        self.ops.refuse_removal.clear()
+        self._delete(draft_id, OperationState.SUCCEEDED)
+        self.assertEqual({}, self.ops.files)
+
+    def test_node_files_that_a_delete_removed_are_not_left(self) -> None:
+        for file_is_gone in (False, True):
+            with self.subTest(file_is_gone=file_is_gone):
+                draft_id, first = self._prepared(node_ids=["spark-a"])
+                body = {"node_ids": ["spark-b"], "head_node_id": "spark-b"}
+                self.service.update_draft(draft_id, body)
+                operation = self.service.submit_prepare(draft_id, idempotency_key=first)
+                self.assertEqual(OperationState.SUCCEEDED, self._wait(operation.id))
+                if file_is_gone:
+                    (self.profiles_dir / f"{first}.json").unlink()
+                self.ops.refuse_removal["spark-b"] = "container-exists"
+                self._delete(draft_id, OperationState.FAILED)
+                draft = self.service.get_draft(draft_id)
+                (second,) = draft["generated_profile_ids"]
+                self.assertNotEqual(first, second)
+                self.assertFalse(draft["node_files_left"])
+                (self.profiles_dir / f"{second}.json").unlink()
+                self.assertTrue(self.service.get_draft(draft_id)["node_files_left"])
+                self.ops.refuse_removal.clear()
+                self._delete(draft_id, OperationState.SUCCEEDED)
+                self.assertEqual({}, self.ops.files)
+
     def test_queued_delete_checks_for_its_own_profiles_when_it_starts(self) -> None:
         draft_id, _profile_id = self._prepared()
         service = self._slow_service()
@@ -523,25 +575,29 @@ class RecipeDeleteTests(RecipeServiceTestCase):
         self.assertTrue((self.profiles_dir / f"{profile_id}.json").exists())
         self.assertEqual("prepared", self.service.get_draft(draft_id)["status"])
 
+    def _save_deployment(self, profile_id: str, observed_state: str) -> None:
+        self.journal.save_deployment(
+            DeploymentRecord(
+                id=f"dep-{profile_id}",
+                profile_id=profile_id,
+                expected_alias="qwen3-8b",
+                node_ids=("spark-a", "spark-b"),
+                desired_state="ready",
+                observed_state=observed_state,
+                spec={},
+                endpoint=None,
+                owning_operation_id=None,
+                created_at=utc_now(),
+                updated_at=utc_now(),
+            )
+        )
+
     def test_delete_is_refused_while_a_profile_is_in_use(self) -> None:
         draft_id, profile_id = self._prepared()
-        deployment = DeploymentRecord(
-            id=f"dep-{profile_id}",
-            profile_id=profile_id,
-            expected_alias="qwen3-8b",
-            node_ids=("spark-a", "spark-b"),
-            desired_state="ready",
-            observed_state="ready",
-            spec={},
-            endpoint=None,
-            owning_operation_id=None,
-            created_at=utc_now(),
-            updated_at=utc_now(),
-        )
-        self.journal.save_deployment(deployment)
+        self._save_deployment(profile_id, "ready")
         with recipe_error(self, "profile_in_use"):
             self.service.submit_delete(draft_id, {}, idempotency_key="delete-4")
-        self.journal.save_deployment(replace(deployment, observed_state="stopped"))
+        self._save_deployment(profile_id, "stopped")
         self.journal.create_or_get_operation(
             action=OperationAction.LOAD,
             idempotency_key="queued-load",

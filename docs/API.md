@@ -574,8 +574,9 @@ answers `409 recipe_busy`. Three fields are derived on every read:
 
 - `generated_profile_ids`: the generated profiles this draft produced and that
   still exist (one per successful prepare).
-- `node_files_left`: true when an earlier failed or cancelled prepare could
-  not remove its recipe directory; the journaled delete removes it.
+- `node_files_left`: true when an earlier prepare left its recipe directory on a
+  node: a failed or cancelled one could not remove it, or the profile file of a
+  successful one is gone. The journaled delete removes the directory.
 - `progress_by_node`: only while `preparing`, the latest per-node progress of
   its prepare, in the shape below.
 
@@ -610,8 +611,8 @@ file. A successful prepare removes such stale temporary files.
 
 `DELETE /api/v1/recipes/{id}` deletes a draft that has no generated profiles
 and changes nothing on the nodes. For a draft with generated profiles, or with
-`node_files_left` (an earlier prepare could not remove its recipe directory),
-it answers `409 recipe_prepared`. While one of the draft's own profiles cannot be
+`node_files_left` (an earlier prepare left its recipe directory on a node), it
+answers `409 recipe_prepared`. While one of the draft's own profiles cannot be
 read, this route and the next one answer `400 invalid_recipe`.
 
 `POST /api/v1/recipes/{id}/delete` accepts no body, `{}` or
