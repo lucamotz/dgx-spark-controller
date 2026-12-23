@@ -118,10 +118,14 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         self.onboard(self.host.setup)
         nodes = sorted(self.host.current_nodes())
         answers: list[Future] = []
+        health: list[dict] = []
 
         def load_nodes_under_requests(path: Path):
+            # Without an answer in time, the launcher takes the service for dead.
+            answer = clients.submit(self.request, "GET", "/api/health")
+            if wait([answer], timeout=2).done:
+                health.append(answer.result()[1])
             for route in (
-                ("GET", "/api/health"),
                 ("GET", "/api/v1/nodes"),
                 ("GET", "/api/v1/operations"),
                 ("POST", "/api/v1/reconcile"),
@@ -137,10 +141,11 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
             patch("controller.host.load_nodes", load_nodes_under_requests),
         ):
             self.host.request_reload()
-            health, listed, operations, reconcile, recipe_nodes = (
+            listed, operations, reconcile, recipe_nodes = (
                 answer.result(timeout=5) for answer in answers
             )
-        self.assertFalse(health[1]["setup_required"])
+        self.assertTrue(health, "/api/health did not answer during the reload")
+        self.assertFalse(health[0]["setup_required"])
         self.assertEqual(200, listed[0], listed)
         self.assertEqual(nodes, sorted(node["id"] for node in listed[1]["items"]))
         self.assertEqual(200, operations[0], operations)
@@ -175,15 +180,51 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         self.assertEqual((200, 2), (status, len(nodes["items"])))
         self.assertIsNone(self.host.status()["config_error"])
 
-    def test_requests_name_the_invalid_configuration_file(self) -> None:
+    def test_a_reload_whose_refresh_cannot_start_is_tried_again(self) -> None:
         self.onboard(self.host.setup)
+        with (
+            self.assertLogs("controller.host", "ERROR"),
+            patch(
+                "controller.host.threading.Thread",
+                side_effect=RuntimeError("can't start new thread"),
+            ),
+        ):
+            self.host.request_reload()
+        self.assertTrue(self.host.status()["reload_pending"])
+        self.assertIsNotNone(self.host.app)
+        status = self.host.status()
+        self.assertEqual(
+            (False, None), (status["reload_pending"], status["config_error"])
+        )
+
+    def test_requests_name_the_invalid_configuration_file_until_its_repair(
+        self,
+    ) -> None:
+        self.onboard(self.host.setup)
+        nodes = self.host.nodes_path.read_bytes()
         self.host.nodes_path.write_text("{")
-        self.host.request_reload()
+        with self.assertLogs("controller.host", "WARNING") as logs:
+            self.host.request_reload()
+            for _ in range(2):
+                status, body = self.request("GET", "/api/v1/nodes")
+        error = body["error"]
+        self.assertEqual((409, "setup_required"), (status, error["code"]))
+        self.assertTrue(error["retryable"])
+        self.assertIn("invalid JSON at line 1", error["message"])
+        self.assertIn("tries again", error["remediation"])
+        self.assertNotIn("redacted", error["remediation"])
+        self.assertTrue(self.host.status()["reload_pending"])
+        self.assertEqual(1, len(logs.records))
+
+        # An editor may remove the file for a moment while it saves.
+        self.host.nodes_path.unlink()
         status, body = self.request("GET", "/api/v1/nodes")
-        self.assertEqual((409, "setup_required"), (status, body["error"]["code"]))
-        self.assertIn("invalid JSON at line 1", body["error"]["message"])
-        self.assertIn("restart the controller", body["error"]["remediation"])
-        self.assertNotIn("redacted", body["error"]["remediation"])
+        self.assertIn("No nodes are configured", body["error"]["message"])
+
+        self.host.nodes_path.write_bytes(nodes)
+        status, listed = self.request("GET", "/api/v1/nodes")
+        self.assertEqual((200, 2), (status, len(listed["items"])))
+        self.assertFalse(self.host.status()["reload_pending"])
 
     def test_service_errors_map_to_a_status_and_the_stable_envelope(self) -> None:
         for method, path, body, expected in (

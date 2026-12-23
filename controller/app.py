@@ -175,9 +175,7 @@ class ControllerApplication:
         self.transport = transport
         self.telemetry = TelemetryCache(tuple(self.nodes), transport.sample_telemetry)
         self.orchestrator = OperationOrchestrator(journal, transport)
-        self.reconciler = Reconciler(
-            journal, transport, live_operations=live_operations
-        )
+        self.reconciler = Reconciler(journal, transport)
         self.update_engine = (
             ClusterUpdateEngine(
                 journal,

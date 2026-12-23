@@ -138,7 +138,8 @@ These routes also answer `409 setup_required` while no node is configured.
 ```
 
 `mode` is `live` or `fake`. `setup_required` is true while no valid
-`nodes.json` is loaded.
+`nodes.json` is loaded. The route also answers while the configuration is being
+loaded; requests that need the nodes wait for that.
 
 `GET /api/v1/bootstrap` returns `nodes`, `models`, `profiles`, `deployments`,
 `operations` (latest 50), `warnings`, `watchdog` (as `GET /api/v1/watchdog`),
@@ -157,9 +158,10 @@ collections are empty. `setup` is the host status:
 ```
 
 `reload_pending` is true while a configuration change waits for a lifecycle
-operation to finish, or for another try after an unexpected error.
-`config_error` holds `{"code", "message"}` when `nodes.json` or a profile file
-fails validation, or when the last reload failed (`internal_error`).
+operation to finish, or for another try after an error. `config_error` holds
+`{"code", "message"}` when `nodes.json` or a profile file cannot be read or fails
+validation, or when the last reload failed (`internal_error`). Every request
+tries again until the configuration loads.
 
 ## Read resources
 

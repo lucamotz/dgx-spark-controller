@@ -301,13 +301,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             )
 
     def _health(self) -> dict[str, Any]:
-        status = self.server.host.status()
+        host = self.server.host
         return {
             "status": "ok",
             "version": VERSION,
             "schema_version": SCHEMA_VERSION,
-            "mode": status["mode"],
-            "setup_required": status["setup_required"],
+            "mode": host.mode,
+            "setup_required": host.setup_required,
         }
 
     def _setup_bootstrap(self, host: ServiceHost) -> dict[str, Any]:
@@ -414,7 +414,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _setup_required(self) -> ApplicationError:
         """Say why there is no lifecycle application."""
         status = self.server.host.status()
-        problem, retrying = status["config_error"], status["reload_pending"]
+        problem = status["config_error"]
         if problem is None:
             message = "No nodes are configured yet."
             remediation = "Open Setup to discover and connect your DGX Spark nodes."
@@ -423,13 +423,16 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 f"The controller could not load its configuration: {problem['message']}"
             )
             remediation = (
-                "Retry the request. If it continues, inspect the local controller log."
-                if retrying
-                else "Open the controller to see which file it names. Correct it, "
-                "then save the nodes in Setup or restart the controller."
+                "If the controller page names a file, correct it. The controller "
+                "tries again with every request. If the error stays, inspect the "
+                "local controller log."
             )
         return ApplicationError(
-            "setup_required", message, remediation, status=409, retryable=retrying
+            "setup_required",
+            message,
+            remediation,
+            status=409,
+            retryable=problem is not None,
         )
 
     def _service_error(self, error: ControllerError) -> ApplicationError:

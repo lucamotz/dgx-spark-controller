@@ -5,7 +5,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 
 from controller.operations import (
@@ -44,13 +44,9 @@ class Reconciler:
         self,
         journal: OperationJournal,
         transport: NodeTransport,
-        *,
-        live_operations: Callable[[], Collection[str]] = frozenset,
     ) -> None:
         self.journal = journal
         self.transport = transport
-        # Operations still executing in this process are not interrupted.
-        self._live_operations = live_operations
 
     def reconcile(
         self, node_ids: Sequence[str], *, own_operation_id: str | None = None
@@ -61,14 +57,12 @@ class Reconciler:
         not an interrupted one.
         """
         deployments = self.journal.list_deployments()
-        live = set(self._live_operations())
         interrupted = [
             operation
             for operation in self.journal.list_operations(
                 states=[OperationState.RUNNING]
             )
-            if operation.id not in live
-            and operation.id != own_operation_id
+            if operation.id != own_operation_id
             and operation.action not in RECIPE_ACTIONS
         ]
         observations = {
