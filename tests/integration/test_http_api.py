@@ -281,6 +281,18 @@ class HTTPAPITests(HTTPTestCase):
         )
         self.assertEqual(200, status)
 
+    def test_api_refuses_an_unparsable_host_or_target(self) -> None:
+        for host in ("[", "[::1", "evil.example]"):
+            with self.subTest(host=host):
+                self.assert_refused(
+                    (403, "invalid_host_header"),
+                    self.request("GET", "/api/v1/nodes", headers={"Host": host}),
+                )
+        self.assert_refused(
+            (404, "route_not_found"),
+            self.request("GET", "http://[/api/v1/nodes", headers={"Host": "localhost"}),
+        )
+
 
 class UpdateRoutesTests(HTTPTestCase):
     def test_settings_are_validated_and_saved_privately(self) -> None:
