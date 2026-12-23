@@ -18,20 +18,18 @@ from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
-from controller.discovery import scanner
+from controller.discovery import probes, scanner
 from controller.discovery.mdns import MdnsService
 from controller.discovery.network import DiscoveryError
+from controller.discovery.probes import fetch_json, read_ssh_banner, tcp_connect
 from controller.discovery.scanner import (
     Candidate,
     classify,
     expand_targets,
-    fetch_json,
     model_ids,
-    read_ssh_banner,
     safe_text,
     sanitize_banner,
     scan,
-    tcp_connect,
 )
 
 UBUNTU_BANNER = "SSH-2.0-OpenSSH_9.6p1 Ubuntu-3ubuntu13.5"
@@ -608,7 +606,7 @@ class LoopbackProbeTests(unittest.TestCase):
 
     def test_fetch_json_failures(self) -> None:
         """Non-200, bad or deeply nested JSON, truncation and oversize give ``None``."""
-        oversized = b"x" * (scanner.HTTP_MAX_BODY_BYTES + 10)
+        oversized = b"x" * (probes.HTTP_MAX_BODY_BYTES + 10)
         responses = (
             b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 2\r\n\r\n{}",
             b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nnot",
