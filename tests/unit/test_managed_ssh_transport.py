@@ -520,18 +520,20 @@ class ManagedSSHTransportTests(unittest.TestCase):
         self.assertFalse(observed.stopped_for("anything", 0))
 
     def test_unreadable_foreign_port_never_frees_the_node(self) -> None:
-        output = (
-            _idle_observation(health=404, alias="")
-            + "\nFOREIGN_CONTAINERS= hand-started-vllm"
-            + f"\nFOREIGN_ENDPOINTS= \u00b2={_models_b64('glm-5.3-flash')}"
-        )
-        transport, _ = _unit_transport(StubExecutor(output))
+        for port in ("\u00b2", "9" * 5000):
+            with self.subTest(port=port[:3]):
+                output = (
+                    _idle_observation(health=404, alias="")
+                    + "\nFOREIGN_CONTAINERS= hand-started-vllm"
+                    + f"\nFOREIGN_ENDPOINTS= {port}={_models_b64('glm-5.3-flash')}"
+                )
+                transport, _ = _unit_transport(StubExecutor(output))
 
-        observed = transport.observe("spark-1")
+                observed = transport.observe("spark-1")
 
-        self.assertEqual(UnitState.RUNNING, observed.unit_state)
-        self.assertFalse(observed.stopped_for("anything", 0))
-        self.assertEqual({}, observed.facts["foreign_endpoints"])
+                self.assertEqual(UnitState.RUNNING, observed.unit_state)
+                self.assertFalse(observed.stopped_for("anything", 0))
+                self.assertEqual({}, observed.facts["foreign_endpoints"])
 
     def test_model_list_that_names_no_model_counts_as_an_empty_one(self) -> None:
         def observe(body: str):
