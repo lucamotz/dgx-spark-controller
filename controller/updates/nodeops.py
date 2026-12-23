@@ -25,6 +25,7 @@ from __future__ import annotations
 import base64
 import contextlib
 import hashlib
+import re
 import shlex
 import subprocess
 import time
@@ -34,6 +35,7 @@ from dataclasses import dataclass, field, replace
 from importlib import resources
 from typing import Protocol
 
+from controller.resources import readable_lines
 from controller.transport.script_output import parse_fields
 from controller.transport.ssh import SSHExecution, SSHExecutionError, SSHExecutor
 from controller.updates.node_reports import (
@@ -57,6 +59,16 @@ HELPER_STAGING_PATH = (
 )
 RELAY_REMOTE_PORT = 18877
 _SUDO_PASSWORD_MAX = 256
+# How sudo 1.9 refuses a password or a user, in the C locale.
+_SUDO_REFUSED_RE = re.compile(
+    r"incorrect password attempt|is not in the sudoers file"
+    r"|is not allowed to (?:run sudo|execute)|may not run sudo"
+)
+# What sudo adds after the reason when it rejects the account of a correct password.
+_SUDO_CONSEQUENCE_RE = re.compile(
+    r"sudo: (?:a password is required|no password was provided"
+    r"|unable to change expired password)"
+)
 
 
 def helper_bytes() -> bytes:
@@ -277,6 +289,7 @@ echo STAGED=1
 """
         try:
             staged = self._executor.run_script(node_id, stage, timeout_seconds=60)
+            _require_connection(node_id, staged)
             if "STAGED=1" not in staged.stdout:
                 raise UpdateNodeError(
                     "helper_stage_failed",
@@ -285,6 +298,8 @@ echo STAGED=1
             result = self._executor.run_argv(
                 node_id,
                 (
+                    "/usr/bin/env",
+                    "LC_ALL=C",
                     "/usr/bin/sudo",
                     "-S",
                     "-k",
@@ -307,7 +322,7 @@ echo STAGED=1
                     f"rm -f -- {shlex.quote(HELPER_STAGING_PATH)}\n",
                     timeout_seconds=30,
                 )
-        _require_installed(node_id, result, self._sha256)
+        _require_installed(node_id, result, self._sha256, password)
 
     def open_relay(self, node_ids: Sequence[str], relay: RelaySession) -> RelayTunnels:
         processes: list[subprocess.Popen[bytes]] = []
@@ -381,7 +396,7 @@ exec sudo -n "$helper" {shlex.quote(subcommand)}
 
 
 def _require_installed(
-    node_id: str, result: SSHExecution, expected_sha256: str
+    node_id: str, result: SSHExecution, expected_sha256: str, password: str
 ) -> None:
     fields = parse_fields(result.stdout)
     if result.ok and fields.get("INSTALLED") == "1":
@@ -398,18 +413,44 @@ def _require_installed(
             reported_error_code(fields, "helper_install_failed"),
             f"The update helper on {node_id} reported {fields['ERROR'][:40]!r}.",
         )
+    _require_connection(node_id, result)
+    if _SUDO_REFUSED_RE.search(result.stderr):
+        raise UpdateNodeError(
+            "sudo_authentication_failed",
+            f"sudo on {node_id} did not accept the password, or the node user "
+            "may not use sudo.",
+        )
+    reason = _failure_reason(result.stderr, password)
+    raise UpdateNodeError(
+        "helper_install_failed",
+        f"The update helper could not be installed on {node_id}: {reason}"
+        if reason
+        else f"The update helper could not be installed on {node_id}, and the node "
+        "gave no readable reason.",
+    )
+
+
+def _failure_reason(stderr: str, password: str) -> str:
+    """The line that names an error of sudo or of a command in the helper, or ""."""
+    lines = [line for line in stderr.split("\n") if line.strip()]
+    if lines and lines[-1].startswith("sudo: "):
+        lines = [
+            line
+            for line in lines
+            if line.startswith("sudo: ") and not _SUDO_CONSEQUENCE_RE.match(line)
+        ] or lines
+    # A node can echo its input, which is the password.
+    shown = [line.replace(password, "[redacted]") for line in lines[-1:]]
+    return "".join(readable_lines(shown))
+
+
+def _require_connection(node_id: str, result: SSHExecution) -> None:
     if result.returncode == 255:  # ssh's own status when the connection fails
         raise UpdateNodeError(
             "node_unreachable",
             f"The SSH connection to {node_id} failed during the installation. "
             "Check that the node is reachable, then install the helper again.",
         )
-    # sudo itself refused: a wrong password or a user without sudo rights.
-    raise UpdateNodeError(
-        "sudo_authentication_failed",
-        f"sudo on {node_id} did not accept the password, or the node user "
-        "may not use sudo.",
-    )
 
 
 @dataclass

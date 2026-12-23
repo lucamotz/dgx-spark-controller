@@ -346,7 +346,8 @@ was requested during a helper install) or `updates_unavailable`.
 `invalid_update_settings` appears only in `settings_error`, for a settings
 file that cannot be read. A helper install reports per node
 `sudo_authentication_failed` (wrong password, or the user may not use
-`sudo`), `helper_stage_failed`, `helper_install_failed`, `helper_mismatch`
+`sudo`), `helper_stage_failed`, `helper_install_failed` (another error of
+`sudo` or the helper, named in the message), `helper_mismatch`
 (the installed helper is not the packaged one), `node_unreachable`, or a code
 the helper reported: `invalid_sudo_user`, `unknown_user`, `update_running`,
 `source_missing` or `sudoers_invalid`.

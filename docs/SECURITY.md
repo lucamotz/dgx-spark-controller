@@ -251,13 +251,14 @@ fixed on the node:
   requires the controller to be deployable without manual node steps. The
   controller stages the helper in
   `~/.local/share/dgx-spark-controller/update-helper/` over BatchMode SSH,
-  checks its SHA-256, runs `/usr/bin/sudo -S -k -p "" -- /bin/bash <staged
-  copy> install` with the password on that SSH session's stdin, deletes the
-  staged copy, and verifies the SHA-256 the installed helper reports
-  (`helper_mismatch` otherwise). The password never appears in an argv. It
-  is held in memory for that one request and never written to disk, the
-  journal, logs or a response. It reaches `sudo` through the node account's
-  session, so whoever controls that account at install time can observe it.
+  checks its SHA-256, runs `/usr/bin/env LC_ALL=C /usr/bin/sudo -S -k -p "" --
+  /bin/bash <staged copy> install` with the password on that SSH session's
+  stdin, deletes the staged copy, and verifies the SHA-256 the installed
+  helper reports (`helper_mismatch` otherwise). The password never appears in
+  an argv. It is held in memory for that one request and never written to
+  disk, the journal, logs or a response. It reaches `sudo` through the node
+  account's session, so whoever controls that account at install time can
+  observe it.
   Removal is manual on the node:
   `sudo /usr/local/sbin/dgx-spark-controller-update uninstall` deletes the
   helper, the rule and `/var/lib/dgx-spark-controller-update/`.

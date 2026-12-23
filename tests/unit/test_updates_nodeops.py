@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 
 from harness import BashExecutor, install_stubs, raises_code
 
+from controller.resources import safe_text
 from controller.transport.ssh import (
     SSHExecution,
     SSHExecutionError,
@@ -50,6 +51,8 @@ SHA = helper_sha256()
 BOOT_ID = "6f0c1d2e-3a4b-4c5d-8e9f-001122334455"
 PASSWORD = "correct horse;$(id)"
 INSTALL_ARGV = (
+    "/usr/bin/env",
+    "LC_ALL=C",
     "/usr/bin/sudo",
     "-S",
     "-k",
@@ -382,13 +385,11 @@ class InstallHelperTests(unittest.TestCase):
 
     def test_failures_map_to_codes_and_still_remove_the_staged_copy(self) -> None:
         staged = SSHExecution(0, "STAGED=1\n", "")
-        refused = SSHExecution(1, "", "Sorry, try again.\n")
         helper_error = SSHExecution(1, "ERROR=invalid-sudo-user\n", "")
         other_helper = SSHExecution(0, f"INSTALLED=1\nSHA256={'0' * 64}\n", "")
         for code, results in (
             ("helper_stage_failed", [SSHExecution(1, "", "mktemp: failed\n")]),
             ("node_unreachable", [staged, SSHExecutionError("timed out")]),
-            ("sudo_authentication_failed", [staged, refused]),
             ("invalid_sudo_user", [staged, helper_error]),
             ("helper_mismatch", [staged, other_helper]),
         ):
@@ -397,16 +398,93 @@ class InstallHelperTests(unittest.TestCase):
                 SSHUpdateNodeOps(executor, {}).install_helper("spark-a", PASSWORD)
             self.assertEqual(("script", CLEANUP, None), executor.calls[-1])
 
-    def test_a_failed_connection_is_not_blamed_on_the_password(self) -> None:
-        unreachable = "ssh: connect to host 192.0.2.10 port 22: Connection refused\n"
-        executor = RecordingExecutor(
-            SSHExecution(0, "STAGED=1\n", ""), SSHExecution(255, "", unreachable)
-        )
+    def install_error(
+        self, *results: SSHExecution, password: str = PASSWORD
+    ) -> UpdateNodeError:
+        """The error of an install whose SSH calls return ``results``."""
         with self.assertRaises(UpdateNodeError) as caught:
-            SSHUpdateNodeOps(executor, {}).install_helper("spark-a", PASSWORD)
+            SSHUpdateNodeOps(RecordingExecutor(*results), {}).install_helper(
+                "spark-a", password
+            )
+        return caught.exception
 
-        self.assertEqual("node_unreachable", caught.exception.code)
-        self.assertIn("SSH connection to spark-a failed", caught.exception.message)
+    def sudo_error(self, output: str, password: str = PASSWORD) -> UpdateNodeError:
+        """The error of an install whose sudo call fails with ``output``."""
+        return self.install_error(
+            SSHExecution(0, "STAGED=1\n", ""),
+            SSHExecution(1, "", output),
+            password=password,
+        )
+
+    def test_a_failed_connection_is_not_blamed_on_the_password(self) -> None:
+        staged = SSHExecution(0, "STAGED=1\n", "")
+        lost = SSHExecution(255, "", "ssh: connect to host 192.0.2.10 port 22: ...\n")
+        for step, results in (("copy", [lost]), ("sudo", [staged, lost])):
+            with self.subTest(step):
+                error = self.install_error(*results)
+                self.assertEqual("node_unreachable", error.code)
+                self.assertIn("SSH connection to spark-a failed", error.message)
+
+    def test_sudo_refuses_a_password_or_a_user(self) -> None:
+        # What sudo 1.9.15 prints in the C locale.
+        for output in (
+            "Sorry, try again.\nsudo: no password was provided\n"
+            "sudo: 1 incorrect password attempt\n",
+            "sudo: 3 incorrect password attempts\n",
+            "spark is not in the sudoers file.\n"
+            "This incident has been reported to the administrator.\n",
+            "spark is not allowed to run sudo on spark-a.\n",
+            "Sorry, user spark may not run sudo on spark-a.\n",
+            "Sorry, user spark is not allowed to execute '/bin/bash x install' "
+            "as root on spark-a.\n",
+        ):
+            with self.subTest(output):
+                error = self.sudo_error(output)
+                self.assertEqual("sudo_authentication_failed", error.code)
+
+    def test_a_failure_after_sudo_names_its_own_reason(self) -> None:
+        error = self.sudo_error(
+            "We trust you have received the usual lecture.\n"
+            "cp: error writing '/usr/local/sbin/.x': No space left on device\n"
+        )
+        self.assertEqual("helper_install_failed", error.code)
+        self.assertIn("No space left on device", error.message)
+        self.assertEqual(error.message, safe_text(error.message))
+
+    def test_a_rejected_account_is_named_instead_of_the_password(self) -> None:
+        unresolved = "sudo: unable to resolve host spark-a: Name or service not known\n"
+        expired = (
+            "Account or password is expired, reset your password and try again",
+            "Current password: \nsudo: no password was provided\n"
+            "sudo: unable to change expired password: "
+            "Authentication token manipulation error\n",
+        )
+        for reason, details in (
+            ("account validation failure, is your account locked?", ""),
+            ("PAM account management error: Permission denied", ""),
+            ("PAM authentication error: Critical error - immediate abort", ""),
+            expired,
+        ):
+            with self.subTest(reason):
+                error = self.sudo_error(
+                    f"{unresolved}sudo: {reason}\n{details}"
+                    "sudo: a password is required\n"
+                )
+                self.assertEqual("helper_install_failed", error.code)
+                self.assertTrue(error.message.endswith(f": sudo: {reason}"))
+
+    def test_an_echoed_password_is_not_shown(self) -> None:
+        error = self.sudo_error("zsh:1: command not found: hunter2\n", "hunter2")
+        self.assertNotIn("hunter2", error.message)
+        self.assertIn("command not found", error.message)
+
+    def test_a_failure_without_a_readable_reason_does_not_guess(self) -> None:
+        for output in ("", "bash: line 1: x; password=abc123\n"):
+            with self.subTest(output):
+                error = self.sudo_error(output)
+                self.assertEqual("helper_install_failed", error.code)
+                self.assertIn("no readable reason", error.message)
+                self.assertNotIn("password", error.message)
 
     def test_rejects_an_unusable_password_before_any_ssh(self) -> None:
         executor = RecordingExecutor()
