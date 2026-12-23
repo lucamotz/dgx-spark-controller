@@ -483,7 +483,11 @@ class RecipeService:
 
     def _settle_busy_drafts(self) -> None:
         """Release drafts whose preparing or deleting operation already ended."""
-        for draft in self.store.list():
+        try:
+            drafts = self.store.list()
+        except RecipeError:
+            return  # The controller must start. The Recipes page shows the error.
+        for draft in drafts:
             if draft.status not in BUSY_STATES:
                 continue
             last = (

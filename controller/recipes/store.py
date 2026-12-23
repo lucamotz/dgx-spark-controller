@@ -74,11 +74,23 @@ class RecipeStore:
         ]
 
     def list(self) -> list[RecipeDraft]:
+        """Every readable draft, the last saved first."""
         drafts: list[RecipeDraft] = []
         with self._mutex:
-            if not self.directory.is_dir():
+            try:
+                paths = list_json_files(self.directory)
+            except FileNotFoundError:
                 return []
-            for path in sorted(self.directory.glob("r-*.json")):
+            except OSError as error:
+                raise RecipeError(
+                    "invalid_recipe",
+                    f"The recipe folder cannot be read: {error.strerror}.",
+                    "Restore the access to the folder recipes in the controller's "
+                    "data directory.",
+                ) from error
+            for path in paths:
+                if not path.name.startswith("r-"):
+                    continue
                 try:
                     drafts.append(self.get(path.stem))
                 except RecipeError as error:

@@ -62,6 +62,7 @@ const builder = {
   releasesError: "",
   localImages: [],
   recipes: [],
+  recipesError: "",
   busy: new Set(),
   purge: new Set(),
 };
@@ -88,7 +89,9 @@ export function mountRecipes(element, context) {
 export async function refreshRecipes() {
   try {
     builder.recipes = (await apiFetch("/recipes")).items;
+    builder.recipesError = "";
   } catch (error) {
+    builder.recipesError = errorText(error);
     ctx.toast(error.message, "danger");
   }
   if (!builder.releases.length && !builder.releasesError) loadReleases();
@@ -522,6 +525,6 @@ function render() {
     </section>
     <section class="content-section">
       <div class="section-heading"><div><h2>Recipes</h2></div><span class="section-meta">${recipes.length}</span></div>
-      <div class="model-grid">${recipes.map(renderRecipe).join("") || emptyState("No recipes yet", "Inspect a model link to create the first one.")}</div>
+      <div class="model-grid">${recipes.map(renderRecipe).join("") || (builder.recipesError ? emptyState("", builder.recipesError) : emptyState("No recipes yet", "Inspect a model link to create the first one."))}</div>
     </section>`);
 }

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import os
 import unittest
 from unittest.mock import patch
 
@@ -56,6 +57,17 @@ class RecipeServiceTests(RecipeServiceTestCase):
         # The recipe form starts from these and sends them back unchanged.
         suggested = self.service.inspect_model(QWEN_LINK)["suggested"]["settings"]
         self.assertEqual(self._create()["settings"], suggested)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every folder")
+    def test_a_folder_that_cannot_be_listed_is_not_an_empty_list(self) -> None:
+        folder = self.root / "recipes"
+        folder.mkdir(mode=0o300)
+        self.addCleanup(folder.chmod, 0o700)
+
+        self.service.recover_interrupted()  # The controller must still start.
+        with recipe_error(self, "invalid_recipe") as refused:
+            self.service.list_drafts()
+        self.assertIn("folder cannot be read", refused.exception.message)
 
     def test_reused_idempotency_key_is_a_conflict_not_a_crash(self) -> None:
         draft = self._create()

@@ -247,6 +247,16 @@ test("a form that stays open after a failed inspection is saved for its own mode
   assert.equal(root.querySelector("#recipe-link").value, "org/other");
 });
 
+test("a recipe list that cannot be read is not shown as empty", async () => {
+  const { root } = await openRecipes({ "GET /recipes": { items: [] } });
+  assert.match(root.textContent, /No recipes yet/);
+
+  answerWith({ "GET /recipes": new Error("The recipe folder cannot be read.") });
+  await refreshRecipes();
+  assert.match(root.textContent, /The recipe folder cannot be read\./);
+  assert.doesNotMatch(root.textContent, /No recipes yet/);
+});
+
 test("a prepared recipe can be loaded once the first snapshot is there", async () => {
   const { state, act } = await openRecipes({ "GET /recipes": { items: [{ ...recipe, status: "prepared", profile_id: "r-1" }] } });
   assert.equal(act("load").disabled, false);
