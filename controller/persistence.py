@@ -265,6 +265,32 @@ class OperationJournal:
             )
             return claimed, True
 
+    def cancel_queued(
+        self, operation_id: str, *, code: str, message: str
+    ) -> OperationRecord:
+        """Cancel an operation that no worker has claimed; return any other unchanged.
+
+        One transaction, like ``claim_operation``: exactly one of the two wins.
+        """
+        with self._write() as connection:
+            current = self._require_operation(connection, operation_id)
+            if current.state is not OperationState.QUEUED:
+                return current
+            result = {"cancelled": True}
+            connection.execute(
+                "UPDATE operations SET result_json = ? WHERE id = ?",
+                (_json(result), operation_id),
+            )
+            return self._transition(
+                connection,
+                current,
+                phase=OperationPhase.COMPLETE,
+                state=OperationState.CANCELLED,
+                code=code,
+                message=message,
+                details=result,
+            )
+
     def list_operations(
         self, states: Sequence[OperationState] | None = None
     ) -> list[OperationRecord]:
