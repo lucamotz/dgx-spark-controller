@@ -1,14 +1,24 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { nodesObservedAfter, normalizeNode, normalizeOperation, operationFromPayload } from "../../controller/webui/ui-core.js";
 import { operationText, renderOperations } from "../../controller/webui/ui-operations.js";
 import { fakeRoot, nodeResource, operationResource } from "./helpers.mjs";
 
-function renderDetail(raw) {
+function renderPage(raw) {
   const operation = normalizeOperation(raw);
   const elements = { list: fakeRoot(), detail: fakeRoot(), count: fakeRoot() };
   renderOperations(elements, { operations: [operation], selectedOperationId: operation.id }, { query: "" });
-  return elements.detail.innerHTML;
+  return { list: elements.list.innerHTML, detail: elements.detail.innerHTML };
+}
+
+const renderDetail = (raw) => renderPage(raw).detail;
+
+// The actions the service can journal: the members of its OperationAction enum.
+function journaledActions() {
+  const source = readFileSync(new URL("../../controller/operations.py", import.meta.url), "utf8");
+  const [, members] = source.match(/^class OperationAction\(.*\):\n((?: {4}.*\n|\n)+)/m);
+  return [...members.matchAll(/^ {4}[A-Z_]+ = "([^"]+)"$/gm)].map(([, action]) => action);
 }
 
 // [label, "done" | "current" | ""] for each step of the detail's phase list.
@@ -24,6 +34,18 @@ test("operation rows name the profile a load starts and the deployment an unload
   assert.equal(operationText(load), "Profile g-qwen3-8b-00aa11");
   assert.equal(operationText({ ...load, action: "unload" }), "Deployment dep-g-qwen3-8b-00aa11");
   assert.equal(operationText({ ...load, action: "reconcile", nodeIds: ["spark-a", "spark-b"] }), "2 nodes");
+});
+
+test("every action the service can journal has a label, a mark and phases", () => {
+  const actions = journaledActions();
+  assert.ok(actions.includes("load") && actions.includes("quality-report"));
+  for (const action of actions) {
+    const { list, detail } = renderPage(operationResource({ action }));
+    assert.match(list, /aria-hidden="true">[^<]+<\/span>/, action);
+    assert.match(list, /<strong class="operation-row-title">[^<]+<\/strong>/, action);
+    assert.match(detail, /<p class="eyebrow">[^<]+<\/p>/, action);
+    assert.notDeepEqual(phaseSteps(detail), [], action);
+  }
 });
 
 test("a finished operation's run time ends when it finished", () => {
