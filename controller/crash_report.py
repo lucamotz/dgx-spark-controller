@@ -581,9 +581,9 @@ def _refusal_for_evidence(case: _Case, profile: ModelProfile) -> OperationError 
     if foreign:
         return OperationError(
             "deployment_unrecognized",
-            f"{deployment_id} {case.symptom}, but {', '.join(foreign)} run a "
-            "workload the controller cannot prove is this deployment's, so "
-            "the watchdog stops nothing.",
+            f"{deployment_id} {case.symptom}, but {', '.join(foreign)} "
+            f"{'runs' if len(foreign) == 1 else 'run'} a workload the controller "
+            "cannot prove is this deployment's, so the watchdog stops nothing.",
             "Stop that workload with the tool that started it, then recover "
             "baseline for the profile and load it again.",
         )
