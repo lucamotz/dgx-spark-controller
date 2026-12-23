@@ -225,6 +225,18 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertTrue(self.serving())
         self.assertReadable(operation)
 
+    def test_a_node_without_an_observation_is_named_with_the_reason(self) -> None:
+        self.transport.node("node-b").reachable = False
+
+        operation = self.update()
+
+        self.assertEqual("node_unreachable", operation.error_code)
+        self.assertEqual(
+            "The state of node-b could not be read: simulated SSH loss.",
+            operation.error_message,
+        )
+        self.assertReadable(operation)
+
     def test_a_failed_check_gets_advice_that_fits_its_cause(self) -> None:
         for code, advice in (
             ("node_unreachable", "the connection to the node and the update source"),

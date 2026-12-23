@@ -28,6 +28,7 @@ from controller.transport.script_output import (
     decode_b64,
     parse_fields,
     parse_int,
+    require_tool_answers,
     required_flag,
     required_int,
     required_text,
@@ -36,6 +37,51 @@ from controller.transport.vllm_identity import (
     command_has_exact_tokens,
     container_environment,
     environment_identity,
+)
+
+# One docker or systemd call of a probe. Two slow docker calls still fit the 15
+# seconds of its SSH session, and a tool that hangs is named instead of using
+# them up.
+TOOL_TIMEOUT_SECONDS = 6
+
+# ask_docker FORMAT PS_ARGUMENT... describes the listed containers in $answer.
+# Status 1 means that docker did not answer, 2 that it refused at once: there is
+# no daemon, or this user may not use it. A container that ends between the two
+# calls fails the second one, so the query runs again. A timeout (124) does not.
+_ASK_DOCKER = f"""ask_docker() {{
+  answer=
+  format=$1
+  shift
+  command -v docker >/dev/null 2>&1 || return 0
+  for attempt in 1 2; do
+    ids=$(timeout {TOOL_TIMEOUT_SECONDS} docker ps --quiet "$@" 2>/dev/null)
+    case $? in 0) ;; 1) return 2 ;; *) return 1 ;; esac
+    [ -n "$ids" ] || return 0
+    answer=$(timeout {TOOL_TIMEOUT_SECONDS} docker inspect --format "$format" $ids \\
+      2>/dev/null) && return 0
+    [ $? = 1 ] || return 1
+  done
+  return 1
+}}"""
+# One line per container, to find those with a GPU.
+_GPU_FORMAT = "|".join(
+    [
+        "{{.Name}}",
+        "{{json .HostConfig.DeviceRequests}}",
+        "{{json .HostConfig.Devices}}",
+    ]
+)
+# One value per line, in the order in which `detail` reads them.
+_DETAILS_FORMAT = "\n".join(
+    [
+        "{{.State.Running}}",
+        "{{.State.Status}}",
+        "{{.State.ExitCode}}",
+        "{{.Config.Image}}",
+        "{{.Image}}",
+        "{{json .Config.Cmd}}",
+        "{{json .Config.Env}}",
+    ]
 )
 
 
@@ -53,16 +99,20 @@ def unit_observe_script(
     )
     probe_low, probe_high = node.probe_port_range or (0, 0)
     return f"""set -u
-unit=$(systemctl --user list-units 'dgx-model-*' --type=service --all \\
-  --no-legend --plain 2>/dev/null | awk '$3 != "inactive" {{print $1; exit}}')
+export LC_ALL=C
+no_answer=
+units=$(timeout {TOOL_TIMEOUT_SECONDS} systemctl --user list-units 'dgx-model-*' \\
+  --type=service --all --no-legend --plain 2>/dev/null) || no_answer=systemd
+unit=$(printf '%s\\n' "$units" | awk '$3 != "inactive" {{print $1; exit}}')
 active=inactive
 sub=dead
 pid=0
 if [ -n "$unit" ]; then
-  active=$(systemctl --user show "$unit" -p ActiveState --value 2>/dev/null \\
-    || printf inactive)
-  sub=$(systemctl --user show "$unit" -p SubState --value 2>/dev/null || printf dead)
-  pid=$(systemctl --user show "$unit" -p MainPID --value 2>/dev/null || printf 0)
+  state=$(timeout {TOOL_TIMEOUT_SECONDS} systemctl --user show "$unit" \\
+    -p ActiveState -p SubState -p MainPID 2>/dev/null) || no_answer=systemd
+  active=$(printf '%s\\n' "$state" | sed -n 's/^ActiveState=//p')
+  sub=$(printf '%s\\n' "$state" | sed -n 's/^SubState=//p')
+  pid=$(printf '%s\\n' "$state" | sed -n 's/^MainPID=//p')
 fi
 legacy_pid=0
 if [ "$pid" = 0 ]; then
@@ -84,25 +134,27 @@ models_b64=$(printf '%s' "$models" | base64 -w0)
 # Foreign GPU workloads: containers with GPU access that no configured recipe
 # owns, and host GPU processes outside any container when no unit is observed.
 known_containers={shlex.quote(known_containers)}
-gpu_format='{{{{.Name}}}}|{{{{json .HostConfig.DeviceRequests}}}}'
-gpu_format="$gpu_format|{{{{json .HostConfig.Devices}}}}"
-foreign_containers=
-for cid in $(docker ps -q 2>/dev/null | head -32); do
-  info=$(docker inspect --format "$gpu_format" "$cid" 2>/dev/null) || continue
-  cname=${{info%%|*}}
-  cname=${{cname#/}}
-  case " $known_containers " in *" $cname "*) continue ;; esac
-  case "$info" in
-    *'"gpu"'*|*nvidia.com/gpu*|*/dev/nvidia*)
-      foreign_containers="$foreign_containers $cname" ;;
-  esac
-done
+{_ASK_DOCKER}
+docker_status=0
+ask_docker {shlex.quote(_GPU_FORMAT)} || docker_status=$?
+# A node without a vLLM profile can run llama.cpp although docker refuses.
+case "$docker_status$known_containers" in
+  0*|2) ;;
+  *) no_answer="$no_answer docker" ;;
+esac
+foreign_containers=$(printf '%s\\n' "$answer" | awk -v known=" $known_containers " '
+  /"gpu"|nvidia\\.com\\/gpu|\\/dev\\/nvidia/ {{
+    name = $0; sub(/\\|.*/, "", name); sub(/^\\//, "", name)
+    if (!index(known, " " name " ")) printf " %s", name
+  }}')
 host_gpu=
 if [ "$observed_pid" = 0 ] && command -v nvidia-smi >/dev/null 2>&1; then
   for gpid in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader \\
       2>/dev/null | head -16); do
     case "$gpid" in ''|*[!0-9]*) continue ;; esac
-    if grep -qsE 'docker|containerd|libpod' "/proc/$gpid/cgroup"; then continue; fi
+    # A container was judged above, unless docker refused to describe it.
+    if [ "$docker_status" = 0 ] \\
+      && grep -qsE 'docker|containerd|libpod' "/proc/$gpid/cgroup"; then continue; fi
     comm=$(tr -cd 'A-Za-z0-9._:-' < "/proc/$gpid/comm" 2>/dev/null || true)
     host_gpu="$host_gpu ${{comm:-process}}:$gpid"
   done
@@ -134,7 +186,7 @@ printf '%s\\n' \\
   "SWAP_TOTAL=$swap_total" "SWAP_FREE=$swap_free" \\
   "FOREIGN_CONTAINERS=$foreign_containers" "HOST_GPU_PROCESSES=$host_gpu" \\
   "FOREIGN_ENDPOINTS=$foreign_endpoints" \\
-  "UPTIME_SECONDS=$(cut -d. -f1 /proc/uptime)"
+  "UPTIME_SECONDS=$(cut -d. -f1 /proc/uptime)" "NO_ANSWER=$no_answer"
 """
 
 
@@ -146,6 +198,7 @@ def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation
 
     """
     fields = parse_fields(output)
+    require_tool_answers(fields)
     unit = required_text(fields, "UNIT", may_be_empty=True)
     deployment_id = _deployment_from_unit(unit)
     pid = required_int(fields, "PID")
@@ -279,6 +332,7 @@ def cluster_observe_script(
     health_url = f"http://127.0.0.1:{recipe.endpoint_port}{recipe.health_path}"
     models_url = f"http://127.0.0.1:{recipe.endpoint_port}{recipe.models_path}"
     return f"""set -u
+export LC_ALL=C
 container={shlex.quote(recipe.container_name)}
 marker_root={MARKER_ROOT}
 owner=$(cat "$marker_root/{recipe.marker_name}" 2>/dev/null || true)
@@ -286,37 +340,28 @@ if [ ! -e "$marker_root/{recipe.marker_name}" ]; then
   legacy_root={LEGACY_MARKER_ROOT}
   owner=$(cat "$legacy_root/{recipe.marker_name}" 2>/dev/null || true)
 fi
+no_answer=
 launcher_active=inactive
 launcher_sub=dead
 launcher_result=
 if [ {"1" if reads_launcher else "0"} = 1 ]; then
-  launcher_active=$(systemctl --user show {shlex.quote(recipe.launcher_unit_name)} \
-    -p ActiveState --value 2>/dev/null || printf inactive)
-  launcher_sub=$(systemctl --user show {shlex.quote(recipe.launcher_unit_name)} \
-    -p SubState --value 2>/dev/null || printf dead)
-  launcher_result=$(systemctl --user show {shlex.quote(recipe.launcher_unit_name)} \
-    -p Result --value 2>/dev/null || true)
+  launcher=$(timeout {TOOL_TIMEOUT_SECONDS} systemctl --user show \\
+    {shlex.quote(recipe.launcher_unit_name)} \\
+    -p ActiveState -p SubState -p Result 2>/dev/null) || no_answer=systemd
+  launcher_active=$(printf '%s\\n' "$launcher" | sed -n 's/^ActiveState=//p')
+  launcher_sub=$(printf '%s\\n' "$launcher" | sed -n 's/^SubState=//p')
+  launcher_result=$(printf '%s\\n' "$launcher" | sed -n 's/^Result=//p')
 fi
-if ! docker inspect "$container" >/dev/null 2>&1; then
-  printf '%s\n' 'CONTAINER_PRESENT=0' "OWNER=$owner" \
-    "LAUNCHER_ACTIVE=$launcher_active" "LAUNCHER_SUB=$launcher_sub" \
-    "LAUNCHER_RESULT=$launcher_result"
+{_ASK_DOCKER}
+ask_docker {shlex.quote(_DETAILS_FORMAT)} --all \\
+  --filter "name=^/$container\\$" || no_answer="$no_answer docker"
+detail() {{ printf '%s\\n' "$answer" | sed -n "$1p"; }}
+if [ -z "$answer" ]; then
+  printf '%s\\n' 'CONTAINER_PRESENT=0' "OWNER=$owner" \\
+    "LAUNCHER_ACTIVE=$launcher_active" "LAUNCHER_SUB=$launcher_sub" \\
+    "LAUNCHER_RESULT=$launcher_result" "NO_ANSWER=$no_answer"
   exit 0
 fi
-running=$(docker inspect -f '{{{{.State.Running}}}}' "$container" 2>/dev/null \
-  || printf false)
-container_status=$(docker inspect -f '{{{{.State.Status}}}}' "$container" \
-  2>/dev/null || true)
-container_exit_code=$(docker inspect -f '{{{{.State.ExitCode}}}}' "$container" \
-  2>/dev/null || true)
-echo "CONTAINER_STATUS=$container_status"
-echo "CONTAINER_EXIT_CODE=$container_exit_code"
-image=$(docker inspect -f '{{{{.Config.Image}}}}' "$container" 2>/dev/null || true)
-image_id=$(docker inspect -f '{{{{.Image}}}}' "$container" 2>/dev/null || true)
-cmd=$(docker inspect -f '{{{{json .Config.Cmd}}}}' "$container" 2>/dev/null \
-  | base64 -w0 || true)
-container_env=$(docker inspect -f '{{{{json .Config.Env}}}}' "$container" \
-  2>/dev/null | base64 -w0 || true)
 health=000
 models=
 if [ {"1" if is_head else "0"} = 1 ]; then
@@ -324,11 +369,13 @@ if [ {"1" if is_head else "0"} = 1 ]; then
     {shlex.quote(health_url)} 2>/dev/null || true)
   models=$(curl -fsS --max-time 3 {shlex.quote(models_url)} 2>/dev/null || true)
 fi
-printf '%s\n' 'CONTAINER_PRESENT=1' "RUNNING=$running" "IMAGE=$image" \
-  "IMAGE_ID=$image_id" "CMD_B64=$cmd" "OWNER=$owner" "HEALTH_CODE=$health" \
-  "ENV_B64=$container_env" \
-  "LAUNCHER_ACTIVE=$launcher_active" "LAUNCHER_SUB=$launcher_sub" \
-  "LAUNCHER_RESULT=$launcher_result" \
+printf '%s\\n' 'CONTAINER_PRESENT=1' "RUNNING=$(detail 1)" \\
+  "CONTAINER_STATUS=$(detail 2)" "CONTAINER_EXIT_CODE=$(detail 3)" \\
+  "IMAGE=$(detail 4)" "IMAGE_ID=$(detail 5)" \\
+  "CMD_B64=$(detail 6 | base64 -w0)" "ENV_B64=$(detail 7 | base64 -w0)" \\
+  "OWNER=$owner" "HEALTH_CODE=$health" "NO_ANSWER=$no_answer" \\
+  "LAUNCHER_ACTIVE=$launcher_active" "LAUNCHER_SUB=$launcher_sub" \\
+  "LAUNCHER_RESULT=$launcher_result" \\
   "MODELS_B64=$(printf '%s' \"$models\" | base64 -w0)" \
   "MEM_AVAILABLE=$(awk '/^MemAvailable:/ {{print $2 * 1024}}' /proc/meminfo)" \
   "SWAP_USED=$(awk '/^SwapTotal:/ {{total=$2}} \
@@ -351,6 +398,7 @@ def parse_cluster_observation(
 
     """
     fields = parse_fields(output)
+    require_tool_answers(fields)
     launcher = _launcher_state(fields) if reads_launcher else UnitState.UNKNOWN
     owned = required_text(fields, "OWNER", may_be_empty=True) == recipe.deployment_id
     if not required_flag(fields, "CONTAINER_PRESENT"):

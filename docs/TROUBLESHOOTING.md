@@ -62,7 +62,10 @@ Set `DGX_CONTROLLER_HOME` to that absolute path and start the launcher again.
 
 ### Identify warnings
 
-- **Docker is not usable by this user.** Add the user to the `docker` group,
+- **Docker is not usable by this user.** Until it is, a node that a vLLM
+  profile uses stays `offline`, because the controller cannot see its
+  containers. The same holds while the Docker daemon is stopped. A node that
+  only runs llama.cpp works in both cases. Add the user to the `docker` group,
   then start a new login session:
 
     ```bash
@@ -162,6 +165,7 @@ systemctl --user stop dgx-prepare-<prepare-id>.service   # stop a leftover unit
 | Code | Likely cause | Safe checks | Recovery |
 | --- | --- | --- | --- |
 | `preflight_failed` (failed checks such as `script_hash`, `image_digest`, `manifest_hash`) | a pinned script, image or model file changed or is missing | compare the hash and files named in the events | restore the exact bytes, or prepare the recipe again |
+| `preflight_failed` (failed check `port_free`) | a server that the controller did not start listens on the port of the vLLM profile | `ss -ltnp 'sport = :<port>'` on the head node | stop that server yourself, or give the profile another port, then load again |
 | `cluster_start_failed`, `cluster_launcher_failed`, `cluster_container_exited` | a rank failed to start or exited | the operation's per-node logs (the rank container's log while it exists) and `journalctl --user -u dgx-cluster-<deployment-id>.service` on each node | fix the cause; rollback already removed the new ranks |
 | `readiness_timeout` | still loading, crashed, or too slow | the per-node operation logs | raise `startup_timeout_s`, lower `max_model_len` or `gpu_memory_utilization`, or try eager mode, then prepare again |
 | `readiness_timeout` with the endpoint healthy | another process serves the port under another alias | `curl http://<node>:<port>/v1/models` | stop that workload yourself; the controller will not |

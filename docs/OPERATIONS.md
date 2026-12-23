@@ -489,6 +489,11 @@ sequenceDiagram
    controller. A kernel log that cannot be read, like an unreachable node,
    is no evidence. While the watchdog is paused or busy, the fault waits
    for its next probe.
+
+   When Docker or the user's systemd does not answer on a node, the node is
+   `offline`, also while its model serves, and the watchdog stays silent until
+   they answer again. If Docker took the model down with it, only the node's
+   state shows that until then.
 2. **Report.** A `crash-report` operation (requester `watchdog`) takes the
    deployment's cluster and node leases, observes every rank again and reads
    each rank's kernel log the same way, from the start of the operation the

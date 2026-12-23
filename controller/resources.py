@@ -142,6 +142,11 @@ def safe_text(
     return text[:1_000]
 
 
+def unread_node_message(node_id: str, reason: str) -> str:
+    """Say why a node could not be read; redaction never hides the node's name."""
+    return f"The state of {node_id} could not be read: {safe_text(reason).rstrip('.')}."
+
+
 def _redacted_path(match: re.Match[str]) -> str:
     """Hide a path; text such as ``/ 2`` or ``//`` has no letter and stays.
 

@@ -32,6 +32,7 @@ NO_UNIT = "\n".join(
         "MEM_AVAILABLE=120000000000",
         "FOREIGN_CONTAINERS=",
         "HOST_GPU_PROCESSES=",
+        "NO_ANSWER=",
     ]
 )
 NO_CONTAINER = "\n".join(
@@ -41,6 +42,7 @@ NO_CONTAINER = "\n".join(
         "LAUNCHER_ACTIVE=inactive",
         "LAUNCHER_SUB=dead",
         "LAUNCHER_RESULT=",
+        "NO_ANSWER=",
     ]
 )
 

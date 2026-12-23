@@ -42,7 +42,12 @@ from controller.orchestrator import (
     PreflightFailed,
 )
 from controller.persistence import OperationJournal
-from controller.resources import readable_lines, redacted_traceback, safe_text
+from controller.resources import (
+    readable_lines,
+    redacted_traceback,
+    safe_text,
+    unread_node_message,
+)
 from controller.transport.base import NodeObservation, NodeTransport
 from controller.updates.node_reports import (
     NodeFacts,
@@ -255,8 +260,7 @@ class ClusterUpdateEngine:
             node_id: self.node_ops.facts(node_id) for node_id in update.node_ids
         }
         unreadable = [
-            f"The state of {node_id} could not be read: "
-            f"{safe_text(facts.message).rstrip('.')}."
+            unread_node_message(node_id, facts.message)
             for node_id, facts in update.before.items()
             if not facts.reachable
         ]
@@ -322,8 +326,9 @@ class ClusterUpdateEngine:
             if not observation.reachable:
                 raise OperationError(
                     "node_unreachable",
-                    f"Node {node_id} is unreachable.",
-                    "Restore connectivity before updating the cluster.",
+                    unread_node_message(node_id, observation.message),
+                    "Restore what the message names, such as the connection, before "
+                    "updating the cluster.",
                 )
             observations[node_id] = observation
         records: dict[str, DeploymentRecord] = {}

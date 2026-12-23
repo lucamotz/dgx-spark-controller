@@ -45,6 +45,8 @@ _SWAP_USED_REPORT = (
 )
 
 Observe = Callable[[str], NodeObservation]
+# The URL root of a deployment, by node and deployment ID.
+EndpointRoot = Callable[[str, str], str]
 _Checks = list[tuple[str, str]]
 
 
@@ -64,6 +66,7 @@ def unit_preflight(
         node_id,
         [
             "set +e",
+            "export LC_ALL=C",
             f"runtime_version=$({executable} --version 2>&1 | head -3)",
             *_check_lines(checks),
             "printf '%s\\n' "
@@ -117,21 +120,26 @@ def unit_preflight(
 def cluster_preflight(
     executor: SSHExecutor,
     observe: Observe,
+    endpoint_root: EndpointRoot,
     node_id: str,
     spec: DeploymentSpec,
     assignment: NodeAssignment,
     recipe: ClusterScriptRecipe,
 ) -> tuple[PreflightCheck, ...]:
-    """Check a cluster rank's recipe revision, image pin and model files."""
+    """Check a cluster rank's recipe revision, image pin, model files and port."""
     artifact = required_mapping(spec.profile, "artifact")
     safety = required_mapping(spec.profile, "safety")
     checks = _cluster_checks(recipe, assignment, artifact)
+    port = recipe.endpoint_port if assignment.role == "head" else None
+    port_is_free = f"test -z \"$(ss -ltnH 'sport = :{port}' 2>/dev/null)\""
     fields = _run_checks(
         executor,
         node_id,
         [
             "set +e",
+            "export LC_ALL=C",
             *_check_lines(checks),
+            *_check_lines([("port_free", port_is_free)] if port else []),
             "printf 'RECIPE_COMMIT_B64=%s\\n' "
             "\"$(printf '%s' \"${revision:-}\" | base64 | tr -d '\\n')\"",
             _SWAP_USED_REPORT,
@@ -151,9 +159,12 @@ def cluster_preflight(
             f"expected {recipe.expected_recipe_commit}"
         },
     )
+    observation = observe(node_id)
+    if port:
+        results.append(_port_check(fields, observation, endpoint_root, port))
     results.append(
         _memory_check(
-            observe(node_id),
+            observation,
             spec.minimum_free_memory_bytes,
             "Recover the profile-required memory on both nodes before launch.",
         )
@@ -345,6 +356,39 @@ def _memory_check(
         if deferred
         else f"available memory is {observation.free_memory_bytes} bytes",
         remediation,
+    )
+
+
+def _port_check(
+    fields: Mapping[str, str],
+    observation: NodeObservation,
+    endpoint_root: EndpointRoot,
+    port: int,
+) -> PreflightCheck:
+    """Find a server that the observations do not show, such as one without a GPU.
+
+    This is an early warning, not a gate: vLLM cannot start on a port in use.
+    """
+    # A resident deployment on this port stops first, and the conflict check
+    # names a workload that is not managed. Without an observation it could be
+    # either, and the memory check already says why there is none.
+    deferred = not observation.reachable or (
+        observation.is_process_running
+        and (
+            not observation.deployment_id
+            or endpoint_root(observation.node_id, observation.deployment_id).endswith(
+                f":{port}"
+            )
+        )
+    )
+    free = fields.get("CHECK_port_free") == "ok"
+    return PreflightCheck(
+        "port_free",
+        deferred or free,
+        "port check deferred while another workload may hold the port"
+        if deferred
+        else f"port {port} is {'free' if free else 'in use by another server'}",
+        f"Stop the server that listens on port {port} of the node, then retry.",
     )
 
 

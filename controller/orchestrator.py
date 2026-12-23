@@ -33,7 +33,7 @@ from controller.operations import (
     utc_now,
 )
 from controller.persistence import OperationJournal
-from controller.resources import redacted_traceback
+from controller.resources import redacted_traceback, unread_node_message
 from controller.transport.base import CommandResult, NodeObservation, NodeTransport
 from controller.verification import (
     CompletionCanaryFailed,
@@ -1221,16 +1221,17 @@ def _require_ok(result: CommandResult, remediation: str) -> None:
 
 
 def _require_reachable(observations: Mapping[str, NodeObservation]) -> None:
-    unreachable = [
-        node_id
+    unread = [
+        unread_node_message(node_id, observation.message)
         for node_id, observation in observations.items()
         if not observation.reachable
     ]
-    if unreachable:
+    if unread:
         raise OperationError(
             "node_unreachable",
-            f"Nodes are unreachable: {', '.join(unreachable)}.",
-            "Restore transport connectivity and refresh observations before retrying.",
+            " ".join(unread),
+            "Restore what the message names, such as the connection, and refresh "
+            "observations before retrying.",
         )
 
 

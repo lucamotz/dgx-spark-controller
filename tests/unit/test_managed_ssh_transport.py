@@ -5,6 +5,7 @@ import base64
 import contextlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 import tempfile
@@ -17,6 +18,7 @@ from harness import BashExecutor, install_stubs
 from transport_specs import (
     HEAD,
     NO_CONTAINER,
+    NO_UNIT,
     SINGLE,
     WORKER,
     cluster_recipe,
@@ -133,6 +135,7 @@ def _observation(*, managed=True, health=200, alias="example-model") -> str:
             "HOST_GPU_PROCESSES=",
             "FOREIGN_ENDPOINTS=",
             "UPTIME_SECONDS=1234",
+            "NO_ANSWER=",
         ]
     )
 
@@ -177,6 +180,7 @@ def _cluster_output(
         "MODELS_B64": _models_b64("cluster-model"),
         "MEM_AVAILABLE": "20000000000",
         "SWAP_USED": "0",
+        "NO_ANSWER": "",
         **fields,
     }
     return "\n".join(f"{key}={value}" for key, value in values.items())
@@ -316,9 +320,75 @@ def _unreadable_values(*, numbers=(), words=(), may_be_empty=()):
     yield from ((key, (None,)) for key in may_be_empty)
 
 
+def _docker_stub(*, inspect: str) -> str:
+    """A docker that lists one container and runs ``inspect`` to describe it."""
+    return f'if [ "$1" = ps ]; then echo c1; exit 0; fi\n{inspect}'
+
+
+def _observe_stubbed_node(
+    stubs: dict[str, str],
+    *,
+    recipes: Sequence[ClusterScriptRecipe] | None = None,
+    prelude: str = "",
+    swap: int = 8,
+    calls: list[str] | None = None,
+) -> NodeObservation:
+    """Observe a node by running the real probe scripts locally.
+
+    ``stubs`` replace the tools of an idle node, ``prelude`` runs before each
+    script, and ``calls`` receives every docker and systemd call. The stubs are
+    shell functions, because a program for each call would take ten times as long.
+    """
+    recipes = (_identity_recipe(),) if recipes is None else recipes
+    nodes = {"spark-1": ManagedSSHNode("spark-1", "192.0.2.10")}
+    executor = StubExecutor(NO_UNIT, NO_CONTAINER)
+    ManagedSSHTransport(executor, StubRunner(), nodes, recipes).observe("spark-1")
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        meminfo, log = root / "meminfo", root / "log"
+        meminfo.write_text(
+            "MemTotal: 125000000 kB\nMemAvailable: 120000000 kB\n"
+            f"SwapTotal: {swap} kB\nSwapFree: {swap} kB\n"
+        )
+        tools = {
+            "awk": f"""for arg in "$@"; do last=$arg; done
+if [ "$last" = /proc/meminfo ]; then
+  # Another locale could print a decimal comma.
+  if [ "${{LC_ALL:-}}" != C ]; then echo 1,28e+11; exit; fi
+  set -- "$1" {meminfo}
+fi
+exec /usr/bin/awk "$@\"""",
+            "curl": "for arg; do case $arg in *http_code*) printf 000 ;; esac; done",
+            "docker": "",
+            "systemctl": """case "$*" in *list-units*) exit 0 ;; esac
+printf '%s\\n' ActiveState=inactive SubState=dead MainPID=0 Result=success""",
+            "nvidia-smi": "",
+            "pgrep": "exit 1",
+            "base64": _BASE64_STUB,
+            # A stub that exits with 124 stands for a call that ran out of time.
+            "timeout": 'shift\n"$@"',
+            **stubs,
+        }
+        for name in ("docker", "systemctl"):
+            tools[name] = f'echo "{name} $*" >> {log}\n{tools[name]}'
+        functions = "".join(
+            f"{name}() (\n{body or ':'}\n)\n" for name, body in tools.items()
+        )
+        outputs = [
+            _run_with_stubs(root, {}, functions + prelude + script)
+            for script in executor.scripts
+        ]
+        if calls is not None:
+            calls.extend(log.read_text().splitlines())
+    return ManagedSSHTransport(
+        StubExecutor(*outputs), StubRunner(), nodes, recipes
+    ).observe("spark-1")
+
+
 def _run_with_stubs(bin_dir: Path, stubs: dict[str, str], script: str) -> str:
     """Run a remote script locally with ``stubs`` in place of the node's tools."""
-    install_stubs(bin_dir, stubs)
+    # macOS has no timeout command; a stub that exits with 124 stands for a hang.
+    install_stubs(bin_dir, {"timeout": 'shift\nexec "$@"', **stubs})
     executor = BashExecutor({"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(bin_dir)})
     return executor.run_script("spark-1", script, timeout_seconds=30).stdout
 
@@ -646,10 +716,9 @@ class ManagedSSHTransportTests(unittest.TestCase):
             "docker": """case "$1" in
   ps) printf 'c1\\nc2\\n' ;;
   inspect)
-    case "$4" in
-      c1) printf '%s\\n' '/glm|[{"Capabilities":[["gpu"]]}]|[]' ;;
-      c2) printf '%s\\n' '/web|null|[]' ;;
-    esac ;;
+    printf '%s\\n' '/glm|[{"Capabilities":[["gpu"]]}]|[]' '/web|null|[]' \\
+      '/cdi|[{"DeviceIDs":["nvidia.com/gpu=all"]}]|[]' \\
+      '/raw|null|[{"PathOnHost":"/dev/nvidia0"}]' ;;
 esac""",
             "nvidia-smi": "printf '4194301\\n'",
             "ss": "printf '%s\\n' 'LISTEN 0 4096 0.0.0.0:8888 0.0.0.0:*' "
@@ -666,7 +735,7 @@ esac""",
         with tempfile.TemporaryDirectory() as directory:
             output = _run_with_stubs(Path(directory), stubs, executor.scripts[0])
         fields = parse_fields(output)
-        self.assertEqual(" glm", fields["FOREIGN_CONTAINERS"], output)
+        self.assertEqual(" glm cdi raw", fields["FOREIGN_CONTAINERS"], output)
         self.assertTrue(fields["FOREIGN_ENDPOINTS"].startswith(" 8888="))
         # No container cgroup owns the PID, so it counts as a host GPU process.
         self.assertEqual(" process:4194301", fields["HOST_GPU_PROCESSES"])
@@ -934,6 +1003,7 @@ esac""",
                 numbers=("PID", "LEGACY_PID", "HEALTH_CODE", "MEM_AVAILABLE"),
                 words=("ACTIVE", "SUB"),
                 may_be_empty=(
+                    "NO_ANSWER",
                     "UNIT",
                     "MODELS_B64",
                     "FOREIGN_CONTAINERS",
@@ -946,12 +1016,12 @@ esac""",
                         transport, _ = _unit_transport(StubExecutor(broken))
                         self.assert_not_observable(transport.observe("spark-1"), key)
         transport, _ = _unit_transport(StubExecutor(""))
-        self.assert_not_observable(transport.observe("spark-1"), "UNIT")
+        self.assert_not_observable(transport.observe("spark-1"), "NO_ANSWER")
 
     def test_unreadable_cluster_probe_is_neither_free_nor_ready(self) -> None:
         launcher = {
             "words": ("CONTAINER_PRESENT", "LAUNCHER_ACTIVE", "LAUNCHER_SUB"),
-            "may_be_empty": ("OWNER", "LAUNCHER_RESULT"),
+            "may_be_empty": ("NO_ANSWER", "OWNER", "LAUNCHER_RESULT"),
         }
         container = {
             "numbers": ("HEALTH_CODE", "MEM_AVAILABLE"),
@@ -1003,34 +1073,152 @@ esac""",
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_observe_scripts_print_everything_that_an_idle_node_needs(self) -> None:
-        executor = StubExecutor(_idle_observation(), NO_CONTAINER)
-        _cluster_transport(executor).observe("spark-1")
         for swap in (8, 0):
-            with self.subTest(swap=swap), tempfile.TemporaryDirectory() as directory:
-                meminfo = Path(directory) / "meminfo"
-                meminfo.write_text(
-                    "MemTotal: 125000000 kB\nMemAvailable: 120000000 kB\n"
-                    f"SwapTotal: {swap} kB\nSwapFree: {swap} kB\n"
-                )
-                # Without docker, nvidia-smi and a user manager.
-                stubs = {
-                    "awk": f"""for arg in "$@"; do last=$arg; done
-if [ "$last" = /proc/meminfo ]; then set -- "$1" {meminfo}; fi
-exec /usr/bin/awk "$@\"""",
-                    "curl": "for arg; do case $arg in *http_code*) printf 000 ;; "
-                    "esac; done; exit 7",
-                    "docker": "exit 1",
-                    "systemctl": "exit 1",
-                    "pgrep": "exit 1",
-                    "base64": _BASE64_STUB,
-                }
-                outputs = [
-                    _run_with_stubs(Path(directory), stubs, script)
-                    for script in executor.scripts
-                ]
-                observed = _cluster_transport(StubExecutor(*outputs)).observe("spark-1")
+            with self.subTest(swap=swap):
+                observed = _observe_stubbed_node({}, swap=swap)
                 self.assertTrue(observed.stopped_for("production", 1), observed)
                 self.assertEqual(swap * 1024, observed.facts["swap_total_bytes"])
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_tool_that_does_not_answer_is_named_and_the_node_is_not_free(
+        self,
+    ) -> None:
+        unit = "echo 'dgx-model-production.service loaded active running x'"
+        for name, tool, stub in (
+            ("inspect hangs", "docker", _docker_stub(inspect="exit 124")),
+            ("inspect fails", "docker", _docker_stub(inspect="exit 1")),
+            ("systemd is down", "systemd", "exit 1"),
+            (
+                "systemd stops answering",
+                "systemd",
+                f'case "$*" in *list-units*) {unit} ;; *) exit 1 ;; esac',
+            ),
+            (
+                "the launcher cannot be read",
+                "systemd",
+                'case "$*" in *list-units*) ;; *) exit 1 ;; esac',
+            ),
+        ):
+            command = "systemctl" if tool == "systemd" else tool
+            for recipes in ((_identity_recipe(),), ()):
+                if not recipes and "launcher" in name:
+                    continue
+                with self.subTest(name, recipes=len(recipes)):
+                    observed = _observe_stubbed_node({command: stub}, recipes=recipes)
+                    self.assertFalse(observed.reachable)
+                    self.assertFalse(observed.stopped_for("production", 0))
+                    self.assertEqual(
+                        f"{tool} did not answer on the node", observed.message
+                    )
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_node_without_docker_stays_observable(self) -> None:
+        hidden = 'command() { [ "$2" != docker ] && builtin command "$@"; }\n'
+
+        observed = _observe_stubbed_node({"docker": "exit 1"}, prelude=hidden)
+
+        self.assertTrue(observed.stopped_for("production", 1), observed)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_docker_that_refuses_matters_only_to_a_vllm_profile(self) -> None:
+        gpu_container = {
+            "nvidia-smi": "echo 4194301",
+            "grep": 'case "$*" in *cgroup) exit 0 ;; esac\nexec /usr/bin/grep "$@"',
+        }
+        profile = (_identity_recipe(),)
+        for name, stub, recipes, observable in (
+            ("refuses, no profile", "exit 1", (), True),
+            ("refuses, a profile", "exit 1", profile, False),
+            ("hangs, no profile", "exit 124", (), False),
+            ("hangs, a profile", "exit 124", profile, False),
+        ):
+            with self.subTest(name):
+                idle = _observe_stubbed_node({"docker": stub}, recipes=recipes)
+                busy = _observe_stubbed_node(
+                    {"docker": stub, **gpu_container}, recipes=recipes
+                )
+                self.assertEqual(observable, idle.stopped_for("production", 1), idle)
+                self.assertEqual(observable, busy.reachable)
+                self.assertFalse(busy.stopped_for("production", 1))
+                if observable:
+                    self.assertEqual(("process",), busy.facts["foreign_gpu_processes"])
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_container_that_ends_during_the_probe_is_not_an_outage(self) -> None:
+        for ids in ("c1", "c1 c2"):
+            with self.subTest(ids=ids):
+                # The first query lists a container that is gone when inspected.
+                stub = f"""count=$(cat "$HOME/calls" 2>/dev/null || echo 0)
+echo $((count + 1)) > "$HOME/calls"
+case "$count" in 0) printf '%s\\n' {ids} ;; 1) exit 1 ;; esac"""
+                observed = _observe_stubbed_node({"docker": stub})
+                self.assertTrue(observed.stopped_for("production", 1), observed)
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_probe_asks_docker_at_most_twice(self) -> None:
+        details = "\n".join(
+            [
+                "true",
+                "running",
+                "0",
+                cluster_recipe().image_digest,
+                "sha256:1",
+                _VLLM_COMMAND,
+                json.dumps(_CLUSTER_ENVIRONMENT),
+            ]
+        )
+        for name, stub, expected in (
+            ("no container", "", ["ps", "ps"]),
+            (
+                "a serving recipe",
+                _docker_stub(
+                    inspect=f"""case "$*" in
+  *DeviceRequests*) echo '/cluster-vllm-1|[{{"Capabilities":[["gpu"]]}}]|[]' ;;
+  *) printf '%s\\n' {shlex.quote(details)} ;;
+esac"""
+                ),
+                ["ps", "inspect", "ps", "inspect"],
+            ),
+        ):
+            with self.subTest(name):
+                calls: list[str] = []
+                observed = _observe_stubbed_node({"docker": stub}, calls=calls)
+                self.assertTrue(observed.reachable, observed)
+                self.assertEqual(name != "no container", observed.is_process_running)
+                self.assertNotIn("multiple model runtimes", observed.message)
+                calls = [call for call in calls if call.startswith("docker")]
+                self.assertEqual(expected, [call.split()[1] for call in calls])
+                self.assertIn(
+                    "docker ps --quiet --all --filter name=^/cluster-vllm-1$", calls
+                )
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_docker_that_hangs_is_not_asked_again(self) -> None:
+        for name, stub, expected in (
+            ("ps", "exit 124", 1),
+            ("inspect", _docker_stub(inspect="exit 124"), 2),
+        ):
+            with self.subTest(name):
+                calls: list[str] = []
+                _observe_stubbed_node({"docker": stub}, recipes=(), calls=calls)
+                self.assertEqual(
+                    expected, sum(call.startswith("docker") for call in calls)
+                )
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_a_docker_that_fails_in_one_of_the_two_probes_is_no_answer(self) -> None:
+        for probe, call, status in (
+            ("node", 1, 1),
+            ("container", 2, 1),
+            ("container", 2, 124),
+        ):
+            with self.subTest(probe, status=status):
+                # The log counts the calls; this one is already in it.
+                stub = (
+                    f'[ "$(grep -c ^docker "$HOME/log")" != {call} ] || exit {status}'
+                )
+                observed = _observe_stubbed_node({"docker": stub})
+                self.assertEqual("docker did not answer on the node", observed.message)
 
     def test_failed_cluster_probe_cannot_report_idle(self) -> None:
         idle = _idle_observation(health=0, alias="")
@@ -1154,6 +1342,7 @@ exec /usr/bin/awk "$@\"""",
             "environment_source",
             "environment_overlay_directory",
             "user_manager",
+            "port_free",
             RECIPE_COMMIT_B64=_b64("abc123"),
             SWAP_USED="0",
         )
@@ -1200,6 +1389,65 @@ exec /usr/bin/awk "$@\"""",
             )
         )
         self.assertIn("observed stale123, expected abc123", error.message)
+
+    def test_cluster_preflight_finds_a_server_on_the_port_of_the_recipe(self) -> None:
+        serving_unit = _observation(managed=True)
+        foreign_unit = _observation(managed=False)
+        serving_recipe = _cluster_output(OWNER=_identity_recipe().deployment_id)
+        for name, rank, unit, container, expected in (
+            ("an idle node", HEAD, _idle_observation(), NO_CONTAINER, False),
+            ("a unit on another port", HEAD, serving_unit, NO_CONTAINER, False),
+            # The deployment that stops first holds the port.
+            ("the recipe itself", HEAD, _idle_observation(), serving_recipe, True),
+            # The conflict check names this one.
+            ("a foreign model", HEAD, foreign_unit, NO_CONTAINER, True),
+            ("a rank without an endpoint", WORKER, _idle_observation(), None, None),
+        ):
+            with self.subTest(name):
+                preflight = _preflight_output(CHECK_port_free="failed", SWAP_USED="0")
+                executor = StubExecutor(preflight, unit, container or NO_CONTAINER)
+                checks = _cluster_transport(executor, _identity_recipe()).preflight(
+                    rank.node_id, cluster_spec(), rank
+                )
+                ports = [check for check in checks if check.name == "port_free"]
+                self.assertEqual(
+                    [] if expected is None else [expected],
+                    [check.passed for check in ports],
+                )
+                self.assertEqual(expected is not None, "8888" in executor.scripts[0])
+
+    def test_the_port_check_blames_nobody_on_a_node_it_cannot_observe(self) -> None:
+        preflight = _preflight_output(CHECK_port_free="failed", SWAP_USED="0")
+        executor = StubExecutor(preflight, SSHExecutionError("connection lost"))
+
+        checks = _cluster_transport(executor).preflight("spark-1", cluster_spec(), HEAD)
+
+        failed = {check.name: check.message for check in checks if not check.passed}
+        self.assertNotIn("port_free", failed)
+        self.assertEqual("connection lost", failed["memory"])
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_the_port_check_asks_for_listeners_only(self) -> None:
+        executor = StubExecutor("SWAP_USED=0", _idle_observation(), NO_CONTAINER)
+        _cluster_transport(executor).preflight("spark-1", cluster_spec(), HEAD)
+        for name, stub, expected in (
+            ("free", '[ "$*" = "-ltnH sport = :8888" ] || echo wrong', "ok"),
+            ("in use", "echo 'LISTEN 0 5 127.0.0.1:8888 0.0.0.0:*'", "failed"),
+            ("no ss on the node", "exit 127", "ok"),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                output = _run_with_stubs(
+                    Path(directory),
+                    {
+                        "ss": stub,
+                        "docker": "exit 1",
+                        "systemctl": "exit 1",
+                        "awk": 'echo "SWAP_USED=0 in locale ${LC_ALL:-}"',
+                    },
+                    executor.scripts[0],
+                )
+                self.assertIn(f"CHECK_port_free={expected}\n", output)
+                self.assertIn("SWAP_USED=0 in locale C\n", output)
 
     def test_cluster_observation_surfaces_failed_durable_launcher(self) -> None:
         observed = _observe_cluster(
