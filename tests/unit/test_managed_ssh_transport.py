@@ -593,18 +593,20 @@ class ManagedSSHTransportTests(unittest.TestCase):
         self.assertFalse(observed.stopped_for("anything", 0))
 
     def test_unreadable_foreign_port_never_frees_the_node(self) -> None:
-        output = (
-            _idle_observation(health=404, alias="")
-            + "\nFOREIGN_CONTAINERS= hand-started-vllm"
-            + f"\nFOREIGN_ENDPOINTS= \u00b2={_models_b64('glm-5.3-flash')}"
-        )
-        transport, _ = _unit_transport(StubExecutor(output))
+        for port in ("\u00b2", "9" * 5000):
+            with self.subTest(port=port[:3]):
+                output = (
+                    _idle_observation(health=404, alias="")
+                    + "\nFOREIGN_CONTAINERS= hand-started-vllm"
+                    + f"\nFOREIGN_ENDPOINTS= {port}={_models_b64('glm-5.3-flash')}"
+                )
+                transport, _ = _unit_transport(StubExecutor(output))
 
-        observed = transport.observe("spark-1")
+                observed = transport.observe("spark-1")
 
-        self.assertEqual(UnitState.RUNNING, observed.unit_state)
-        self.assertFalse(observed.stopped_for("anything", 0))
-        self.assertEqual({}, observed.facts["foreign_endpoints"])
+                self.assertEqual(UnitState.RUNNING, observed.unit_state)
+                self.assertFalse(observed.stopped_for("anything", 0))
+                self.assertEqual({}, observed.facts["foreign_endpoints"])
 
     def test_model_list_that_names_no_model_counts_as_an_empty_one(self) -> None:
         def observe(body: str):
@@ -1286,6 +1288,38 @@ esac"""
             observed.facts["command_substituted_environment_keys"],
         )
         self.assertEqual((), observed.facts["environment_mismatch_keys"])
+
+    def test_an_unreadable_environment_proves_nothing(self) -> None:
+        contradiction = '["MAX_MODEL_LEN=4096","MAX_NUM_SEQS=2"'
+        for name, payload in (
+            ("cut off", contradiction),
+            ("inspect failed", "\n"),
+            ("a huge number", f"{contradiction},{'9' * 5000}]"),
+            ("deep nesting", "[" * 200_000),
+            ("no list", '{"MAX_MODEL_LEN":"4096"}'),
+            ("no variables", "[4096]"),
+        ):
+            with self.subTest(name):
+                observed = _observe_cluster(_cluster_output(ENV_B64=_b64(payload)))
+                self.assert_not_observable(observed, "ENV_B64")
+
+    def test_a_container_without_an_environment_can_be_proven_by_its_command(
+        self,
+    ) -> None:
+        # Docker prints null for a container that has no environment.
+        observed = _observe_cluster(_cluster_output(ENV_B64=_b64("null\n")))
+
+        self.assertTrue(observed.managed)
+
+    def test_an_unreadable_command_proves_nothing(self) -> None:
+        for name, payload in (
+            ("a huge number", f"[{'9' * 5000}]"),
+            ("deep nesting", "[" * 200_000),
+        ):
+            with self.subTest(name):
+                observed = _observe_cluster(_cluster_output(command=payload))
+                self.assertTrue(observed.is_process_running)
+                self.assertFalse(observed.managed)
 
     def test_cluster_observation_accepts_exact_environment_references(self) -> None:
         observed = _observe_cluster(

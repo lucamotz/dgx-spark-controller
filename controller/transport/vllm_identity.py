@@ -15,7 +15,7 @@ import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from controller.transport.script_output import parse_key_values
+from controller.transport.script_output import UnreadableOutput, parse_key_values
 
 VLLM_EXECUTABLE = "/usr/local/bin/vllm"
 IDENTITY_ENVIRONMENT_KEYS = (
@@ -117,14 +117,25 @@ def environment_identity(
 
 
 def container_environment(payload: str) -> dict[str, str]:
-    """Parse Docker's JSON environment list; an observation never retains it."""
+    """Parse Docker's JSON environment list; an observation never retains it.
+
+    Docker prints ``null`` for a container without an environment. Anything else
+    that is no list of texts must not count as one: the command could then prove
+    a value that the environment contradicts.
+
+    Raises:
+        UnreadableOutput: ``payload`` is not a readable environment.
+
+    """
     try:
         values = json.loads(payload)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
+        raise UnreadableOutput("ENV_B64") from None
+    if values is None:
         return {}
-    if not isinstance(values, list):
-        return {}
-    return parse_key_values(item for item in values if isinstance(item, str))
+    if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+        raise UnreadableOutput("ENV_B64")
+    return parse_key_values(values)
 
 
 def effective_vllm_arguments(payload: str) -> list[str] | None:
@@ -133,7 +144,7 @@ def effective_vllm_arguments(payload: str) -> list[str] | None:
         return None
     try:
         decoded = json.loads(payload)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         decoded = payload
     parts = decoded if isinstance(decoded, list) else [decoded]
     tokens: list[str] = []

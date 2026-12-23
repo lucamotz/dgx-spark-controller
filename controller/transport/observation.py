@@ -570,7 +570,7 @@ def _foreign_endpoints(raw: str) -> dict[int, tuple[str, ...]]:
     for item in raw.split():
         port, _, payload = item.partition("=")
         aliases = _model_aliases(decode_b64(payload))
-        if port.isdecimal() and aliases:
+        if port.isdecimal() and len(port) <= 5 and aliases:
             endpoints[int(port)] = aliases
     return endpoints
 
