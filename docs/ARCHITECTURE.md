@@ -257,7 +257,11 @@ On restart, running lifecycle operations are resolved by reconciliation:
 proven outcomes succeed, everything else becomes `needs-attention`. Queued
 lifecycle operations are cancelled.
 
-Closing the UI, the launcher, or the service never unloads a remote model.
+Closing the UI, the launcher, or the service never unloads a remote model. The
+service waits for the running operation and cancels the lifecycle operations
+that have not started; the next start cancels queued recipe operations. An
+automatic recovery that is cut off between its reset and its load is decided
+again by the watchdog after the next start.
 
 ## Telemetry
 

@@ -149,6 +149,7 @@ The uninstaller disables and removes only the files that `install.sh` wrote. It 
 
 - The launcher stops only the local service process that it started: SIGTERM, then SIGKILL after 10 seconds. Closing the window, Cmd-Q, Ctrl-C, SIGTERM and SIGHUP all do this.
 - It never calls a deployment or unload API. Remote models keep serving until an operator explicitly unloads them in the UI.
+- An operation that is still queued does not start any more and ends `cancelled`. The running one gets those 10 seconds. If it needs longer, the next start checks the nodes and ends it `succeeded` or `needs-attention`.
 - A service it did not start (the systemd unit, or another window's service) keeps running.
 - If the launcher is killed outright, the service notices that its parent is gone and shuts itself down. Remote models are not affected.
 

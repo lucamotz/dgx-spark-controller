@@ -192,12 +192,16 @@ class ControllerApplication:
             self._startup_reconcile()
 
     def close(self) -> None:
-        """Stop accepting local work without ever unloading a remote model."""
+        """Wait for the running operation and cancel what has not started.
+
+        A remote model is never unloaded.
+        """
         with self._mutex:
             if self._closed:
                 return
             self._closed = True
-        self._workers.shutdown(wait=True, cancel_futures=False)
+        self._workers.shutdown(wait=True)
+        self._cancel_waiting("The controller was shutting down, so nothing started.")
         if self._owns_journal:
             self.journal.close()
 
@@ -599,7 +603,11 @@ class ControllerApplication:
             )
             return
         recovered = self.orchestrator.run(recover_id)
-        if recovered.state is not OperationState.SUCCEEDED or not proceed():
+        if (
+            recovered.state is not OperationState.SUCCEEDED
+            or self._closed
+            or not proceed()
+        ):
             return
         load, created = self.orchestrator.submit_load(
             spec, idempotency_key=watchdog_key(report.id, "load"), requester=WATCHDOG
@@ -619,6 +627,8 @@ class ControllerApplication:
         observations = self.refresh_observations(spec.node_ids)
         if record.owning_operation_id != report.id:
             return "Another operation changed the deployment after its report."
+        if self._closed:
+            return "The controller is shutting down."
         if not proceed():
             return "The watchdog is paused."
         if report.action is OperationAction.CRASH_REPORT and not crash_proven(
@@ -731,6 +741,9 @@ class ControllerApplication:
             return True
 
     def _run_scheduled(self, operation_id: str, runner: OperationRunner) -> None:
+        if self._closed:
+            # Still queued; ``close`` cancels it.
+            return
         try:
             runner(operation_id)
         except Exception:
@@ -761,6 +774,14 @@ class ControllerApplication:
             message=message,
             result={"cancelled": True},
         )
+
+    def _cancel_waiting(self, message: str) -> None:
+        """Cancel the queued operations that no worker will run any more."""
+        for queued in self.journal.list_operations(states=[OperationState.QUEUED]):
+            if queued.action not in RECIPE_ACTIONS:
+                self._finish_cancelled(
+                    queued.id, "queued_operation_interrupted", message
+                )
 
     def _fail_unfinished(
         self, operation_id: str, code: str, message: str, remediation: str
@@ -850,14 +871,9 @@ class ControllerApplication:
     def _startup_reconcile(self) -> None:
         try:
             self.reconciler.reconcile(tuple(self.nodes))
-            for queued in self.journal.list_operations(states=[OperationState.QUEUED]):
-                if queued.action in RECIPE_ACTIONS:
-                    continue
-                self._finish_cancelled(
-                    queued.id,
-                    "queued_operation_interrupted",
-                    "Controller restart cancelled work that had not started.",
-                )
+            self._cancel_waiting(
+                "Controller restart cancelled work that had not started."
+            )
             self.refresh_observations()
         except Exception:
             with self._mutex:
