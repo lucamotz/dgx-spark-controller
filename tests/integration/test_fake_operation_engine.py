@@ -985,6 +985,35 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
         self.assertEqual("tp", self.transport.observe("node-b").deployment_id)
         self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
 
+    def test_load_settles_the_wish_for_a_deployment_that_no_longer_runs(self) -> None:
+        whole = spec("whole", *self.cluster.assignments)
+        for new, observed in ((whole, "stopped"), (self.single, "unknown")):
+            with self.subTest(new=new.deployment_id):
+                self.load_ready(self.cluster)
+                for node_id in self.cluster.node_ids:
+                    self.transport.stop(node_id, "tp", timeout_seconds=0)
+
+                self.transport.node("node-a").fail_start = True
+                self.load(new)
+                self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+
+                self.transport.node("node-a").fail_start = False
+                self.load_ready(new)
+                self.assertEqual(("stopped", observed), self.journaled_states("tp"))
+                self.reconcile()
+                self.assertEqual(("stopped", "stopped"), self.journaled_states("tp"))
+                self.unload(new.deployment_id)
+
+    def test_load_leaves_a_deployment_on_other_nodes_alone(self) -> None:
+        self.unload("tp")
+        elsewhere = spec("elsewhere", NodeAssignment("node-b", "single"))
+        self.load_ready(elsewhere)
+        self.transport.stop("node-b", "elsewhere", timeout_seconds=0)
+
+        self.load_ready(self.single)
+
+        self.assertEqual(("ready", "ready"), self.journaled_states("elsewhere"))
+
     def test_confirmed_stop_is_not_awaited_again(self) -> None:
         clock = itertools.count()
         self.use_transport(self.transport, monotonic=clock.__next__)
