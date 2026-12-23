@@ -467,6 +467,27 @@ class ManagedSSHTransportTests(unittest.TestCase):
                     self.assertFalse(observed.managed)
                     self.assertIn("multiple model runtimes", observed.message)
 
+    def test_a_container_that_loads_after_a_failed_launch_is_a_workload(self) -> None:
+        exited = _exited_cluster_output(OWNER="dep-other-profile")
+        for owner in ("dep-cluster-profile", ""):
+            loading = _cluster_output(
+                **{
+                    **_FAILED_LAUNCH,
+                    "CONTAINER_PRESENT": "1",
+                    "OWNER": owner,
+                    "HEALTH_CODE": "000",
+                    "MODELS_B64": "",
+                }
+            )
+            for order, observed in _observe_in_both_orders(loading, exited):
+                with self.subTest(owner=owner, first=order):
+                    self.assertTrue(observed.shows_workload)
+                    self.assertFalse(observed.stopped_for("another", 0))
+                    self.assertEqual(UnitState.FAILED, observed.unit_state)
+                    self.assertFalse(
+                        observed.ready_for_assignment(HEAD, cluster_spec())
+                    )
+
     def test_a_failed_launch_does_not_hide_a_foreign_server(self) -> None:
         # The exited container's probe finds the server on its own port.
         foreign = _exited_cluster_output(

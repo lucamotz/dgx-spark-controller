@@ -57,7 +57,10 @@ class NodeObservation:
 
     @property
     def is_process_running(self) -> bool:
-        return self.unit_state in {UnitState.STARTING, UnitState.RUNNING}
+        # The container of a launcher that failed can still run, and load a model.
+        return self.unit_state in {UnitState.STARTING, UnitState.RUNNING} or bool(
+            self.facts.get("container_running")
+        )
 
     @property
     def shows_workload(self) -> bool:
