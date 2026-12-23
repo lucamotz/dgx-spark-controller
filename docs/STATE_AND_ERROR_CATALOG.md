@@ -315,8 +315,9 @@ with event `prepare_interrupted`. A running delete ends `needs-attention` with
 
 A failed `delete-recipe` finishes with event `delete_failed` and `error.code`
 `recipe_delete_incomplete` (a profile's node directory could not be removed;
-the profile is kept), `profile_in_use`, `recipe_not_found` or
-`setup_required`. Delete events use `delete_started`, `profile_deleted`,
+the profile is kept), `invalid_recipe` (a recipe or generated profile that may
+need the same weights cannot be read; nothing was removed), `profile_in_use`,
+`recipe_not_found` or `setup_required`. Delete events use `delete_started`, `profile_deleted`,
 `profile_kept`, `delete_node_skipped`, `artifact_removed`, `artifact_absent`,
 `artifact_in_use`, `artifact_refused`, `artifact_failed`, `delete_succeeded`
 and `operation_cancelled` (a queued delete was cancelled).
@@ -326,7 +327,9 @@ Node-side removals report one reason when they refuse or fail: `symlink`,
 `container-exists`, `in-use`, `docker-unavailable`, `no-docker`,
 `outside-model-root`, `working-directory-mismatch`,
 `unreachable`, `script-failed`, `no-result`, `rm`, `image-rm` or `volume-rm`.
-They appear in event messages only.
+`usage-unknown` means that no removal was tried, because the file of a recipe or
+generated profile became unreadable during the delete. These reasons appear in
+event messages only.
 
 ## Update codes
 

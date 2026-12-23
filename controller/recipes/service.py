@@ -354,6 +354,8 @@ class RecipeService:
             )
             profiles = self._generated.for_draft(draft)
             self._delete.require_not_in_use(profiles)
+            if remove_artifacts:
+                self._delete.require_readable_files()
             node_ids = set(draft.placement.node_ids)
             for generated in profiles.values():
                 node_ids.update(generated.node_ids)

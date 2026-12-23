@@ -211,7 +211,8 @@ profile file:
 - **Shared artifacts stay.** Weights and the image are removed only on
   request, and only when no other profile (reviewed or generated) and no
   other prepared or preparing recipe on that node references the same model
-  directory or image reference.
+  directory or image reference. If a recipe or generated profile cannot be
+  read, nothing shared is removed.
 - **Images by digest only.** Image removal runs `docker image rm` without
   `--force`, only on the exact pinned `vllm/vllm-openai@sha256:<64 hex>`
   reference (local images are never removed), and only when no container, running or stopped, was created

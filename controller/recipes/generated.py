@@ -69,19 +69,23 @@ class GeneratedProfileStore:
 
     def load(self) -> dict[str, GeneratedProfile]:
         """Valid generated profiles, by profile id."""
+        return self.scan()[0]
+
+    def scan(self) -> tuple[dict[str, GeneratedProfile], list[str]]:
+        """Valid generated profiles by id, and the names of unreadable files."""
         profiles: dict[str, GeneratedProfile] = {}
-        if not self.directory.is_dir():
-            return profiles
+        unreadable: list[str] = []
         for path in sorted(self.directory.glob("*.json")):
             if not is_generated_profile_id(path.stem):
                 continue
             try:
                 profile = load_profile(path)
             except (ConfigError, ValueError, OSError):
+                unreadable.append(path.name)
                 continue
             if profile.profile_id == path.stem and profile.origin.value == "generated":
                 profiles[profile.profile_id] = GeneratedProfile(path, profile)
-        return profiles
+        return profiles, unreadable
 
     def for_draft(self, draft: RecipeDraft) -> dict[str, GeneratedProfile]:
         """Valid generated profiles that prepares of ``draft`` registered."""

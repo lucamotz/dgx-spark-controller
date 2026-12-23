@@ -93,10 +93,10 @@ SIX_NODES = _nodes(
 
 
 @contextlib.contextmanager
-def recipe_error(test: unittest.TestCase, code: str) -> Iterator[None]:
-    """Require the block to raise a ``RecipeError`` with ``code``."""
+def recipe_error(test: unittest.TestCase, code: str) -> Iterator[Any]:
+    """Require a ``RecipeError`` with ``code``; yields the ``assertRaises`` context."""
     with test.assertRaises(RecipeError) as raised:
-        yield
+        yield raised
     test.assertEqual(code, raised.exception.code)
 
 

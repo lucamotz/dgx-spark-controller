@@ -367,8 +367,12 @@ registers one):
    `recipe_delete_incomplete`, and the recipe returns to its previous state.
 3. The draft file, once every profile is gone.
 
-With **Also remove weights and image** (`{"remove_artifacts": true}`), it also
-removes, on each node:
+With **Also remove weights and image** (`{"remove_artifacts": true}`), the
+delete is refused with `invalid_recipe` while the file of a recipe
+(`<data dir>/recipes/`) or of a generated profile (`<data dir>/profiles/`)
+cannot be read, because it may need the same weights. The message names the
+file: repair or remove it, or delete the recipe without this option.
+Otherwise the delete also removes, on each node:
 
 - The model directory `<model root>/<org>--<name>-<commit[:8]>` of the
   recipe's profiles and of the draft itself (a failed prepare may have
@@ -381,6 +385,10 @@ removes, on each node:
   container (running or stopped) was created from it.
 - The `dgx-spark-controller-cache` Docker volume, when this delete removed the
   last generated profile on that node and no container uses the volume.
+
+If such a file breaks only while the delete runs, the weights, the images and
+the cache volume are kept (`refused`), and an event names the file. To remove
+them afterwards, create the recipe again and delete it with the option.
 
 A local image is never removed: for a local-image recipe the option removes
 only the base image reference. Remove the built image with

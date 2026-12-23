@@ -49,6 +49,17 @@ class RecipeStore:
                 ) from error
         return RecipeDraft.from_dict(raw)
 
+    def scan(self) -> tuple[list[RecipeDraft], list[str]]:
+        """Every readable draft, and the names of the draft files that are not."""
+        with self._mutex:
+            names = {
+                path.name
+                for path in self.directory.glob("r-*.json")
+                if DRAFT_ID_RE.fullmatch(path.stem)
+            }
+            drafts = self.list()
+        return drafts, sorted(names - {f"{draft.draft_id}.json" for draft in drafts})
+
     def list(self) -> list[RecipeDraft]:
         drafts: list[RecipeDraft] = []
         with self._mutex:
