@@ -160,7 +160,6 @@ class PlacementVerifier:
         for node_id in spec.node_ids if node_ids is None else node_ids:
             self._wait_until(
                 operation_id,
-                spec,
                 node_id,
                 lambda observation: observation.stopped_for(
                     spec.deployment_id, spec.stopped_free_memory_bytes
@@ -204,7 +203,15 @@ class PlacementVerifier:
         def ready(observation: NodeObservation) -> bool:
             if observation.ready_for_assignment(assignment, spec):
                 return True
-            if observation.evidence_of(spec.deployment_id).get("exited"):
+            evidence = observation.evidence_of(spec.deployment_id)
+            if evidence.get("launcher_failed"):
+                raise VerificationFailed(
+                    "cluster_launcher_failed",
+                    f"The reviewed cluster launcher failed on node {node_id}.",
+                    "Inspect the bounded rank logs. Targeted rollback has been "
+                    "attempted.",
+                )
+            if evidence.get("exited"):
                 raise VerificationFailed(
                     "cluster_container_exited",
                     f"The reviewed cluster container exited on node {node_id} after "
@@ -216,7 +223,6 @@ class PlacementVerifier:
 
         self._wait_until(
             operation_id,
-            spec,
             node_id,
             ready,
             timeout_seconds=spec.startup_timeout_seconds,
@@ -233,7 +239,6 @@ class PlacementVerifier:
     def _wait_until(
         self,
         operation_id: str,
-        spec: DeploymentSpec,
         node_id: str,
         is_proven: Callable[[NodeObservation], bool],
         *,
@@ -241,19 +246,12 @@ class PlacementVerifier:
         poll_seconds: float,
         timeout_error: VerificationFailed,
     ) -> None:
-        """Observe a node until ``is_proven``, its launcher fails or time is up."""
+        """Observe a node until ``is_proven`` returns true, raises or time is up."""
         deadline = self._monotonic() + timeout_seconds
         while True:
             observation = self._transport.observe(node_id)
             if is_proven(observation):
                 return
-            if observation.evidence_of(spec.deployment_id).get("launcher_failed"):
-                raise VerificationFailed(
-                    "cluster_launcher_failed",
-                    f"The reviewed cluster launcher failed on node {node_id}.",
-                    "Inspect the bounded rank logs. Targeted rollback has been "
-                    "attempted.",
-                )
             if self._monotonic() >= deadline:
                 raise timeout_error
             self._leases.renew(operation_id)
