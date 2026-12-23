@@ -264,19 +264,38 @@ class ManagedSSHTransportTests(unittest.TestCase):
         self.assertEqual(observed.unit_state, UnitState.RUNNING)
         self.assertTrue(observed.ready_for("production", "example-model"))
 
-    def test_stopped_unit_with_stale_pid_is_not_managed(self) -> None:
-        output = (
-            _observation(managed=True)
-            .replace("ACTIVE=active", "ACTIVE=inactive")
-            .replace("SUB=running", "SUB=dead")
-        )
-        transport, _ = _unit_transport(StubExecutor(output))
+    def test_unit_without_a_live_process_is_not_managed(self) -> None:
+        running = _observation(managed=True)
+        for name, output, state in (
+            (
+                "stopped unit with a stale PID",
+                running.replace("=active", "=inactive").replace("=running", "=dead"),
+                UnitState.STOPPED,
+            ),
+            (
+                "running unit without a PID",
+                running.replace("\nPID=42", "\nPID=0"),
+                UnitState.RUNNING,
+            ),
+        ):
+            with self.subTest(name):
+                transport, _ = _unit_transport(StubExecutor(output))
 
-        observed = transport.observe("spark-1")
+                observed = transport.observe("spark-1")
 
-        self.assertEqual(UnitState.STOPPED, observed.unit_state)
+                self.assertEqual(state, observed.unit_state)
+                self.assertFalse(observed.managed)
+                self.assertIsNone(observed.deployment_id)
+
+    def test_two_active_runtimes_leave_the_node_unmanaged(self) -> None:
+        executor = StubExecutor(_observation(managed=True), _cluster_output())
+
+        observed = _cluster_transport(executor).observe("spark-1")
+
+        self.assertEqual(UnitState.RUNNING, observed.unit_state)
         self.assertFalse(observed.managed)
         self.assertIsNone(observed.deployment_id)
+        self.assertIn("multiple model runtimes", observed.message)
 
     def test_foreign_gpu_container_occupies_an_otherwise_idle_node(self) -> None:
         output = (
@@ -445,6 +464,24 @@ esac""",
         self.assertTrue(all(check.passed for check in checks))
         memory = next(check for check in checks if check.name == "memory")
         self.assertTrue(memory.message.startswith("memory check deferred"))
+
+    def test_preflight_enforces_the_swap_limit_of_the_profile(self) -> None:
+        for spec, assignment, limit in (
+            (unit_spec(), SINGLE, 1024**3),
+            (cluster_spec(), WORKER, 1024),
+        ):
+            for swap_used in (limit, limit + 1):
+                with self.subTest(spec.profile_id, swap_used=swap_used):
+                    executor = StubExecutor(
+                        _preflight_output(SWAP_USED=str(swap_used)),
+                        _idle_observation(),
+                        "CONTAINER_PRESENT=0",
+                    )
+                    checks = _cluster_transport(executor).preflight(
+                        assignment.node_id, spec, assignment
+                    )
+                    swap = next(check for check in checks if check.name == "swap_bound")
+                    self.assertEqual(swap_used == limit, swap.passed)
 
     def test_start_and_stop_delegate_only_to_derived_named_unit(self) -> None:
         transport, runner = _unit_transport(StubExecutor())
@@ -798,6 +835,7 @@ esac""",
             {"environment": ["MAX_MODEL_LEN=4096", "MAX_NUM_SEQS=2"]},
             {"LAUNCHER_SUB": "running"},
             {"LAUNCHER_ACTIVE": "inactive"},
+            {"LAUNCHER_RESULT": ""},
             {"CONTAINER_PRESENT": "0"},
         ):
             with self.subTest(change=change):

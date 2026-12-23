@@ -152,19 +152,24 @@ class SSHTransportTests(unittest.TestCase):
         (bin_dir / "ssh").chmod(0o755)
         received = self.root / "received"
         save = f"cat > {shlex.quote(str(received))}"
+        # Reads everything first, so that SIGPIPE cannot stop the stage before it.
+        fail = "cat > /dev/null; exit 4"
         with patch.dict("os.environ", {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
             for stages, data, expected in (
-                ((("head", "tr a-z A-Z"), ("worker", save)), b"image", (True, "IMAGE")),
-                ((("head", "exit 3"), ("worker", save)), b"", (False, "")),
-                ((("head", "cat"), ("worker", "exit 4")), b"image", (False, "")),
-                ((("head", save),), b"context", (True, "context")),
+                ((("head", "tr a-z A-Z"), ("worker", save)), b"image", (0, "IMAGE")),
+                ((("head", "exit 3"), ("worker", save)), b"", (3, "")),
+                ((("head", "cat"), ("worker", fail)), b"image", (4, "")),
+                ((("head", "cat; exit 3"), ("worker", fail)), b"image", (3, "")),
+                ((("head", save),), b"context", (0, "context")),
             ):
                 received.write_text("")
                 with self.subTest(stages=stages):
                     result = executor.pipeline(
                         stages, data=data, timeout_seconds=10, stop=lambda: False
                     )
-                    self.assertEqual(expected, (result.ok, received.read_text()))
+                    self.assertEqual(
+                        expected, (result.returncode, received.read_text())
+                    )
             started = time.monotonic()
             with self.assertRaisesRegex(SSHExecutionError, "stopped"):
                 executor.pipeline(
