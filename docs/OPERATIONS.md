@@ -240,7 +240,9 @@ sequenceDiagram
    boot counts as finished at systemd `running` or `degraded`, or at
    `starting` when no boot job runs except `plymouth-quit-wait.service`: on a
    node without a display, gdm never takes over from the boot splash, so that
-   job never ends while everything a model needs runs.
+   job never ends while everything a model needs runs. A request whose answer
+   was lost may have been accepted, so it is repeated while the node is up on
+   its old boot; the helper schedules only one reboot.
 9. Restore the stopped deployments: run their preflight again, a second time if
    it fails, because one lost SSH answer is enough for that. Start workers
    before heads, wait for identity, health and the exact alias, run each
@@ -257,7 +259,7 @@ retried:
 | an error during the stop, expected or not; nothing is installed | restored at once if their nodes are proven idle, otherwise recorded `unknown` | `failed` if they serve again, otherwise `needs-attention` |
 | an install that fails, cannot start or ends without a readable result on a node | restored; that node is not rebooted, the others are | `needs-attention`, `update_install_failed` |
 | a node refuses its reboot | restored; the other nodes are rebooted | `needs-attention`, `node_reboot_refused` |
-| install exceeds 2 hours, or a rebooted node is not back within 45 minutes | not restored | `needs-attention`, `update_timeout` or `node_reboot_timeout` |
+| install exceeds 2 hours, or a node that rebooted or may still reboot is not back within 45 minutes | not restored | `needs-attention`, `update_timeout` or `node_reboot_timeout` |
 | restore fails | the ranks it started are stopped and verified; desired stays `ready` | `needs-attention`, `update_restore_failed` |
 | an unexpected error during the restore, such as a failed journal write | recorded `unknown`; ranks that run keep running | `needs-attention`, `internal_error` |
 

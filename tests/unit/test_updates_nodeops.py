@@ -273,6 +273,23 @@ class HelperCallTests(unittest.TestCase):
         self.assertEqual("node_unreachable", caught.exception.code)
         self.assertIn("SSH connection to spark-a failed", caught.exception.message)
 
+    def test_a_scheduled_reboot_is_accepted_whatever_ends_the_connection(self) -> None:
+        answer = f"BOOT_ID={BOOT_ID}\nREBOOT_SCHEDULED=1\n"
+        for status in (0, 1, 255):
+            executor = RecordingExecutor(SSHExecution(status, answer, ""))
+            with self.subTest(status=status):
+                SSHUpdateNodeOps(executor, {}).reboot("spark-a")
+
+    def test_a_reboot_without_its_answer_is_unknown_or_refused(self) -> None:
+        for status, answer, code in (
+            (255, f"BOOT_ID={BOOT_ID}\n", "node_unreachable"),
+            (1, "ERROR=update-running\n", "update_running"),
+            (1, "", "reboot_failed"),
+        ):
+            executor = RecordingExecutor(SSHExecution(status, answer, ""))
+            with self.subTest(answer), raises_code(self, UpdateNodeError, code):
+                SSHUpdateNodeOps(executor, {}).reboot("spark-a")
+
     def test_a_probe_that_loses_its_connection_is_not_observable(self) -> None:
         # Without its last lines the helper would read as missing.
         for output in (f"BOOT_ID={BOOT_ID}\n", f"BOOT_ID={BOOT_ID}\n{NO_LINKS}"):
@@ -647,7 +664,8 @@ class FakeUpdateNodeOpsTests(unittest.TestCase):
             ("succeeded", True), (finished.state, finished.reboot_required)
         )
 
-        previous = ops.reboot("spark-a")
+        previous = ops.facts("spark-a").boot_id
+        ops.reboot("spark-a")
         self.assertFalse(ops.facts("spark-a").reachable)
         facts = ops.facts("spark-a")
         self.assertTrue(facts.booted)

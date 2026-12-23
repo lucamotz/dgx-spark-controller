@@ -507,32 +507,35 @@ class ClusterUpdateEngine:
             code="rebooting_nodes",
             message=f"Rebooting {', '.join(targets)}.",
         )
-        boot_ids: dict[str, str] = {}
-        refused: list[str] = []
-        for node_id in targets:
-            try:
-                boot_ids[node_id] = self.node_ops.reboot(node_id)
-            except UpdateNodeError as error:
-                refused.append(node_id)
-                self.orchestrator.note(
-                    update.operation_id,
-                    "node_reboot_refused",
-                    f"{node_id} did not accept the reboot: {error.message}",
-                )
-                continue
-            update.rebooted.add(node_id)
-        self._await_reboots(update, boot_ids)
-        return refused
+        return self._reboot_until_back(update, targets)
 
-    def _await_reboots(self, update: _Update, boot_ids: Mapping[str, str]) -> None:
-        """Wait until every node is back with a new boot id and can host a model."""
+    def _reboot_until_back(self, update: _Update, targets: Sequence[str]) -> list[str]:
+        """Wait until every node is back with a new boot id and can host a model.
+
+        A request whose answer was lost may have been accepted. So a node is asked
+        again while it is up on its old boot, and nothing is restored before it
+        is back or refuses. Returns the nodes that refused.
+        """
         deadline = self._monotonic() + self._reboot_timeout
-        pending = set(boot_ids)
-        while pending:
-            for node_id in sorted(pending):
+        boot_ids: dict[str, str] = {}
+        pending = list(targets)
+        refused: list[str] = []
+        while True:
+            for node_id in [node for node in pending if node not in update.rebooted]:
+                boot_id = self.node_ops.facts(node_id).boot_id
+                if boot_id:
+                    boot_ids.setdefault(node_id, boot_id)
+                if boot_id != boot_ids.get(node_id):
+                    continue  # unreachable, or back already
+                if not self._request_reboot(update, node_id):
+                    pending.remove(node_id)
+                    refused.append(node_id)
+            for node_id in list(pending):
                 facts = self.node_ops.facts(node_id)
-                if facts.booted and facts.boot_id not in {"", boot_ids[node_id]}:
-                    pending.discard(node_id)
+                old_boot = boot_ids.get(node_id, facts.boot_id)
+                if facts.booted and facts.boot_id not in {"", old_boot}:
+                    pending.remove(node_id)
+                    update.rebooted.add(node_id)
                     update.after[node_id] = facts
                     self.orchestrator.note(
                         update.operation_id,
@@ -541,7 +544,7 @@ class ClusterUpdateEngine:
                         f"driver {facts.driver or 'unknown'}.",
                     )
             if not pending:
-                return
+                return refused
             if self._monotonic() >= deadline:
                 raise OperationError(
                     "node_reboot_timeout",
@@ -553,6 +556,26 @@ class ClusterUpdateEngine:
                 )
             self.orchestrator.heartbeat(update.operation_id)
             self._sleep(self._poll)
+
+    def _request_reboot(self, update: _Update, node_id: str) -> bool:
+        """Ask a node to reboot; false only if it refused and stays up."""
+        try:
+            self.node_ops.reboot(node_id)
+        except UpdateNodeError as error:
+            if error.code == "node_unreachable":
+                return True
+            # A node that is already shutting down cannot schedule a reboot.
+            state = self.node_ops.facts(node_id).system_state
+            if state not in {"running", "degraded", "starting"}:
+                return True
+            self.orchestrator.note(
+                update.operation_id,
+                "node_reboot_refused",
+                f"{node_id} did not accept the reboot: {error.message}",
+            )
+            return False
+        update.rebooted.add(node_id)
+        return True
 
     def _restore(self, update: _Update) -> str:
         """Restore the stopped deployments; return a failure message, if any."""

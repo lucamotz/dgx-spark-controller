@@ -276,6 +276,75 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertTrue(self.serving())
         self.assertReadable(operation)
 
+    def answer_reboot_of_b(self, *answers: str) -> None:
+        """Let node-b answer its reboot requests with these codes, then for real."""
+        reboot, remaining = self.updates.reboot, list(answers)
+
+        def answer(node_id):
+            if node_id != "node-b" or not remaining:
+                return reboot(node_id)
+            code = remaining.pop(0)
+            if code == "accepted, answer lost":
+                reboot(node_id)
+                self.updates.nodes[node_id].rebooting_polls = 2
+                code = "node_unreachable"
+            raise UpdateNodeError(code, "The request failed.")
+
+        self.updates.reboot = answer
+
+    def test_a_reboot_whose_answer_was_lost_is_followed(self) -> None:
+        self.answer_reboot_of_b("accepted, answer lost")
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.SUCCEEDED, operation.state)
+        self.assertTrue(all(node["rebooted"] for node in operation.result["nodes"]))
+        self.assertEqual(1, self.updates.calls.count(("node-b", "reboot")))
+        self.assertTrue(self.serving())
+
+    def test_a_reboot_request_that_never_arrived_is_repeated(self) -> None:
+        self.answer_reboot_of_b("node_unreachable", "node_unreachable")
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.SUCCEEDED, operation.state)
+        self.assertEqual(1, self.updates.calls.count(("node-b", "reboot")))
+
+    def test_nothing_is_restored_while_a_node_may_still_reboot(self) -> None:
+        self.updater = self.make_updater(reboot_timeout_seconds=0)
+        self.answer_reboot_of_b("accepted, answer lost")
+
+        operation = self.update()
+
+        self.assertEqual("node_reboot_timeout", operation.error_code)
+        self.assertEqual([], operation.result["restored_deployments"])
+        self.assertEqual(("ready", "stopped"), self.journaled_states("tp"))
+
+    def test_a_node_that_is_shutting_down_does_not_refuse_its_reboot(self) -> None:
+        self.answer_reboot_of_b("node_unreachable", "reboot_schedule_failed")
+        facts, reboot = self.updates.facts, self.updates.reboot
+        requests = []
+
+        def request(node_id):
+            requests.append(node_id)
+            return reboot(node_id)
+
+        def shut_down_after_two_requests(node_id):
+            seen = facts(node_id)
+            if node_id == "node-b" and requests.count("node-b") == 2:
+                requests.append(node_id)
+                self.updates.nodes[node_id].boot_id = "9" * 8 + seen.boot_id[8:]
+                return replace(seen, system_state="stopping")
+            return seen
+
+        self.updates.reboot = request
+        self.updates.facts = shut_down_after_two_requests
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.SUCCEEDED, operation.state)
+        self.assertNotIn(("node-b", "reboot"), self.updates.calls)
+
     def test_apply_whose_start_answer_was_lost_is_followed(self) -> None:
         start_run = self.updates.start_run
 

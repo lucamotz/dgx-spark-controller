@@ -49,7 +49,6 @@ from controller.updates.node_reports import (
     RunStatus,
     UpdateCheck,
     UpdateNodeError,
-    parse_boot_id,
     parse_check,
     parse_facts,
     parse_run_status,
@@ -102,7 +101,7 @@ class UpdateNodeOps(Protocol):
 
     def run_status(self, node_id: str) -> RunStatus: ...
 
-    def reboot(self, node_id: str) -> str: ...
+    def reboot(self, node_id: str) -> None: ...
 
     def install_helper(self, node_id: str, password: str) -> None: ...
 
@@ -272,17 +271,19 @@ class SSHUpdateNodeOps:
             )
         return parse_run_status(result.stdout)
 
-    def reboot(self, node_id: str) -> str:
-        """Ask for a reboot; return the boot id it ends."""
+    def reboot(self, node_id: str) -> None:
+        """Ask for a reboot, which follows after a short delay.
+
+        ``node_unreachable`` leaves open whether the node accepted it. Asking
+        again is safe: the helper schedules only one reboot.
+        """
         result = self._call_helper(node_id, "reboot", timeout_seconds=60)
         fields = parse_fields(result.stdout)
-        boot_id = parse_boot_id(fields)
-        if not result.ok or fields.get("REBOOT_SCHEDULED") != "1" or not boot_id:
+        if fields.get("REBOOT_SCHEDULED") != "1":
             raise UpdateNodeError(
                 reported_error_code(fields, "reboot_failed"),
                 f"Node {node_id} did not accept the reboot request.",
             )
-        return boot_id
 
     def install_helper(self, node_id: str, password: str) -> None:
         """Stage the packaged helper in the user's home, then install it with sudo."""
@@ -405,7 +406,9 @@ exec sudo -n "$helper" {shlex.quote(subcommand)}
             )
         except SSHExecutionError as error:
             raise UpdateNodeError("node_unreachable", str(error)) from None
-        if result.returncode == SSH_FAILED:
+        # A reboot that the helper accepted can cut the connection.
+        accepted = parse_fields(result.stdout).get("REBOOT_SCHEDULED") == "1"
+        if result.returncode == SSH_FAILED and not accepted:
             raise UpdateNodeError(
                 "node_unreachable",
                 f"The SSH connection to {node_id} failed before the update helper "
@@ -581,13 +584,11 @@ class FakeUpdateNodeOps:
                     node.reboot_required = False
         return node.run
 
-    def reboot(self, node_id: str) -> str:
+    def reboot(self, node_id: str) -> None:
         node = self._call_helper(node_id, "reboot")
-        previous = node.boot_id
-        node.boot_id = _next_boot_id(previous)
+        node.boot_id = _next_boot_id(node.boot_id)
         node.kernel = node.kernel.replace("1000", "1001")
         node.rebooting_polls = self.reboot_polls
-        return previous
 
     def install_helper(self, node_id: str, password: str) -> None:
         require_sudo_password(password)
