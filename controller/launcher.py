@@ -28,6 +28,7 @@ import sys
 import webbrowser
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 from controller.launcher_service import (
@@ -156,6 +157,11 @@ def _port(value: str) -> int:
     return number
 
 
+def _interpreter(value: str) -> str:
+    """Make a relative path absolute: the service child runs in another directory."""
+    return str(Path(value).absolute()) if "/" in value else value
+
+
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     """Parse launcher command-line arguments."""
     parser = argparse.ArgumentParser(
@@ -184,6 +190,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--python",
+        type=_interpreter,
         default=sys.executable,
         help="interpreter for the local service child (default: this one)",
     )
