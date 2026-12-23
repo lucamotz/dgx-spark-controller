@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from typing import Any
 
@@ -310,16 +310,22 @@ class OperationJournal:
             )
 
     def list_operations(
-        self, states: Sequence[OperationState] | None = None
+        self,
+        states: Collection[OperationState] = (),
+        *,
+        actions: Collection[OperationAction] = (),
     ) -> list[OperationRecord]:
-        """The operations, newest first, optionally only those in ``states``."""
-        condition = ""
-        if states:
-            condition = f"WHERE state IN ({','.join('?' for _ in states)})"
+        """The operations, newest first, optionally only ``states`` or ``actions``."""
+        conditions = [
+            f"{column} IN ({','.join('?' for _ in allowed)})"
+            for column, allowed in (("state", states), ("action", actions))
+            if allowed
+        ]
+        where = f"WHERE {' AND '.join(conditions)}" if conditions else ""
         with self._mutex:
             rows = self._connection.execute(
-                f"SELECT * FROM operations {condition} ORDER BY created_at DESC",
-                tuple(state.value for state in states or ()),
+                f"SELECT * FROM operations {where} ORDER BY created_at DESC",
+                [*(state.value for state in states), *(kind.value for kind in actions)],
             ).fetchall()
         return [self._operation_from_row(row) for row in rows]
 

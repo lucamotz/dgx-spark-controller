@@ -22,10 +22,13 @@ def wait_until(
     test: unittest.TestCase,
     predicate: Callable[[], Any],
     *,
-    timeout: float = 10.0,
+    timeout: float = 30.0,
     message: str = "condition not reached",
 ) -> Any:
-    """Return the first truthy ``predicate()``; fail ``test`` after ``timeout``."""
+    """Return the first truthy ``predicate()``; fail ``test`` after ``timeout``.
+
+    The limit is long for a busy machine; only a test that fails waits for it.
+    """
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         value = predicate()

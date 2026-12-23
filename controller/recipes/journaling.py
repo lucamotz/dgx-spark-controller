@@ -11,10 +11,11 @@ first node mutation.
 from __future__ import annotations
 
 import contextlib
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from typing import NamedTuple
 
 from controller.operations import (
+    RECIPE_ACTIONS,
     OperationAction,
     OperationError,
     OperationRecord,
@@ -144,12 +145,14 @@ def _unregistered_prepare(
 
 
 def _profiles_removed_from_nodes(
-    journal: OperationJournal, draft_ids: Collection[str]
+    journal: OperationJournal,
+    operations: Iterable[OperationRecord],
+    draft_ids: Collection[str],
 ) -> set[str]:
     """Profile ids whose recipe directories a delete of a draft removed everywhere."""
     return {
         event.details["profile_id"]
-        for operation in journal.list_operations()
+        for operation in operations
         if operation.action is OperationAction.DELETE_RECIPE
         and operation.request.get("draft_id") in draft_ids
         for event in journal.events(operation.id)
@@ -168,9 +171,11 @@ def drafts_with_node_files_left(
     That prepare's own cleanup was incomplete, it ended ``needs-attention`` and
     left node files alone, or it succeeded and its profile file is gone.
     """
-    removed = _profiles_removed_from_nodes(journal, draft_ids)
+    # The Recipes page polls this, and the journal keeps every operation.
+    operations = journal.list_operations(actions=RECIPE_ACTIONS)
+    removed = _profiles_removed_from_nodes(journal, operations, draft_ids)
     drafts: set[str] = set()
-    for operation in journal.list_operations():
+    for operation in operations:
         draft_id = str(operation.request.get("draft_id"))
         if draft_id not in draft_ids or draft_id in drafts:
             continue

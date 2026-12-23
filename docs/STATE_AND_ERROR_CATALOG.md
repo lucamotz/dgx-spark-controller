@@ -291,7 +291,7 @@ errors: `auth_failed`, `host_key_untrusted`, `host_key_changed`,
 | `local_images_invalid` | `local-images.json` is not valid JSON or breaks its schema |
 | `local_image_invalid` | a local image's context or file is outside the home, not a regular file, too large, or its Dockerfile builds from another base |
 | `local_image_changed` | a pinned file no longer matches its SHA-256, or the entry changed since the draft was saved |
-| `invalid_alias`, `invalid_recipe`, `invalid_recipe_id`, `unsupported_recipe` | draft fields or stored file invalid |
+| `invalid_alias`, `invalid_recipe`, `invalid_recipe_id`, `unsupported_recipe` | draft fields or stored file invalid, or the recipe folder cannot be read |
 | `invalid_placement`, `node_not_configured`, `port_not_allowed`, `model_root_mismatch` | placement does not fit the configured nodes, or the node count does not split the attention or KV heads (tensor) or divide the routed experts (expert parallelism) |
 | `recipe_not_found`, `recipe_busy` | unknown draft; draft is being prepared or deleted |
 | `recipe_prepared` | `DELETE /api/v1/recipes/{id}` on a draft with generated profiles or `node_files_left`; use the journaled delete |

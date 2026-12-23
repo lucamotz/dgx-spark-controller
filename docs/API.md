@@ -577,6 +577,9 @@ resource:
 }
 ```
 
+`GET /api/v1/recipes` answers `400 invalid_recipe` if the folder of the drafts
+cannot be read. A single damaged file is left out and logged.
+
 `status` is `draft`, `preparing`, `prepared`, `failed` or `deleting`.
 Updating, preparing or deleting a draft that is `preparing` or `deleting`
 answers `409 recipe_busy`. Three fields are derived on every read:

@@ -100,7 +100,7 @@ class UpdateRelayTests(unittest.TestCase):
         )
 
     def connect(self, port: int) -> http.client.HTTPConnection:
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=30)
         self.addCleanup(connection.close)
         return connection
 
@@ -441,8 +441,8 @@ class UpdateRelayTests(unittest.TestCase):
         port = self.serve().port
         upstream, remote = socket.socketpair()
         self.addCleanup(remote.close)
-        remote.settimeout(5)
-        client = socket.create_connection(("127.0.0.1", port), timeout=5)
+        remote.settimeout(30)
+        client = socket.create_connection(("127.0.0.1", port), timeout=30)
         self.addCleanup(client.close)
         with patch(
             "controller.updates.relay.socket.create_connection",

@@ -5,18 +5,42 @@
 
 from __future__ import annotations
 
+import os
 import unittest
+from unittest.mock import patch
 
 from catalog_fakes import QWEN_LINK
 from recipe_fakes import RecipeServiceTestCase, recipe_error
 
-from controller.operations import OperationAction, OperationState
+from controller.operations import RECIPE_ACTIONS, OperationAction, OperationState
 from controller.recipes.spec import RecipeError
 from controller.reconcile import Reconciler
 from controller.transport.fake import FakeNodeTransport
 
 
 class RecipeServiceTests(RecipeServiceTestCase):
+    def test_the_list_reads_only_recipe_operations_from_the_journal(self) -> None:
+        # The page polls the list, and the journal keeps every operation.
+        for action in OperationAction:
+            self.journal.create_or_get_operation(
+                action=action,
+                idempotency_key=action.value,
+                request={},
+                node_ids=("spark-a",),
+            )
+        self._create()
+        read = []
+        list_operations = self.journal.list_operations
+
+        def record(*args, **kwargs):
+            operations = list_operations(*args, **kwargs)
+            read.extend(operation.action for operation in operations)
+            return operations
+
+        with patch.object(self.journal, "list_operations", record):
+            self.assertEqual(1, len(self.service.list_drafts()))
+        self.assertCountEqual(RECIPE_ACTIONS, read)
+
     def test_inspect_estimates_only_tensor_parallelism_for_a_dense_model(
         self,
     ) -> None:
@@ -33,6 +57,17 @@ class RecipeServiceTests(RecipeServiceTestCase):
         # The recipe form starts from these and sends them back unchanged.
         suggested = self.service.inspect_model(QWEN_LINK)["suggested"]["settings"]
         self.assertEqual(self._create()["settings"], suggested)
+
+    @unittest.skipIf(os.geteuid() == 0, "root can read every folder")
+    def test_a_folder_that_cannot_be_listed_is_not_an_empty_list(self) -> None:
+        folder = self.root / "recipes"
+        folder.mkdir(mode=0o300)
+        self.addCleanup(folder.chmod, 0o700)
+
+        self.service.recover_interrupted()  # The controller must still start.
+        with recipe_error(self, "invalid_recipe") as refused:
+            self.service.list_drafts()
+        self.assertIn("folder cannot be read", refused.exception.message)
 
     def test_reused_idempotency_key_is_a_conflict_not_a_crash(self) -> None:
         draft = self._create()

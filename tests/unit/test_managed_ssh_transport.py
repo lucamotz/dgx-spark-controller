@@ -353,8 +353,8 @@ def _observe_stubbed_node(
         tools = {
             "awk": f"""for arg in "$@"; do last=$arg; done
 if [ "$last" = /proc/meminfo ]; then
-  # Another locale could print a decimal comma.
-  if [ "${{LC_ALL:-}}" != C ]; then echo 1,28e+11; exit; fi
+  # Another locale could print a decimal comma. A child sees only an exported one.
+  if [ "$(printenv LC_ALL)" != C ]; then echo 1,28e+11; exit; fi
   set -- "$1" {meminfo}
 fi
 exec /usr/bin/awk "$@\"""",
