@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import copy
 import json
+import unittest
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
@@ -20,6 +23,10 @@ DEEPSEEK_LINK = f"https://huggingface.co/{DEEPSEEK_REPO}"
 DEEPSEEK_REVISION = "4f1c0a9e2b7d3c6e8a5f0b1d9c2e7a3f6b8d0c4e"
 DEEPSEEK_WEIGHT_BYTES = 510_290_000_000
 DEEPSEEK_SHARDS = 48
+_DEEPSEEK_SHARD_NAMES = [
+    f"model-{index:05d}-of-{DEEPSEEK_SHARDS:05d}.safetensors"
+    for index in range(1, DEEPSEEK_SHARDS + 1)
+]
 # Routed-expert and Engram embedding bytes in the real 314113f8 checkpoint.
 DEEPSEEK_ROUTED_EXPERT_BYTES = 295_997_276_160
 DEEPSEEK_ENGRAM_TABLE_BYTES = 202_758_032_400
@@ -46,6 +53,23 @@ JUNK = [
 
 def fixture(name: str) -> Any:
     return json.loads((FIXTURES / name).read_text(encoding="utf-8"))
+
+
+@contextmanager
+def expect_error(case: unittest.TestCase, code: str) -> Iterator[Any]:
+    """Expect a ``CatalogError`` with ``code``; yields the ``assertRaises`` context."""
+    with case.assertRaises(CatalogError) as context:
+        yield context
+    case.assertEqual(code, context.exception.code)
+
+
+def model_routes(model: dict[str, Any], config: Any = None) -> dict[str, Any]:
+    """Hub routes for a model API document and, unless ``None``, its config.json."""
+    hub = "https://huggingface.co"
+    routes = {f"{hub}/api/models/{model['id']}?blobs=true": model}
+    if config is not None:
+        routes[f"{hub}/{model['id']}/resolve/{model['sha']}/config.json"] = config
+    return routes
 
 
 class RouteGetJson:
@@ -80,12 +104,7 @@ class RouteGetJson:
 
 
 def safetensors_prefix(tensors: dict[str, int]) -> bytes:
-    """A safetensors file's length field and JSON header for back-to-back tensors.
-
-    Args:
-        tensors: Tensor name to byte size, in file order.
-
-    """
+    """The length field and JSON header of a shard; ``tensors`` maps names to sizes."""
     header: dict[str, Any] = {"__metadata__": {"format": "pt"}}
     offset = 0
     for name, size in tensors.items():
@@ -129,12 +148,9 @@ class RoutePrefix:
 
 def fixture_catalog() -> CatalogClient:
     """A catalog that knows Qwen/Qwen3-8B and vLLM v0.31.0 from recordings."""
-    model = fixture("hf_model_qwen3_8b.json")
-    hub = "https://huggingface.co"
     routes = {
-        f"{hub}/api/models/Qwen/Qwen3-8B?blobs=true": model,
-        f"{hub}/Qwen/Qwen3-8B/resolve/{model['sha']}/config.json": fixture(
-            "hf_config_qwen3_8b.json"
+        **model_routes(
+            fixture("hf_model_qwen3_8b.json"), fixture("hf_config_qwen3_8b.json")
         ),
         "https://api.github.com/repos/vllm-project/vllm/releases?per_page=30": (
             fixture("gh_vllm_releases.json")
@@ -155,6 +171,7 @@ def deepseek_shard_headers() -> RoutePrefix:
     """DeepSeek V4.1 Flash shard headers with the real checkpoint's routed-expert
     and Engram embedding bytes."""
     shards = zip(
+        _DEEPSEEK_SHARD_NAMES,
         _deepseek_per_shard(DEEPSEEK_WEIGHT_BYTES),
         _deepseek_per_shard(DEEPSEEK_ROUTED_EXPERT_BYTES),
         _deepseek_per_shard(DEEPSEEK_ENGRAM_TABLE_BYTES),
@@ -163,17 +180,15 @@ def deepseek_shard_headers() -> RoutePrefix:
     root = f"https://huggingface.co/{DEEPSEEK_REPO}/resolve/{DEEPSEEK_REVISION}"
     return RoutePrefix(
         {
-            f"{root}/model-{index:05d}-of-{DEEPSEEK_SHARDS:05d}.safetensors": (
-                safetensors_prefix(
-                    {
-                        f"layers.{index}.ffn.experts.0.w1.weight": routed,
-                        f"layers.{index}.engram.embed.weight": engram,
-                        # The rest of the shard, less room for this header.
-                        f"layers.{index}.attn.wq.weight": size - routed - engram - 4096,
-                    }
-                )
+            f"{root}/{name}": safetensors_prefix(
+                {
+                    "layers.1.ffn.experts.0.w1.weight": routed,
+                    "layers.1.engram.embed.weight": engram,
+                    # The rest of the shard, less room for this header.
+                    "layers.1.attn.wq.weight": size - routed - engram - 4096,
+                }
             )
-            for index, (size, routed, engram) in enumerate(shards, 1)
+            for name, size, routed, engram in shards
         }
     )
 
@@ -183,28 +198,18 @@ def deepseek_catalog(shard_headers: RoutePrefix | None = None) -> CatalogClient:
 
     Like the real checkpoint, ``config.json`` nests the text model, and with it
     ``engram_layer_ids``, under ``text_config``.
-
-    Args:
-        shard_headers: Header routes; ``deepseek_shard_headers()`` by default.
-
     """
     sizes = _deepseek_per_shard(DEEPSEEK_WEIGHT_BYTES)
     model = {
         "id": DEEPSEEK_REPO,
         "sha": DEEPSEEK_REVISION,
-        "private": False,
-        "gated": False,
         "config": {"architectures": ["DeepseekV41ForCausalLM"]},
         "siblings": [
             {"rfilename": "config.json", "size": 4_096},
             {"rfilename": "model.safetensors.index.json", "size": 2_000_000},
             *(
-                {
-                    "rfilename": f"model-{index:05d}-of-{DEEPSEEK_SHARDS:05d}"
-                    ".safetensors",
-                    "size": size,
-                }
-                for index, size in enumerate(sizes, 1)
+                {"rfilename": name, "size": size}
+                for name, size in zip(_DEEPSEEK_SHARD_NAMES, sizes, strict=True)
             ),
         ],
     }
@@ -218,13 +223,8 @@ def deepseek_catalog(shard_headers: RoutePrefix | None = None) -> CatalogClient:
             "engram_layer_ids": [1, 14],
         },
     }
-    hub = "https://huggingface.co"
-    routes = {
-        f"{hub}/api/models/{DEEPSEEK_REPO}?blobs=true": model,
-        f"{hub}/{DEEPSEEK_REPO}/resolve/{DEEPSEEK_REVISION}/config.json": config,
-    }
     return CatalogClient(
         env={},
-        get_json=RouteGetJson(routes),
+        get_json=RouteGetJson(model_routes(model, config)),
         get_prefix=shard_headers or deepseek_shard_headers(),
     )

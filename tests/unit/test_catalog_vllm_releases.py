@@ -3,22 +3,14 @@
 
 """Offline tests for vLLM release listing and arm64 image pinning."""
 
-import copy
 import json
 import random
 import unittest
 
-from catalog_fakes import JUNK, RouteGetJson, fixture
+from catalog_fakes import JUNK, RouteGetJson, expect_error, fixture
 
-from controller.catalog import vllm_releases
 from controller.catalog.http import CatalogError
-from controller.catalog.vllm_releases import (
-    IMAGE_REPOSITORY,
-    RuntimeImage,
-    VllmRelease,
-    list_releases,
-    resolve_release_image,
-)
+from controller.catalog.vllm_releases import list_releases, resolve_release_image
 
 SECRET = "ghp_TOPSECRETtokenValue123"
 RELEASES_URL = "https://api.github.com/repos/vllm-project/vllm/releases?per_page=30"
@@ -116,25 +108,22 @@ class ListReleasesTests(unittest.TestCase):
         self.assertNotIn(SECRET, rendered)
         for token in (f"{SECRET}\n", "", 5):
             with self.subTest(token=repr(token)[:12]):
-                with self.assertRaises(CatalogError) as context:
+                with expect_error(self, "invalid_token") as context:
                     list_releases(token=token, get_json=upstream)
-                self.assertEqual("invalid_token", context.exception.code)
                 self.assertNotIn(SECRET, str(context.exception))
         denied = RouteGetJson(
             {RELEASES_URL: CatalogError("upstream_unauthorized", "x", status=401)}
         )
-        with self.assertRaises(CatalogError) as context:
+        with expect_error(self, "upstream_unauthorized") as context:
             list_releases(token=SECRET, get_json=denied)
-        self.assertEqual("upstream_unauthorized", context.exception.code)
         self.assertIn("GITHUB_TOKEN", context.exception.remediation)
         self.assertNotIn(SECRET, str(context.exception) + context.exception.remediation)
 
     def test_upstream_errors_propagate(self):
         for code in ("upstream_rate_limited", "upstream_unavailable", "not_found"):
             upstream = RouteGetJson({RELEASES_URL: CatalogError(code, "x")})
-            with self.subTest(code=code), self.assertRaises(CatalogError) as context:
+            with self.subTest(code=code), expect_error(self, code):
                 list_releases(get_json=upstream)
-            self.assertEqual(code, context.exception.code)
 
     def test_drafts_nightlies_and_prereleases(self):
         data = [
@@ -254,35 +243,29 @@ class ListReleasesTests(unittest.TestCase):
             ),
         }
         for label, data in cases.items():
-            with self.subTest(label=label), self.assertRaises(CatalogError) as context:
+            with self.subTest(label=label), expect_error(self, "upstream_unavailable"):
                 _list(data)
-            self.assertEqual("upstream_unavailable", context.exception.code)
 
     def test_junk_values_never_escape_as_python_errors(self):
-        attempts = 0
         keys = ["tag_name", "name", "draft", "prerelease", "published_at", "html_url"]
-        for key in keys + ["assets"]:
-            for junk in JUNK:
-                data = releases()
-                data[0][key] = copy.deepcopy(junk)
-                attempts += self._attempt(data)
-        for key in ["name", "size", "digest", "state", "browser_download_url"]:
-            for junk in JUNK:
-                data = releases()
-                data[0]["assets"][6][key] = copy.deepcopy(junk)
-                attempts += self._attempt(data)
+        wheel_keys = ["name", "size", "digest", "state", "browser_download_url"]
         for junk in JUNK:
-            attempts += self._attempt(copy.deepcopy(junk))
-        self.assertGreater(attempts, 100)
+            for key in [*keys, "assets"]:
+                data = releases()
+                data[0][key] = junk
+                self._attempt(data)
+            for key in wheel_keys:
+                data = releases()
+                data[0]["assets"][6][key] = junk
+                self._attempt(data)
+            self._attempt(junk)
 
     def _attempt(self, data):
         try:
             result = _list(data, include_prereleases=True)
         except CatalogError:
-            return 1
-        self.assertTrue(all(isinstance(item, VllmRelease) for item in result))
+            return
         json.dumps([item.to_dict() for item in result])
-        return 1
 
     def test_to_dict_is_json_ready(self):
         data = _list(releases())[0].to_dict()
@@ -314,7 +297,6 @@ class ResolveReleaseImageTests(unittest.TestCase):
         upstream, image = self._resolve(
             {f"{TAG_URL}v0.31.0": fixture("dockerhub_tag_v0.31.0.json")}
         )
-        self.assertIsInstance(image, RuntimeImage)
         self.assertEqual([f"{TAG_URL}v0.31.0"], upstream.urls)
         self.assertEqual(
             ("v0.31.0", "v0.31.0", "default"),
@@ -323,7 +305,7 @@ class ResolveReleaseImageTests(unittest.TestCase):
         self.assertEqual(
             (INDEX_V0310, ARM64_V0310), (image.index_digest, image.arm64_digest)
         )
-        self.assertEqual(f"{IMAGE_REPOSITORY}@{ARM64_V0310}", image.reference)
+        self.assertEqual(f"vllm/vllm-openai@{ARM64_V0310}", image.reference)
 
     def test_cuda_variant_selects_suffixed_tag(self):
         _, image = self._resolve(
@@ -354,10 +336,9 @@ class ResolveReleaseImageTests(unittest.TestCase):
             upstream = RouteGetJson({f"{TAG_URL}{docker_tag}": response})
             with (
                 self.subTest(tag=docker_tag),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "runtime_image_unavailable") as context,
             ):
                 resolve_release_image(tag, cuda_variant=variant, get_json=upstream)
-            self.assertEqual("runtime_image_unavailable", context.exception.code)
             self.assertIn("another vLLM release", context.exception.remediation)
 
     def test_arm64_selection_rules(self):
@@ -383,15 +364,15 @@ class ResolveReleaseImageTests(unittest.TestCase):
             data = dict(base, images=images)
             with (
                 self.subTest(images=images),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "runtime_image_unavailable"),
             ):
                 self._resolve({f"{TAG_URL}v0.31.0": data})
-            self.assertEqual("runtime_image_unavailable", context.exception.code)
 
     def test_invalid_input_is_rejected_before_any_request(self):
         upstream = RouteGetJson({})
         tags = [
             "0.31.0",
+            "vv0.31.0",
             "v0.31",
             "v0.31.0-cu129",
             "latest",
@@ -405,22 +386,20 @@ class ResolveReleaseImageTests(unittest.TestCase):
             "v0.31.0.dev1",
         ]
         for tag in tags:
-            with self.subTest(tag=tag), self.assertRaises(CatalogError) as context:
+            with self.subTest(tag=tag), expect_error(self, "invalid_release_tag"):
                 resolve_release_image(tag, get_json=upstream)
-            self.assertEqual("invalid_release_tag", context.exception.code)
         for variant in ("cu118", "", None, "default ", "CU129", "cu129;id"):
             with (
                 self.subTest(variant=variant),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "invalid_cuda_variant"),
             ):
                 resolve_release_image(
                     "v0.31.0", cuda_variant=variant, get_json=upstream
                 )
-            self.assertEqual("invalid_cuda_variant", context.exception.code)
         self.assertEqual([], upstream.calls)
 
     def test_prerelease_and_post_tags_are_accepted(self):
-        for tag in ("v0.12.0rc1", "v0.11.0.post1"):
+        for tag in ("v1.0.0", "v0.12.0rc1", "v0.11.0.post1", "v0.9.2.post2rc3"):
             data = dict(fixture("dockerhub_tag_v0.31.0.json"), name=tag)
             _, image = self._resolve({f"{TAG_URL}{tag}": data}, tag=tag)
             self.assertEqual(tag, image.release_tag)
@@ -443,29 +422,24 @@ class ResolveReleaseImageTests(unittest.TestCase):
             "arm64 digest bad": dict(base, images=[dict(arm, digest="sha256:xyz")]),
         }
         for label, data in cases.items():
-            with self.subTest(label=label), self.assertRaises(CatalogError) as context:
+            with self.subTest(label=label), expect_error(self, "upstream_unavailable"):
                 self._resolve({f"{TAG_URL}v0.31.0": data})
-            self.assertEqual("upstream_unavailable", context.exception.code)
 
     def test_upstream_errors_propagate(self):
         for code in ("upstream_rate_limited", "upstream_unavailable"):
             upstream = RouteGetJson({f"{TAG_URL}v0.31.0": CatalogError(code, "x")})
-            with self.subTest(code=code), self.assertRaises(CatalogError) as context:
+            with self.subTest(code=code), expect_error(self, code):
                 resolve_release_image("v0.31.0", get_json=upstream)
-            self.assertEqual(code, context.exception.code)
 
     def test_junk_values_never_escape_as_python_errors(self):
         base = fixture("dockerhub_tag_v0.31.0.json")
-        for key in ("name", "digest", "images"):
-            for junk in JUNK:
-                self._attempt(dict(base, **{key: copy.deepcopy(junk)}))
-        for key in ("architecture", "os", "variant", "digest"):
-            for junk in JUNK:
-                images = copy.deepcopy(base["images"])
-                images[1][key] = copy.deepcopy(junk)
-                self._attempt(dict(base, images=images))
+        amd64, arm64 = base["images"]
         for junk in JUNK:
-            self._attempt(copy.deepcopy(junk))
+            for key in ("name", "digest", "images"):
+                self._attempt({**base, key: junk})
+            for key in ("architecture", "os", "variant", "digest"):
+                self._attempt({**base, "images": [amd64, {**arm64, key: junk}]})
+            self._attempt(junk)
 
     def _attempt(self, data):
         try:
@@ -473,17 +447,7 @@ class ResolveReleaseImageTests(unittest.TestCase):
         except CatalogError:
             return
         self.assertRegex(image.arm64_digest, r"^sha256:[0-9a-f]{64}$")
-        self.assertEqual(f"{IMAGE_REPOSITORY}@{image.arm64_digest}", image.reference)
-
-
-class ModuleContractTests(unittest.TestCase):
-    def test_release_tag_pattern(self):
-        good = ["v0.31.0", "v1.0.0", "v0.11.0.post1", "v0.12.0rc1", "v0.9.2.post2rc3"]
-        bad = ["v0.31", "0.31.0", "v0.31.0-cu129", "v0.31.0.dev0", "vv0.31.0"]
-        for tag in good:
-            self.assertIsNotNone(vllm_releases.RELEASE_TAG_RE.fullmatch(tag))
-        for tag in bad:
-            self.assertIsNone(vllm_releases.RELEASE_TAG_RE.fullmatch(tag))
+        self.assertEqual(f"vllm/vllm-openai@{image.arm64_digest}", image.reference)
 
 
 if __name__ == "__main__":
