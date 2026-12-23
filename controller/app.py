@@ -34,6 +34,7 @@ from controller.domain import (
     NodeConfig,
     profile_matches_node,
 )
+from controller.errors import ControllerError
 from controller.operations import (
     RECIPE_ACTIONS,
     DeploymentRecord,
@@ -77,7 +78,7 @@ _IDEMPOTENCY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
 OperationRunner = Callable[[str], object]
 
 
-class ApplicationError(ValueError):
+class ApplicationError(ControllerError, ValueError):
     """A safe, status-aware error suitable for the stable API envelope."""
 
     def __init__(
@@ -90,10 +91,7 @@ class ApplicationError(ValueError):
         retryable: bool = False,
         operation_id: str | None = None,
     ) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.remediation = remediation
+        super().__init__(code, message, remediation)
         self.status = status
         self.retryable = retryable
         self.operation_id = operation_id

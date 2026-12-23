@@ -39,12 +39,11 @@ A report never starts or stops a process.
 
 from __future__ import annotations
 
-import json
 import re
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime, timedelta
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -61,7 +60,7 @@ from controller.operations import (
     utc_now,
 )
 from controller.orchestrator import OperationOrchestrator
-from controller.paths import write_private_file
+from controller.paths import write_private_json
 from controller.persistence import OperationJournal
 from controller.projection import ProjectionError, validate_placement
 from controller.resources import (
@@ -493,9 +492,7 @@ class CrashReporter:
             if metrics is None
             else [redact_secrets(line)[:_LOG_LINE_CHARS] for line in metrics],
         }
-        write_private_file(
-            path, json.dumps(bundle, indent=2) + "\n", prefix=".crash-report-"
-        )
+        write_private_json(path, bundle)
         return f"{self._bundle_dir.name}/{path.name}"
 
     def _decide(
@@ -574,10 +571,7 @@ class CrashReporter:
                 f"{record.id} ran on, so the watchdog does not load it.",
                 error.remediation,
             )
-        now = datetime.now(UTC)
-        cutoff = (now - timedelta(seconds=policy.window_s)).isoformat(
-            timespec="milliseconds"
-        )
+        cutoff = utc_now(-policy.window_s)
         attempts = [
             other
             for other in self.journal.list_operations()
@@ -618,17 +612,13 @@ class CrashReporter:
                 "catalog": self.catalog,
                 "attempt": attempt,
                 "max_attempts": policy.max_attempts,
-                "not_before": (now + timedelta(seconds=delay)).isoformat(
-                    timespec="milliseconds"
-                ),
+                "not_before": utc_now(delay),
             },
         )
 
     def _flapping(self, record: DeploymentRecord) -> bool:
         """Whether earlier reports found the deployment ready often enough."""
-        cutoff = (datetime.now(UTC) - timedelta(hours=1)).isoformat(
-            timespec="milliseconds"
-        )
+        cutoff = utc_now(-3600)
         earlier = [
             other
             for other in self.journal.list_operations()

@@ -20,11 +20,16 @@ from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from controller.domain import (
+    COMMIT_RE,
+    DIGEST_RE,
     ENGRAM_DISK_OFFLOAD,
     LOCAL_IMAGE_FEATURES,
     LOCAL_IMAGE_ID_RE,
+    RELEASE_TAG_RE,
+    SHA256_RE,
 )
 from controller.domain import ID_RE as NODE_ID_RE
+from controller.errors import ControllerError
 
 RECIPE_SCHEMA_VERSION = 1
 DRAFT_ID_RE = re.compile(r"r-[0-9a-f]{12}\Z")
@@ -32,12 +37,8 @@ ALIAS_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 REPO_ID_RE = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]{0,95}/[A-Za-z0-9][A-Za-z0-9._-]{0,95}\Z"
 )
-COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
-RELEASE_TAG_RE = re.compile(r"v\d+\.\d+\.\d+(?:\.post\d+)?(?:rc\d+)?\Z")
 IMAGE_REFERENCE_RE = re.compile(r"vllm/vllm-openai@sha256:[0-9a-f]{64}\Z")
-DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 PARSER_RE = re.compile(r"[a-z0-9_]{1,40}\Z")
-SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
 LOCAL_IMAGE_REPOSITORY = "dgx-spark-controller/vllm-local"
 KV_CACHE_DTYPES = ("auto", "fp8", "fp8_e4m3", "fp8_e5m2")
 PARALLELISM_MODES = ("tensor", "expert")
@@ -56,15 +57,14 @@ BUSY_STATES = frozenset({"preparing", "deleting"})
 DISPLAY_NAME_RE = re.compile(r"[^\x00-\x1f\x7f]{1,120}\Z")
 
 
-class RecipeError(ValueError):
+class RecipeError(ControllerError, ValueError):
     """A safe, user-facing recipe validation error."""
 
     def __init__(self, code: str, message: str, remediation: str = "") -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.remediation = (
-            remediation or "Correct the highlighted recipe field and save again."
+        super().__init__(
+            code,
+            message,
+            remediation or "Correct the highlighted recipe field and save again.",
         )
 
 

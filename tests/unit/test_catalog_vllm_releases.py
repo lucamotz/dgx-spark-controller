@@ -492,9 +492,9 @@ class ModuleContractTests(unittest.TestCase):
         good = ["v0.31.0", "v1.0.0", "v0.11.0.post1", "v0.12.0rc1", "v0.9.2.post2rc3"]
         bad = ["v0.31", "0.31.0", "v0.31.0-cu129", "v0.31.0.dev0", "vv0.31.0"]
         for tag in good:
-            self.assertRegex(tag, vllm_releases.RELEASE_TAG_RE)
+            self.assertIsNotNone(vllm_releases.RELEASE_TAG_RE.fullmatch(tag))
         for tag in bad:
-            self.assertNotRegex(tag, vllm_releases.RELEASE_TAG_RE)
+            self.assertIsNone(vllm_releases.RELEASE_TAG_RE.fullmatch(tag))
 
 
 if __name__ == "__main__":

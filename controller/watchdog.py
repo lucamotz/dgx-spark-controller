@@ -76,7 +76,7 @@ from controller.operations import (
     OperationState,
     utc_now,
 )
-from controller.paths import write_private_file
+from controller.paths import write_private_json
 from controller.resources import operation_deployment_id, safe_text
 from controller.transport.base import CanaryRequest, CopyResult, copy_prompt
 
@@ -258,10 +258,8 @@ class DeploymentWatchdog:
                 'Send {"paused": true} or {"paused": false}.',
             )
         with self._mutex:
-            write_private_file(
-                self._state_path,
-                json.dumps({"schema_version": 1, "paused": body["paused"]}) + "\n",
-                prefix=".watchdog-",
+            write_private_json(
+                self._state_path, {"schema_version": 1, "paused": body["paused"]}
             )
             self._paused = body["paused"]
             self._suspects.clear()

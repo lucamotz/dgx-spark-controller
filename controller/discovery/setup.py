@@ -35,7 +35,7 @@ from controller.discovery.identify import (
 )
 from controller.discovery.network import DiscoveryError
 from controller.domain import ID_RE as NODE_ID_RE
-from controller.paths import AppPaths, write_private_file
+from controller.paths import AppPaths, write_private_json
 
 MODEL_ROOT_RE = re.compile(r"/[A-Za-z0-9._/-]{1,200}\Z")
 IDENTITY_TTL_SECONDS = 30 * 60
@@ -547,9 +547,7 @@ class SetupService:
             backup = target.with_name(f"nodes.json.bak-{int(self._clock())}")
             backup.write_bytes(target.read_bytes())
             os.chmod(backup, 0o600)
-        write_private_file(
-            target, json.dumps(document, indent=2) + "\n", prefix=".nodes-"
-        )
+        write_private_json(target, document)
 
 
 class FakeDiscoveryBackend:

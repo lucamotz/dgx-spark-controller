@@ -35,6 +35,7 @@ from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
+from controller.domain import DIGEST_RE
 from controller.recipes.render import (
     CACHE_VOLUME,
     MODEL_DIR_RE,
@@ -43,7 +44,7 @@ from controller.recipes.render import (
     is_generated_profile_id,
     working_directory_for,
 )
-from controller.recipes.spec import DIGEST_RE, IMAGE_REFERENCE_RE
+from controller.recipes.spec import IMAGE_REFERENCE_RE
 from controller.transport.base import CommandResult
 from controller.transport.ssh import SSHExecutionError, SSHExecutor
 

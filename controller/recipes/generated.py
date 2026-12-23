@@ -11,7 +11,6 @@ anything else in the directory is ignored.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -19,7 +18,7 @@ from typing import Any
 
 from controller.config import ConfigError, load_profile
 from controller.domain import ModelProfile
-from controller.paths import write_private_file
+from controller.paths import write_private_json
 from controller.recipes.nodeops import PREPARE_ID_RE
 from controller.recipes.render import is_generated_profile_id
 from controller.recipes.spec import RecipeDraft
@@ -98,7 +97,5 @@ class GeneratedProfileStore:
     def write(self, profile_id: str, document: Mapping[str, Any]) -> Path:
         """Register a profile document; the file is private to this user."""
         target = self.path(profile_id)
-        write_private_file(
-            target, json.dumps(document, indent=2) + "\n", prefix=".profile-"
-        )
+        write_private_json(target, document)
         return target

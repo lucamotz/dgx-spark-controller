@@ -33,6 +33,8 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from typing import Any
 
+from controller.domain import COMMIT_RE
+
 from . import http
 from .http import CatalogError
 
@@ -57,7 +59,6 @@ MAX_HEADER_SHARDS = 256
 
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
 _REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
-_COMMIT_RE = re.compile(r"^[0-9a-f]{40}$")
 _COMMIT_LINK_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ARCHITECTURE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
@@ -944,10 +945,10 @@ def fetch_model_info(
     malformed: list[str] = []
     repo_id = _canonical_repo_id(data, ref, warnings)
     sha = data.get("sha")
-    if not isinstance(sha, str) or not _COMMIT_RE.fullmatch(sha):
+    if not isinstance(sha, str) or not COMMIT_RE.fullmatch(sha):
         raise _shape_error("the resolved commit is not a 40-hex lowercase sha")
     requested = ref.revision if ref.revision is not None else "main"
-    pinned_request = ref.revision is not None and _COMMIT_RE.fullmatch(
+    pinned_request = ref.revision is not None and COMMIT_RE.fullmatch(
         ref.revision.lower()
     )
     if pinned_request and sha != requested.lower():

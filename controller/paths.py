@@ -18,6 +18,7 @@ Nothing in this module connects to a node or reads a secret.
 from __future__ import annotations
 
 import contextlib
+import json
 import os
 import sys
 import tempfile
@@ -101,7 +102,7 @@ class AppPaths:
         return self
 
 
-def write_private_file(path: Path, payload: str, *, prefix: str) -> None:
+def write_private_file(path: Path, payload: str) -> None:
     """Atomically replace ``path`` with ``payload``, readable only by this user.
 
     The parent directory is created with mode 0700 when it is missing, the data
@@ -110,7 +111,7 @@ def write_private_file(path: Path, payload: str, *, prefix: str) -> None:
     """
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     handle, temporary = tempfile.mkstemp(
-        prefix=prefix, suffix=path.suffix, dir=path.parent
+        prefix=f".{path.stem}-", suffix=path.suffix, dir=path.parent
     )
     try:
         with os.fdopen(handle, "w", encoding="utf-8") as stream:
@@ -123,6 +124,11 @@ def write_private_file(path: Path, payload: str, *, prefix: str) -> None:
         with contextlib.suppress(FileNotFoundError):
             os.unlink(temporary)
         raise
+
+
+def write_private_json(path: Path, document: object) -> None:
+    """Write ``document`` as indented JSON with ``write_private_file``."""
+    write_private_file(path, json.dumps(document, indent=2) + "\n")
 
 
 def xdg_base_dir(environment: Mapping[str, str], name: str) -> Path | None:

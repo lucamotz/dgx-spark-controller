@@ -11,7 +11,7 @@ import threading
 from pathlib import Path
 
 from controller.operations import utc_now
-from controller.paths import write_private_file
+from controller.paths import write_private_json
 from controller.recipes.spec import DRAFT_ID_RE, RecipeDraft, RecipeError
 
 
@@ -70,9 +70,8 @@ class RecipeStore:
             updated_at=now,
         )
         path = self._path(stored.draft_id)
-        payload = json.dumps(stored.to_dict(), indent=2, sort_keys=True) + "\n"
         with self._mutex:
-            write_private_file(path, payload, prefix=".recipe-")
+            write_private_json(path, stored.to_dict())
         return stored
 
     def delete(self, draft_id: str) -> None:

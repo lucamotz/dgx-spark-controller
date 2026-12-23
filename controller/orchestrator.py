@@ -203,10 +203,10 @@ class OperationOrchestrator:
                 "unsupported_action", f"Cannot execute action {operation.action.value}."
             )
         except OperationError as error:
-            return self._finish_error(operation.id, error)
+            return self.journal.finish_with_error(operation.id, error)
         except Exception as error:  # pragma: no cover
             # Last resort: a claimed operation must never stay running.
-            return self._finish_error(
+            return self.journal.finish_with_error(
                 operation.id,
                 OperationError(
                     "internal_error",
@@ -228,7 +228,7 @@ class OperationOrchestrator:
                     return self._rollback_load(
                         operation.id, spec, progress.started, progress.replaced, error
                     )
-                return self._finish_error(operation.id, error)
+                return self.journal.finish_with_error(operation.id, error)
 
     def _load(
         self, operation_id: str, spec: DeploymentSpec, progress: _Progress
@@ -493,7 +493,7 @@ class OperationOrchestrator:
     ) -> OperationRecord:
         deployment = self.journal.get_deployment(deployment_id)
         if deployment is None:
-            return self._finish_error(
+            return self.journal.finish_with_error(
                 operation.id,
                 OperationError(
                     "unknown_deployment",
@@ -508,9 +508,11 @@ class OperationOrchestrator:
                 return self._unload(operation.id, deployment_id, spec, progress)
             except OperationError as error:
                 if not progress.mutated:
-                    return self._finish_error(operation.id, error)
+                    return self.journal.finish_with_error(operation.id, error)
                 self._mark_uncertain(spec, operation.id)
-                return self._finish_error(operation.id, error, needs_attention=True)
+                return self.journal.finish_with_error(
+                    operation.id, error, needs_attention=True
+                )
 
     def _unload(
         self,
@@ -636,7 +638,7 @@ class OperationOrchestrator:
             except OperationError as error:
                 if progress.mutated:
                     self._mark_uncertain(spec, operation.id)
-                return self._finish_error(
+                return self.journal.finish_with_error(
                     operation.id, error, needs_attention=progress.mutated
                 )
 
@@ -983,7 +985,7 @@ class OperationOrchestrator:
             evidence["completion_canary"] = original_error.evidence
         if rollback_errors:
             detail = " ".join(problem.rstrip(".") + "." for problem in rollback_errors)
-            return self._finish_error(
+            return self.journal.finish_with_error(
                 operation_id,
                 OperationError(
                     "rollback_incomplete",
@@ -994,7 +996,7 @@ class OperationOrchestrator:
                 needs_attention=True,
                 result=evidence or None,
             )
-        return self._finish_error(
+        return self.journal.finish_with_error(
             operation_id,
             original_error,
             result={
@@ -1461,31 +1463,6 @@ class OperationOrchestrator:
                 created_at=existing.created_at if existing else now,
                 updated_at=now,
             )
-        )
-
-    def _finish_error(
-        self,
-        operation_id: str,
-        error: OperationError,
-        *,
-        needs_attention: bool = False,
-        result: Mapping[str, Any] | None = None,
-    ) -> OperationRecord:
-        state = (
-            OperationState.NEEDS_ATTENTION if needs_attention else OperationState.FAILED
-        )
-        current = self.journal.get_operation(operation_id)
-        assert current is not None
-        if current.state.terminal:
-            return current
-        return self.journal.finish(
-            operation_id,
-            state=state,
-            code="operation_needs_attention" if needs_attention else "operation_failed",
-            message=error.message,
-            result=result,
-            error_code=error.code,
-            remediation=error.remediation,
         )
 
     def _mark_uncertain(self, spec: DeploymentSpec, operation_id: str) -> None:

@@ -154,38 +154,22 @@ class ClusterUpdateEngine:
                 "Check the controller's connection to the nodes and that port "
                 "18877 is free on every node, then retry.",
             )
-            return self._finish(
-                operation_id,
-                OperationState.NEEDS_ATTENTION
-                if progress.mutated
-                else OperationState.FAILED,
-                failure,
-                progress,
-            )
         except OperationError as error:
-            return self._finish(
-                operation_id,
-                OperationState.NEEDS_ATTENTION
-                if progress.mutated
-                else OperationState.FAILED,
-                error,
-                progress,
-            )
+            failure = error
         except Exception as error:  # pragma: no cover - last resort
             # A claimed update must never stay running or hide a stopped model.
-            return self._finish(
-                operation_id,
-                OperationState.NEEDS_ATTENTION
-                if progress.mutated
-                else OperationState.FAILED,
-                OperationError(
-                    "internal_error",
-                    f"Unexpected update engine error: {error}",
-                    "Inspect the operation events and the nodes, then load the "
-                    "previous profile if it is not serving.",
-                ),
-                progress,
+            failure = OperationError(
+                "internal_error",
+                f"Unexpected update engine error: {error}",
+                "Inspect the operation events and the nodes, then load the "
+                "previous profile if it is not serving.",
             )
+        return self.journal.finish_with_error(
+            operation_id,
+            failure,
+            needs_attention=progress.mutated,
+            result=self._result(progress) if progress.mutated else None,
+        )
 
     def _update(
         self, operation_id: str, node_ids: Sequence[str], progress: _Progress
@@ -601,28 +585,6 @@ class ClusterUpdateEngine:
         if progress.canary is not None:
             result["completion_canary"] = progress.canary
         return result
-
-    def _finish(
-        self,
-        operation_id: str,
-        state: OperationState,
-        error: OperationError,
-        progress: _Progress,
-    ) -> OperationRecord:
-        current = self.journal.get_operation(operation_id)
-        if current is not None and current.state.terminal:
-            return current
-        return self.journal.finish(
-            operation_id,
-            state=state,
-            code="operation_needs_attention"
-            if state is OperationState.NEEDS_ATTENTION
-            else "operation_failed",
-            message=error.message,
-            result=self._result(progress) if progress.mutated else None,
-            error_code=error.code,
-            remediation=error.remediation,
-        )
 
     def _progress(
         self, operation_id: str, message: str, statuses: Mapping[str, RunStatus]

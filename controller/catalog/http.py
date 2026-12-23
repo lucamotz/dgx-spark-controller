@@ -56,6 +56,8 @@ from collections.abc import Callable, Hashable, Iterator, Mapping
 from http.client import HTTPMessage
 from typing import Any, TypeGuard, TypeVar
 
+from controller.errors import ControllerError
+
 USER_AGENT = "dgx-spark-controller/0.2"
 MAX_JSON_DEPTH = 64
 ALLOWED_HOSTS = frozenset({"huggingface.co", "api.github.com", "hub.docker.com"})
@@ -76,13 +78,10 @@ _TOO_LARGE_REMEDIATION = (
 _V = TypeVar("_V")
 
 
-class CatalogError(Exception):
-    """A safe, user-facing catalog failure with a stable machine code.
+class CatalogError(ControllerError):
+    """A catalog failure; its message never contains header values.
 
     Attributes:
-        code: Stable machine-readable error code, e.g. ``model_gated``.
-        message: Operator-facing description; never contains header values.
-        remediation: Operator-facing next step, possibly empty.
         status: Upstream HTTP status when one was received.
         upstream_code: Sanitized upstream error token such as Hugging Face's
             ``X-Error-Code`` (``GatedRepo``, ``RepoNotFound``).
@@ -98,12 +97,9 @@ class CatalogError(Exception):
         status: int | None = None,
         upstream_code: str | None = None,
     ) -> None:
-        self.code = code
-        self.message = message
-        self.remediation = remediation
+        super().__init__(code, message, remediation)
         self.status = status
         self.upstream_code = upstream_code
-        super().__init__(f"{message} ({code})")
 
 
 def _host_not_allowed(message: str) -> CatalogError:

@@ -584,7 +584,6 @@ class KnownHostsStore:
                 write_private_file(
                     self.path,
                     "".join(f"{line}\n" for line in [*lines, *additions]),
-                    prefix=".known_hosts.",
                 )
 
     def trusted_keys(self, host: str, port: int = DEFAULT_SSH_PORT) -> list[HostKey]:

@@ -19,6 +19,11 @@ from enum import Enum
 
 # Node, profile and artifact identifiers in configuration and API payloads.
 ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}\Z")
+# Lowercase only, as Hugging Face, Docker and GitHub write them.
+SHA256_RE = re.compile(r"[0-9a-f]{64}\Z")
+DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
+COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
+RELEASE_TAG_RE = re.compile(r"v\d+\.\d+\.\d+(?:\.post\d+)?(?:rc\d+)?\Z")
 # Local image ids also name a Docker tag, which allows 128 characters in all.
 LOCAL_IMAGE_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
 ENGRAM_DISK_OFFLOAD = "engram-disk-offload"

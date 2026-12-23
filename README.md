@@ -105,7 +105,7 @@ Details: [docs/SECURITY.md](docs/SECURITY.md) and
 
 The project follows the vLLM project's quality bar: ruff (lint and format,
 88 columns), mypy, typos, markdownlint, shellcheck, actionlint, SPDX headers,
-Google-style docstrings, pytest, and DCO sign-off.
+brief docstrings, pytest, and DCO sign-off.
 
 ```bash
 uv pip install --python .venv/bin/python -e '.[dev]'

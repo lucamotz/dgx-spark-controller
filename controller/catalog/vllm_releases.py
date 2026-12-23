@@ -29,10 +29,11 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from controller.domain import DIGEST_RE, RELEASE_TAG_RE
+
 from . import http
 from .http import CatalogError
 
-RELEASE_TAG_RE = re.compile(r"^v\d+\.\d+\.\d+(?:\.post\d+)?(?:rc\d+)?$")
 GITHUB_RELEASES_URL = "https://api.github.com/repos/vllm-project/vllm/releases"
 RELEASE_HTML_PREFIX = "https://github.com/vllm-project/vllm/releases/tag/"
 RELEASE_DOWNLOAD_PREFIX = "https://github.com/vllm-project/vllm/releases/download/"
@@ -44,7 +45,6 @@ MAX_WHEEL_BYTES = 2**40
 RELEASES_MAX_BYTES = 8 * 1024 * 1024
 TAG_MAX_BYTES = 1024 * 1024
 
-_DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 _TIMESTAMP_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$")
 _WHEEL_RE = re.compile(
     r"^vllm-(?P<version>\d+\.\d+\.\d+(?:\.post\d+)?(?:rc\d+)?)"
@@ -205,7 +205,7 @@ def _wheel(asset: dict[str, Any], tag: str, version: str) -> WheelAsset | None:
     digest = asset.get("digest")
     sha256: str | None = None
     if digest is not None:
-        if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+        if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
             raise _github_shape_error("a wheel asset has a malformed digest")
         sha256 = digest.split(":", 1)[1]
     url = asset.get("browser_download_url")
@@ -352,7 +352,7 @@ def _arm64_digest(images: Any, docker_tag: str) -> str:
         if image.get("variant") not in _ARM64_VARIANTS:
             continue
         digest = image.get("digest")
-        if not isinstance(digest, str) or not _DIGEST_RE.fullmatch(digest):
+        if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
             raise _docker_shape_error("the linux/arm64 digest is missing or malformed")
         candidates.add(digest)
     if not candidates:
@@ -431,7 +431,7 @@ def resolve_release_image(
     if name is not None and name != docker_tag:
         raise _docker_shape_error("the tag document names a different tag")
     index_digest = data.get("digest")
-    if not isinstance(index_digest, str) or not _DIGEST_RE.fullmatch(index_digest):
+    if not isinstance(index_digest, str) or not DIGEST_RE.fullmatch(index_digest):
         raise _docker_shape_error("the tag digest is missing or malformed")
     arm64_digest = _arm64_digest(data.get("images"), docker_tag)
     last_updated = data.get("last_updated")
