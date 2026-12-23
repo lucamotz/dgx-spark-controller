@@ -30,13 +30,13 @@ from pathlib import Path
 from unittest import mock
 
 import controller.main
-from controller import launcher
+from controller import launcher, launcher_service, launcher_window
 from controller.assets import ICON_PNG, ICON_PNG_256
 from controller.assets.generate_icon import render_png
 from controller.paths import resolve_app_paths
 
 ROOT = Path(__file__).resolve().parents[2]
-LAUNCHER_SOURCE = ROOT / "controller" / "launcher.py"
+LAUNCHER_SOURCES = sorted((ROOT / "controller").glob("launcher*.py"))
 
 
 class FakeResponse:
@@ -151,7 +151,7 @@ class TempHomeTestCase(unittest.TestCase):
 class CommandAndEnvironmentTests(unittest.TestCase):
     def test_service_command_is_exact_loopback_module_invocation(self):
         self.assertEqual(
-            launcher.build_service_command("/venv/bin/python", 18999),
+            launcher_service.build_service_command("/venv/bin/python", 18999),
             [
                 "/venv/bin/python",
                 "-m",
@@ -166,11 +166,11 @@ class CommandAndEnvironmentTests(unittest.TestCase):
     def test_service_command_rejects_out_of_range_ports(self):
         for port in (0, 65536, -1):
             with self.assertRaises(ValueError):
-                launcher.build_service_command("python", port)
+                launcher_service.build_service_command("python", port)
 
     def test_child_environment_opts_into_parent_watchdog_without_mutating_input(self):
         base = {"PATH": "/usr/bin", "DGX_CONTROLLER_EXIT_WITH_PARENT": "0"}
-        environment = launcher.build_child_environment(base)
+        environment = launcher_service.build_child_environment(base)
         self.assertEqual(environment["DGX_CONTROLLER_EXIT_WITH_PARENT"], "1")
         self.assertEqual(environment["PYTHONUNBUFFERED"], "1")
         self.assertEqual(environment["PATH"], "/usr/bin")
@@ -196,7 +196,9 @@ class CommandAndEnvironmentTests(unittest.TestCase):
 class HealthCheckTests(unittest.TestCase):
     def test_healthy_only_for_200_with_status_ok_json(self):
         opener = RecordingOpener(FakeResponse(200, b'{"status": "ok", "version": "x"}'))
-        self.assertTrue(launcher.check_health("http://127.0.0.1:1/", opener=opener))
+        self.assertTrue(
+            launcher_service.check_health("http://127.0.0.1:1/", opener=opener)
+        )
         self.assertEqual(opener.urls, ["http://127.0.0.1:1/api/health"])
 
     def test_unhealthy_variants(self):
@@ -213,7 +215,7 @@ class HealthCheckTests(unittest.TestCase):
         for case in cases:
             with self.subTest(case=case):
                 self.assertFalse(
-                    launcher.check_health(
+                    launcher_service.check_health(
                         "http://127.0.0.1:1", opener=RecordingOpener(case)
                     )
                 )
@@ -241,7 +243,7 @@ class HealthCheckTests(unittest.TestCase):
         thread.start()
         self.addCleanup(server.server_close)
         self.addCleanup(server.shutdown)
-        url = launcher.service_url(server.server_address[1])
+        url = launcher_service.service_url(server.server_address[1])
         proxy = {
             "http_proxy": "http://127.0.0.1:9",
             "HTTP_PROXY": "http://127.0.0.1:9",
@@ -249,7 +251,7 @@ class HealthCheckTests(unittest.TestCase):
             "NO_PROXY": "",
         }
         with mock.patch.dict(os.environ, proxy):
-            self.assertTrue(launcher.check_health(url))
+            self.assertTrue(launcher_service.check_health(url))
         self.assertEqual(Handler.seen, ["/api/health"])
 
     def test_port_probe_detects_listener_on_ephemeral_port(self):
@@ -257,8 +259,12 @@ class HealthCheckTests(unittest.TestCase):
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             port = listener.getsockname()[1]
-            self.assertTrue(launcher.port_accepts_connections("127.0.0.1", port))
-        self.assertFalse(launcher.port_accepts_connections("127.0.0.1", _free_port()))
+            self.assertTrue(
+                launcher_service.port_accepts_connections("127.0.0.1", port)
+            )
+        self.assertFalse(
+            launcher_service.port_accepts_connections("127.0.0.1", _free_port())
+        )
 
 
 class UiChoiceTests(unittest.TestCase):
@@ -339,7 +345,7 @@ class WaitForHealthTests(unittest.TestCase):
         )
         sleeps: list[float] = []
         self.assertTrue(
-            launcher.wait_for_health(
+            launcher_service.wait_for_health(
                 "http://x",
                 FakeProcess(),
                 opener=opener,
@@ -351,8 +357,8 @@ class WaitForHealthTests(unittest.TestCase):
 
     def test_early_exit_is_a_clear_error(self):
         opener = RecordingOpener(urllib.error.URLError("down"))
-        with self.assertRaisesRegex(launcher.LaunchError, "exited with code 3"):
-            launcher.wait_for_health(
+        with self.assertRaisesRegex(launcher_service.LaunchError, "exited with code 3"):
+            launcher_service.wait_for_health(
                 "http://x",
                 FakeProcess(exit_code=3),
                 opener=opener,
@@ -362,8 +368,8 @@ class WaitForHealthTests(unittest.TestCase):
     def test_timeout_is_a_clear_error(self):
         ticks = iter([0.0, 10.0, 31.0])
         opener = RecordingOpener(urllib.error.URLError("down"))
-        with self.assertRaisesRegex(launcher.LaunchError, "within 30 seconds"):
-            launcher.wait_for_health(
+        with self.assertRaisesRegex(launcher_service.LaunchError, "within 30 seconds"):
+            launcher_service.wait_for_health(
                 "http://x",
                 FakeProcess(),
                 opener=opener,
@@ -376,7 +382,7 @@ class WaitForHealthTests(unittest.TestCase):
         cancel = threading.Event()
         cancel.set()
         self.assertFalse(
-            launcher.wait_for_health(
+            launcher_service.wait_for_health(
                 "http://x",
                 FakeProcess(),
                 opener=RecordingOpener(FakeResponse()),
@@ -387,22 +393,22 @@ class WaitForHealthTests(unittest.TestCase):
 
 class StopChildTests(unittest.TestCase):
     def test_none_and_exited_processes_are_left_alone(self):
-        self.assertIsNone(launcher.stop_child(None))
+        self.assertIsNone(launcher_service.stop_child(None))
         exited = FakeProcess(exit_code=0)
-        self.assertEqual(launcher.stop_child(exited), 0)
+        self.assertEqual(launcher_service.stop_child(exited), 0)
         self.assertEqual(exited.calls, [])
 
     def test_terminate_then_wait(self):
         process = FakeProcess()
         self.assertEqual(
-            launcher.stop_child(process, grace_seconds=10), -signal.SIGTERM
+            launcher_service.stop_child(process, grace_seconds=10), -signal.SIGTERM
         )
         self.assertEqual(process.calls, ["terminate", "wait:10"])
 
     def test_kill_after_grace_period(self):
         process = FakeProcess(exits_on_terminate=False)
         self.assertEqual(
-            launcher.stop_child(process, grace_seconds=10, kill_seconds=5),
+            launcher_service.stop_child(process, grace_seconds=10, kill_seconds=5),
             -signal.SIGKILL,
         )
         self.assertEqual(process.calls, ["terminate", "wait:10", "kill", "wait:5"])
@@ -423,7 +429,7 @@ class StopChildTests(unittest.TestCase):
         self.assertEqual(process.stdout.readline().strip(), "ready")
         process.stdout.close()
         self.assertEqual(
-            launcher.stop_child(process, grace_seconds=0.3, kill_seconds=5),
+            launcher_service.stop_child(process, grace_seconds=0.3, kill_seconds=5),
             -signal.SIGKILL,
         )
 
@@ -433,12 +439,14 @@ class StopChildTests(unittest.TestCase):
             [sys.executable, "-c", "import time; time.sleep(60)"]
         )
         self.addCleanup(_kill_if_running, process)
-        self.assertEqual(launcher.stop_child(process, grace_seconds=5), -signal.SIGTERM)
+        self.assertEqual(
+            launcher_service.stop_child(process, grace_seconds=5), -signal.SIGTERM
+        )
 
 
 class LocalServiceTests(TempHomeTestCase):
     def make_service(self, opener, popen=None, **kwargs):
-        return launcher.LocalService(
+        return launcher_service.LocalService(
             port=_free_port(),
             python="/venv/bin/python",
             paths=self.paths,
@@ -509,7 +517,7 @@ class LocalServiceTests(TempHomeTestCase):
         service = self.make_service(
             RecordingOpener(urllib.error.URLError("down")), FakePopen(process)
         )
-        with self.assertRaises(launcher.LaunchError) as context:
+        with self.assertRaises(launcher_service.LaunchError) as context:
             service.start()
         message = str(context.exception)
         self.assertIn("exited with code 1", message)
@@ -519,7 +527,7 @@ class LocalServiceTests(TempHomeTestCase):
 
     def test_foreign_program_on_port_is_refused_without_spawning(self):
         popen = FakePopen()
-        service = launcher.LocalService(
+        service = launcher_service.LocalService(
             port=_free_port(),
             paths=self.paths,
             opener=RecordingOpener(urllib.error.URLError("down")),
@@ -527,7 +535,7 @@ class LocalServiceTests(TempHomeTestCase):
             probe_port=lambda _host, _port: True,
         )
         with self.assertRaisesRegex(
-            launcher.LaunchError, "not a healthy DGX Spark Controller"
+            launcher_service.LaunchError, "not a healthy DGX Spark Controller"
         ):
             service.start()
         self.assertEqual(popen.calls, [])
@@ -554,7 +562,7 @@ class LocalServiceTests(TempHomeTestCase):
     def test_cancel_during_startup_stops_child(self):
         process = FakeProcess()
         popen = FakePopen(process)
-        service: launcher.LocalService
+        service: launcher_service.LocalService
 
         def opener(_url: str, _timeout: float):
             if popen.calls:  # the first health poll after the spawn
@@ -575,7 +583,7 @@ class BrowserModeTests(TempHomeTestCase):
             opened.append(url)
             return True
 
-        service = launcher.LocalService(
+        service = launcher_service.LocalService(
             port=_free_port(),
             paths=self.paths,
             opener=RecordingOpener(FakeResponse()),
@@ -592,7 +600,7 @@ class BrowserModeTests(TempHomeTestCase):
         self.assertIn("already running", stderr.getvalue())
 
     def test_launch_failure_exits_non_zero_with_message(self):
-        service = launcher.LocalService(
+        service = launcher_service.LocalService(
             port=_free_port(),
             paths=self.paths,
             opener=RecordingOpener(urllib.error.URLError("down")),
@@ -611,7 +619,7 @@ class BrowserModeTests(TempHomeTestCase):
 
     def test_child_crash_after_start_exits_non_zero(self):
         process = CrashingProcess(healthy_polls=3, exit_code=9)
-        service = launcher.LocalService(
+        service = launcher_service.LocalService(
             port=_free_port(),
             paths=self.paths,
             opener=RecordingOpener(urllib.error.URLError("down"), FakeResponse()),
@@ -683,7 +691,7 @@ class FakeWebview:
 
 class WindowModeTests(TempHomeTestCase):
     def make_service(self, opener, process=None):
-        return launcher.LocalService(
+        return launcher_service.LocalService(
             port=_free_port(),
             paths=self.paths,
             opener=opener,
@@ -699,7 +707,7 @@ class WindowModeTests(TempHomeTestCase):
         )
         webview = FakeWebview()
         self.assertEqual(
-            launcher.run_window(service, webview=webview, platform="linux"), 0
+            launcher_window.run_window(service, webview=webview, platform="linux"), 0
         )
         self.assertEqual(webview.window.loaded, [("url", service.url + "/")])
         self.assertEqual(webview.start_kwargs["icon"], str(ICON_PNG_256))
@@ -710,7 +718,10 @@ class WindowModeTests(TempHomeTestCase):
         popen_process = FakeProcess()
         service = self.make_service(RecordingOpener(FakeResponse()), popen_process)
         self.assertEqual(
-            launcher.run_window(service, webview=FakeWebview(), platform="linux"), 0
+            launcher_window.run_window(
+                service, webview=FakeWebview(), platform="linux"
+            ),
+            0,
         )
         self.assertTrue(service.reused)
         self.assertEqual(popen_process.calls, [])
@@ -722,7 +733,8 @@ class WindowModeTests(TempHomeTestCase):
         webview = FakeWebview()
         with mock.patch("sys.stderr", io.StringIO()):
             self.assertEqual(
-                launcher.run_window(service, webview=webview, platform="linux"), 1
+                launcher_window.run_window(service, webview=webview, platform="linux"),
+                1,
             )
         kind, content = webview.window.loaded[0]
         self.assertEqual(kind, "html")
@@ -731,14 +743,14 @@ class WindowModeTests(TempHomeTestCase):
 
     def test_gui_backend_failure_before_boot_allows_browser_fallback(self):
         popen = FakePopen()
-        service = launcher.LocalService(
+        service = launcher_service.LocalService(
             port=_free_port(),
             paths=self.paths,
             opener=RecordingOpener(FakeResponse()),
             popen=popen,
         )
-        with self.assertRaises(launcher.GuiUnavailable):
-            launcher.run_window(
+        with self.assertRaises(launcher_window.GuiUnavailable):
+            launcher_window.run_window(
                 service,
                 webview=FakeWebview(fail_start=RuntimeError("no GTK")),
                 platform="linux",
@@ -762,7 +774,7 @@ class SignalTests(unittest.TestCase):
             calls.append(1)
             done.set()
 
-        signals = launcher.StopSignals(callback)
+        signals = launcher_service.StopSignals(callback)
         self.assertTrue(signals.install())
         try:
             os.kill(os.getpid(), signal.SIGTERM)
@@ -776,7 +788,9 @@ class SignalTests(unittest.TestCase):
     def test_install_outside_main_thread_is_a_no_op(self):
         result: list[bool] = []
         thread = threading.Thread(
-            target=lambda: result.append(launcher.StopSignals(lambda: None).install())
+            target=lambda: result.append(
+                launcher_service.StopSignals(lambda: None).install()
+            )
         )
         thread.start()
         thread.join()
@@ -785,16 +799,17 @@ class SignalTests(unittest.TestCase):
 
 class SafetyInvariantTests(unittest.TestCase):
     def test_launcher_source_never_calls_mutating_api_routes(self):
-        source = LAUNCHER_SOURCE.read_text(encoding="utf-8")
+        self.assertEqual(3, len(LAUNCHER_SOURCES))
+        source = "".join(path.read_text(encoding="utf-8") for path in LAUNCHER_SOURCES)
         self.assertNotIn("/api/v1", source)
         self.assertNotIn("DELETE", source)
         self.assertNotIn('"POST"', source)
 
     def test_pages_escape_messages(self):
-        page = launcher.error_page("<script>x</script>\n\ntail <b>")
+        page = launcher_window.error_page("<script>x</script>\n\ntail <b>")
         self.assertNotIn("<script>x", page)
         self.assertIn("&lt;script&gt;", page)
-        self.assertIn("DGX Spark", launcher.loading_page())
+        self.assertIn("DGX Spark", launcher_window.loading_page())
 
     @unittest.skipUnless(sys.platform == "darwin", "macOS notification center")
     def test_macos_terminate_observer_calls_back(self):
@@ -803,7 +818,7 @@ class SafetyInvariantTests(unittest.TestCase):
         except ImportError:
             self.skipTest("PyObjC is not installed")
         calls: list[int] = []
-        observer = launcher._macos_observer_class(Foundation).alloc().init()
+        observer = launcher_window._macos_observer_class(Foundation).alloc().init()
         observer.callback = lambda: calls.append(1)
         center = Foundation.NSNotificationCenter.defaultCenter()
         name = "DGXControllerLauncherTestNotification"
