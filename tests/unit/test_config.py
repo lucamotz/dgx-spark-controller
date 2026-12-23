@@ -121,6 +121,12 @@ class ConfigContractTests(unittest.TestCase):
         data = {"schema_version": 1, "images": [image, image]}
         self.assert_rejected(parse_local_images_document, data, ErrorCode.DUPLICATE_ID)
 
+    def test_a_byte_order_mark_is_accepted(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "nodes.json"
+            path.write_bytes(b"\xef\xbb\xbf" + NODES_PATH.read_bytes())
+            self.assertEqual(load_nodes(NODES_PATH), load_nodes(path))
+
     def test_a_file_that_is_not_utf8_is_a_config_error_naming_the_file(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "local-images.json"
