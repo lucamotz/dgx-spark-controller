@@ -1096,6 +1096,38 @@ exec /usr/bin/awk "$@\"""",
         )
         self.assertEqual((), observed.facts["environment_mismatch_keys"])
 
+    def test_an_unreadable_environment_proves_nothing(self) -> None:
+        contradiction = '["MAX_MODEL_LEN=4096","MAX_NUM_SEQS=2"'
+        for name, payload in (
+            ("cut off", contradiction),
+            ("inspect failed", "\n"),
+            ("a huge number", f"{contradiction},{'9' * 5000}]"),
+            ("deep nesting", "[" * 200_000),
+            ("no list", '{"MAX_MODEL_LEN":"4096"}'),
+            ("no variables", "[4096]"),
+        ):
+            with self.subTest(name):
+                observed = _observe_cluster(_cluster_output(ENV_B64=_b64(payload)))
+                self.assert_not_observable(observed, "ENV_B64")
+
+    def test_a_container_without_an_environment_can_be_proven_by_its_command(
+        self,
+    ) -> None:
+        # Docker prints null for a container that has no environment.
+        observed = _observe_cluster(_cluster_output(ENV_B64=_b64("null\n")))
+
+        self.assertTrue(observed.managed)
+
+    def test_an_unreadable_command_proves_nothing(self) -> None:
+        for name, payload in (
+            ("a huge number", f"[{'9' * 5000}]"),
+            ("deep nesting", "[" * 200_000),
+        ):
+            with self.subTest(name):
+                observed = _observe_cluster(_cluster_output(command=payload))
+                self.assertTrue(observed.is_process_running)
+                self.assertFalse(observed.managed)
+
     def test_cluster_observation_accepts_exact_environment_references(self) -> None:
         observed = _observe_cluster(
             _cluster_output(
