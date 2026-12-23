@@ -296,6 +296,26 @@ class ControllerApplicationTests(unittest.TestCase):
                     "application_worker_failed", operation["error"]["code"]
                 )
 
+    def test_an_end_the_engine_could_not_write_tells_whether_nodes_changed(
+        self,
+    ) -> None:
+        run = self.app.orchestrator.run
+
+        def run_without_its_last_write(operation_id: str) -> object:
+            with patch.object(self.journal, "finish", side_effect=OSError("disk full")):
+                return run(operation_id)
+
+        with patch.object(self.app.orchestrator, "run", run_without_its_last_write):
+            for reachable, state in ((False, "failed"), (True, "needs-attention")):
+                with self.subTest(state):
+                    self.transport.node(SECOND).reachable = reachable
+                    submitted = self.app.submit_load(MIMO_LOAD, idempotency_key=state)
+                    operation = self._wait_terminal(submitted["id"])
+                    self.assertEqual(state, operation["state"])
+                    self.assertEqual(
+                        "application_worker_failed", operation["error"]["code"]
+                    )
+
     def test_worker_is_busy_until_it_has_refreshed_the_nodes(self) -> None:
         refreshing, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
