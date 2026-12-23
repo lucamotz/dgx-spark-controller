@@ -292,10 +292,19 @@ class SSHExecutor:
 def _run_captured(
     command: tuple[str, ...], stdin: str, timeout_seconds: float
 ) -> SSHExecution:
+    """Run ssh and decode its output, where U+FFFD replaces what is not UTF-8.
+
+    The ids, hashes and markers that output is checked against never contain
+    U+FFFD, so replaced text cannot match one.
+    """
+    # subprocess applies ``errors`` to the input as well. A script or a password
+    # must arrive unchanged or not at all.
+    stdin.encode("utf-8")
     completed = subprocess.run(
         list(command),
         input=stdin,
-        text=True,
+        encoding="utf-8",
+        errors="replace",
         capture_output=True,
         timeout=timeout_seconds,
         check=False,

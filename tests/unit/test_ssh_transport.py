@@ -11,6 +11,8 @@ from pathlib import Path
 from subprocess import CompletedProcess, TimeoutExpired
 from unittest.mock import patch
 
+from harness import install_stubs
+
 from controller.transport.ssh import SSHExecutionError, SSHExecutor, SSHNode
 
 
@@ -142,6 +144,28 @@ class SSHTransportTests(unittest.TestCase):
         rendered = "".join(traceback.format_exception(caught.exception))
         self.assertIn("TimeoutExpired", rendered)
         self.assertNotIn("hunter2", rendered)
+
+    def test_output_that_is_not_utf8_is_replaced_and_input_is_not(self) -> None:
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir()
+        # Run the remote command locally, as the node's login shell would.
+        install_stubs(bin_dir, {"ssh": 'exec bash -c "${@: -1}"'})
+        latin1 = r"printf 'f\374r\r\nOK=\303\274\205\n'; printf 'f\374r\n' >&2"
+        executor = self.executor()
+        with patch.dict("os.environ", {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
+            for result in (
+                executor.run_script("spark-1", latin1, timeout_seconds=10),
+                executor.run_argv(
+                    "spark-1", ("bash", "-c", latin1), stdin="", timeout_seconds=10
+                ),
+            ):
+                self.assertTrue(result.ok)
+                self.assertEqual("f\ufffdr\nOK=ü\ufffd\n", result.stdout)
+                self.assertEqual("f\ufffdr\n", result.stderr)
+            with self.assertRaises(UnicodeEncodeError):
+                executor.run_argv(
+                    "spark-1", ("cat",), stdin="hunter\ud800", timeout_seconds=10
+                )
 
     def test_pipeline_streams_between_nodes_and_stops_on_request(self) -> None:
         executor = self.executor("head", "worker")
