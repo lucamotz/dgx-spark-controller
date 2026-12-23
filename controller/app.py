@@ -625,7 +625,7 @@ class ControllerApplication:
             spec, idempotency_key=watchdog_key(report.id, "load"), requester=WATCHDOG
         )
         if created:
-            self.orchestrator.run(load.id)
+            self._run_to_an_end(load.id, self.orchestrator.run)
 
     def _recovery_refusal(
         self,
@@ -752,6 +752,19 @@ class ControllerApplication:
 
     def _run_scheduled(self, operation_id: str, runner: OperationRunner) -> None:
         try:
+            self._run_to_an_end(operation_id, runner)
+        finally:
+            try:
+                record = self.journal.get_operation(operation_id)
+                if record is not None:
+                    self.refresh_observations(self._affected_node_ids(record))
+            finally:
+                with self._mutex:
+                    self._scheduled_runs -= 1
+
+    def _run_to_an_end(self, operation_id: str, runner: OperationRunner) -> None:
+        """Run an operation, and end it here if its runner breaks off."""
+        try:
             runner(operation_id)
         except Exception:
             # The worker's future is discarded, so only the journal can tell.
@@ -762,14 +775,6 @@ class ControllerApplication:
                 "Inspect the operation journal and run reconciliation before another "
                 "mutation.",
             )
-        finally:
-            try:
-                record = self.journal.get_operation(operation_id)
-                if record is not None:
-                    self.refresh_observations(self._affected_node_ids(record))
-            finally:
-                with self._mutex:
-                    self._scheduled_runs -= 1
 
     def _finish_cancelled(
         self, operation_id: str, code: str, message: str
