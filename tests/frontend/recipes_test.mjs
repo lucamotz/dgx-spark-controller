@@ -1,7 +1,50 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { deleteConfirmation, fitRows, hasNodeFiles, nodeProgressMarkup, runtimeBody } from "../../controller/webui/ui-recipes.js";
-import { GIB, countMatches } from "./helpers.mjs";
+import { normalizeNode } from "../../controller/webui/ui-core.js";
+import {
+  deleteConfirmation,
+  fitRows,
+  hasNodeFiles,
+  mountRecipes,
+  nodeProgressMarkup,
+  refreshRecipes,
+  runtimeBody,
+} from "../../controller/webui/ui-recipes.js";
+import { answerWith, enter, openPage, settle } from "./dom.mjs";
+import { GIB, countMatches, nodeResource } from "./helpers.mjs";
+
+const settings = {
+  max_model_len: 32768, max_num_seqs: 16, max_num_batched_tokens: 8192, gpu_memory_utilization: 0.85, port: 8000,
+  enable_prefix_caching: true, enforce_eager: false, trust_remote_code: false, engram_disk_offload: false,
+  tool_call_parser: "", reasoning_parser: "", tokenizer_mode: "", moe_backend: "", kv_cache_dtype: "auto", parallelism: "tensor",
+};
+const recipe = {
+  draft_id: "r-1", display_name: "Qwen3 8B", served_alias: "qwen3-8b", status: "draft", message: "", profile_id: null,
+  last_operation_id: null, updated_at: "2026-12-23T09:00:00Z", node_count: 1, generated_profile_ids: [], node_files_left: false,
+  progress_by_node: {}, settings,
+  model: { repo_id: "Qwen/Qwen3-8B", revision: "b968826d9c46dd6066d109eabc6255188de91218", weight_bytes: 16 * GIB, max_position_embeddings: 40960 },
+  runtime: { release_tag: "v0.35.0", cuda_variant: "default", local_image: null },
+  placement: { node_ids: ["spark-a"], head_node_id: "spark-a" },
+};
+
+async function openRecipes(routes) {
+  const page = openPage(`<section id="page-recipes"></section>`);
+  const root = page.querySelector("#page-recipes");
+  const requests = answerWith({
+    "GET /recipes": { items: [recipe] },
+    "GET /catalog/vllm-releases": { items: [{ tag: "v0.35.0", published_at: "2026-12-01T00:00:00Z" }] },
+    "GET /catalog/local-images": { items: [] },
+    "POST /recipes": {},
+    ...routes,
+  });
+  const nodes = ["spark-a", "spark-b"].map((id) => normalizeNode(nodeResource(id)));
+  mountRecipes(root, { state: { nodes }, toast() {}, refresh() {} });
+  await refreshRecipes();
+  await settle();
+  const act = (action) => root.querySelector(`[data-recipe-action="${action}"]`);
+  const save = async () => { act("save").click(); await settle(); return requests.findLast(([route]) => route === "POST /recipes")[1]; };
+  return { page, root, requests, act, save };
+}
 
 test("a preparing recipe shows one progress bar per node", () => {
   const markup = nodeProgressMarkup({
@@ -55,4 +98,31 @@ test("a fit row names its placement and shows no size it could not estimate", ()
   assert.equal(countMatches(markup, /weights per node/g), 1);
   assert.equal(countMatches(markup, /fits</g), 1);
   assert.match(markup, /engram-disk-offload/);
+});
+
+test("the refresh during a prepare does not interrupt typing", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const { page, root, act } = await openRecipes({ "GET /recipes": { items: [{ ...recipe, status: "preparing" }] } });
+  const refresh = async () => { t.mock.timers.tick(4000); await settle(); };
+  enter(root.querySelector("#recipe-link"), "Qwen/Qwen3");
+  await refresh();
+  assert.equal(page.activeElement?.id, "recipe-link");
+  assert.equal(page.activeElement.value, "Qwen/Qwen3");
+  act("copy").click();
+  assert.equal(root.querySelector("#recipe-link").value, `Qwen/Qwen3-8B@${recipe.model.revision}`);
+  enter(root.querySelector(`[data-recipe-setting="gpu_memory_utilization"]`), "0.");
+  await refresh();
+  assert.equal(page.activeElement?.dataset.recipeSetting, "gpu_memory_utilization");
+  assert.equal(page.activeElement.value, "0.");
+  act("discard").click();
+});
+
+test("a form that stays open after a failed inspection is saved for its own model", async () => {
+  const { root, act, save } = await openRecipes({ "POST /catalog/models/inspect": () => new Error("Not found.") });
+  act("copy").click();
+  enter(root.querySelector("#recipe-link"), "org/other");
+  act("inspect").click();
+  await settle();
+  assert.equal((await save()).model_link, `Qwen/Qwen3-8B@${recipe.model.revision}`);
+  assert.equal(root.querySelector("#recipe-link").value, "org/other");
 });

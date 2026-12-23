@@ -18,6 +18,7 @@ import {
   factPairs,
   formatBytes,
   labelledField,
+  redraw,
   selectOption,
   statusBadge,
   warningNotes,
@@ -33,6 +34,8 @@ const KNOWN_HOSTS_NOTES = {
 
 const wizard = {
   overview: { default_targets: [], ssh_keys: [], default_ssh_user: "" },
+  targets: null, // The typed subnets; null until the operator edits the default ones.
+  manualHost: "",
   scan: null,
   selected: new Map(), // Node entries by host.
   busy: new Set(),
@@ -74,7 +77,7 @@ export function mountSetup(element, context) {
   ctx = context;
   root.addEventListener("click", onClick);
   root.addEventListener("change", onChange);
-  root.addEventListener("input", (event) => updateNodeField(event.target));
+  root.addEventListener("input", (event) => updateField(event.target));
 }
 
 export async function refreshSetup() {
@@ -244,8 +247,8 @@ function onClick(event) {
   if (action === "scan") startScan();
   else if (action === "cancel-scan") apiPost(`${scanPath()}/cancel`);
   else if (action === "add-manual") {
-    const manualHost = root.querySelector("#setup-manual-host").value.trim();
-    if (manualHost) { nodeEntry(manualHost); render(); }
+    const manualHost = wizard.manualHost.trim();
+    if (manualHost) { nodeEntry(manualHost); wizard.manualHost = ""; render(); }
   } else if (action === "remove") { wizard.selected.delete(host); render(); }
   else if (action === "host-keys") withBusy(`hostkey:${host}`, () => loadHostKeys(nodeEntry(host)));
   else if (action === "trust") trustHostKeys(nodeEntry(host));
@@ -265,11 +268,13 @@ function onChange(event) {
   } else if (field.id === "setup-replace") {
     wizard.replace = field.checked;
   } else {
-    updateNodeField(field);
+    updateField(field);
   }
 }
 
-function updateNodeField(field) {
+function updateField(field) {
+  if (field.id === "setup-targets") wizard.targets = field.value;
+  if (field.id === "setup-manual-host") wizard.manualHost = field.value;
   const { nodeField: name, host } = field.dataset;
   if (!name) return;
   const entry = nodeEntry(host);
@@ -414,12 +419,12 @@ function renderFindStep() {
     <section class="diagnostics-card setup-section">
       ${cardHeading("Step 1", "Find nodes", scanning ? `<button class="button button-secondary" type="button" data-setup-action="cancel-scan">Cancel scan</button>` : "")}
       <div class="setup-grid setup-grid-wide">
-        ${labelledField("Private subnets to scan", `<input class="select-input" id="setup-targets" value="${escapeHTML(wizard.overview.default_targets.join(", "))}" placeholder="192.168.1.0/24" autocomplete="off" />`)}
+        ${labelledField("Private subnets to scan", `<input class="select-input" id="setup-targets" value="${escapeHTML(wizard.targets ?? wizard.overview.default_targets.join(", "))}" placeholder="192.168.1.0/24" autocomplete="off" />`)}
         <div class="field-group setup-actions"><button class="button button-primary" type="button" data-setup-action="scan" ${scanning || wizard.busy.has("scan") ? "disabled" : ""}>${scanning ? "Scanning…" : "Scan network"}</button></div>
       </div>
       ${renderScan()}
       <div class="setup-grid setup-grid-wide">
-        ${labelledField("Or add a host by address or name", `<input class="select-input" id="setup-manual-host" placeholder="spark-1a2b.local" autocomplete="off" />`)}
+        ${labelledField("Or add a host by address or name", `<input class="select-input" id="setup-manual-host" value="${escapeHTML(wizard.manualHost)}" placeholder="spark-1a2b.local" autocomplete="off" />`)}
         <div class="field-group setup-actions"><button class="button button-secondary" type="button" data-setup-action="add-manual">Add host</button></div>
       </div>
     </section>`;
@@ -448,11 +453,11 @@ function renderSaveStep() {
 }
 
 function render() {
-  root.innerHTML = `
+  redraw(root, `
     <div class="page-intro">
       <p class="eyebrow">${wizard.overview.setup_required ? "First run" : "Cluster membership"}</p>
       <h1>Connect your DGX Spark cluster</h1>
       <p class="lede">Find Sparks on your network, confirm each node's SSH host key, identify it with a read-only probe, and save the cluster. Nothing on a node changes during setup.</p>
     </div>
-    ${renderFindStep()}${renderConnectStep()}${renderSaveStep()}`;
+    ${renderFindStep()}${renderConnectStep()}${renderSaveStep()}`);
 }

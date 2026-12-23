@@ -335,6 +335,25 @@ export function selectOption(value, label, selected) {
   return `<option value="${escapeHTML(value)}" ${selected ? "selected" : ""}>${escapeHTML(label)}</option>`;
 }
 
+// What names a control across redraws: its id or data attributes, and the value of a radio button.
+function controlKey({ tagName, id, dataset, type, value }) {
+  return JSON.stringify([tagName, id, dataset, type === "radio" && value]);
+}
+
+/* Replaces a page's markup without interrupting its user. The control in use
+ * keeps the focus, and a text field also its element, so the caret and a
+ * half-typed number stay. The text of the other fields comes from the page's
+ * state, which therefore has to follow every input event. */
+export function redraw(root, markup) {
+  const used = root.contains(document.activeElement) ? document.activeElement : null;
+  root.innerHTML = markup;
+  const control = used && [...root.querySelectorAll("button, input, select")].find((item) => controlKey(item) === controlKey(used));
+  if (!control) return;
+  const typing = used.tagName === "INPUT" && !["checkbox", "radio"].includes(used.type);
+  if (typing) control.replaceWith(used);
+  (typing ? used : control).focus({ preventScroll: true });
+}
+
 // Calls onClick(element) for a click on any element that matches selector.
 export function bindClicks(container, selector, onClick) {
   container.querySelectorAll(selector).forEach((element) => element.addEventListener("click", () => onClick(element)));

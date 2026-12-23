@@ -3,7 +3,15 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { helperTone, nodeRowMarkup, scheduleSummary, updateConfirmation } from "../../controller/webui/ui-updates.js";
+import {
+  helperTone,
+  mountUpdates,
+  nodeRowMarkup,
+  refreshUpdates,
+  scheduleSummary,
+  updateConfirmation,
+} from "../../controller/webui/ui-updates.js";
+import { answerWith, enter, openPage, settle } from "./dom.mjs";
 import { countMatches } from "./helpers.mjs";
 
 const node = {
@@ -53,4 +61,32 @@ test("the confirmation names the serving model it stops and reloads", () => {
 test("the schedule summary names the days, time and next run", () => {
   assert.equal(scheduleSummary({ enabled: false, weekdays: ["sun"], time: "03:00" }, null, "CET"), "Scheduled updates are off.");
   assert.match(scheduleSummary({ enabled: true, weekdays: ["sun", "mon"], time: "03:00" }, "2026-11-01T03:00:00+01:00", "CET"), /^Mon, Sun at 03:00\. Next run: .*2026.* \(CET\)\.$/);
+});
+
+test("the refresh during a check keeps the focus and the typed password", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const page = openPage(`<section id="page-updates"></section>`);
+  const root = page.querySelector("#page-updates");
+  answerWith({
+    "GET /updates": {
+      nodes: [{ ...node, helper: "missing" }], checking: true, checked_at: null, check_error: null, active_operation_id: null, last_operation: null,
+      settings: { enabled: false, weekdays: ["sun"], time: "03:00", source: "directory", directory: "/mirror" },
+      settings_error: null, schedule_error: null, next_run_at: null, timezone: "CET",
+    },
+  });
+  mountUpdates(root, { state: { page: "updates" }, toast: assert.fail });
+  await refreshUpdates();
+  const refresh = async () => { t.mock.timers.tick(3000); await settle(); };
+  enter(root.querySelector("#update-sudo-password"), "secret");
+  await refresh();
+  assert.equal(page.activeElement?.id, "update-sudo-password");
+  enter(root.querySelector(`[data-updates-field="directory"]`), "/mirror/up");
+  await refresh();
+  assert.equal(root.querySelector("#update-sudo-password").value, "secret");
+  assert.equal(page.activeElement?.dataset.updatesField, "directory");
+  assert.equal(page.activeElement.value, "/mirror/up");
+  const directorySource = root.querySelector(`[data-updates-field="source"][value="directory"]`);
+  directorySource.focus();
+  await refresh();
+  assert.equal(page.activeElement?.attributes.value, "directory");
 });

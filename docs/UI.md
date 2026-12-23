@@ -238,6 +238,8 @@ snapshot refreshes separately every 15 seconds while the page is visible.
   badges and available actions.
 - An empty array is an empty state, not an endless spinner. A failed bootstrap
   keeps the shell usable.
+- A page that refreshes while the operator types or moves through it with the
+  keyboard keeps the text, the caret and the focus.
 - Network failures set the connection pill to **Controller offline** with
   retry guidance.
 - Navigation uses buttons, destructive actions need confirmation, dialogs trap

@@ -128,3 +128,42 @@ test("a mismatched or revoked key is a danger-toned warning; matches are not", (
   assert.equal(hostKeyConflictMarkup([ed25519]), "");
   assert.match(hostKeyConflictMarkup([rsa]), /class="setup-error" role="alert"/);
 });
+
+test("a refused scan leaves the typed subnets and host for a correction", async () => {
+  const { root, toasts, requests, act } = await openSetup({ "POST /setup/scans": () => new Error("Too many targets.") });
+  const targets = () => root.querySelector("#setup-targets");
+  assert.equal(targets().value, "192.0.2.0/24");
+  enter(root.querySelector("#setup-manual-host"), "spark-1a2b.local");
+  enter(targets(), "10.0.0.0/24, 10.0.1.0/24");
+  act("scan").click();
+  await settle();
+  assert.deepEqual(toasts, ["Too many targets. Try again."]);
+  assert.equal(targets().value, "10.0.0.0/24, 10.0.1.0/24");
+  assert.equal(root.querySelector("#setup-manual-host").value, "spark-1a2b.local");
+
+  enter(targets(), "");
+  act("scan").click();
+  await settle();
+  assert.equal(targets().value, "", "an emptied list scans every local network");
+  assert.deepEqual(requests.at(-1), ["POST /setup/scans", {}]);
+
+  act("add-manual").click();
+  assert.match(root.textContent, /spark-1a2b\.local/);
+  assert.equal(root.querySelector("#setup-manual-host").value, "");
+});
+
+test("the progress of a scan does not interrupt typing or move the focus", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const scan = { id: "scan-1", state: "running", targets: ["192.0.2.0/24"], progress: { done: 1, total: 4 }, candidates: [], error: null };
+  const { page, root, act } = await openSetup({ "POST /setup/scans": { scan }, "GET /setup/scans/scan-1": { scan } });
+  const progress = async () => { t.mock.timers.tick(700); await settle(); };
+  act("scan").click();
+  await settle();
+  enter(root.querySelector("#setup-manual-host"), "spark-");
+  await progress();
+  assert.equal(page.activeElement?.id, "setup-manual-host");
+  assert.equal(page.activeElement.value, "spark-");
+  act("cancel-scan").focus();
+  await progress();
+  assert.equal(page.activeElement?.dataset.setupAction, "cancel-scan");
+});

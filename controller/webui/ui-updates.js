@@ -19,6 +19,7 @@ import {
   formatRelativeTime,
   labelledField,
   operationProgress,
+  redraw,
   stateBadge,
   statusBadge,
   statusLabel,
@@ -325,8 +326,7 @@ function render() {
     || data.nodes.some((node) => node.helper !== "ready");
   // The sudo password lives only in its input, so a poll re-render keeps that element.
   const password = root.querySelector("#update-sudo-password");
-  const focused = password && document.activeElement === password;
-  root.innerHTML = `
+  redraw(root, `
     <div class="page-intro split-intro">
       <div>
         <p class="eyebrow">Maintenance</p>
@@ -338,10 +338,7 @@ function render() {
         <button class="button button-danger" type="button" data-updates-action="run" ${blocked ? "disabled" : ""}>Update now</button>
       </div>
     </div>
-    ${data ? overviewMarkup(data) : ""}`;
+    ${data ? overviewMarkup(data) : ""}`);
   const slot = root.querySelector("#update-sudo-password");
-  if (password && slot) {
-    slot.replaceWith(password);
-    if (focused) password.focus();
-  }
+  if (password && slot !== password) slot?.replaceWith(password);
 }

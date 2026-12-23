@@ -18,6 +18,7 @@ import {
   formatBytes,
   formatRelativeTime,
   labelledField,
+  redraw,
   selectOption,
   statusBadge,
   targetOption,
@@ -49,6 +50,7 @@ const CUDA_VARIANTS = ["default", "cu129"];
 
 const STATUS_TONES = { prepared: "success", preparing: "working", deleting: "working", failed: "danger" };
 
+// `link` is the text of the link field; the form keeps the link it was made for.
 // `inspection` and `form` are set and cleared together; `purge` holds the drafts
 // whose delete also removes weights and image.
 const builder = {
@@ -74,7 +76,7 @@ export function mountRecipes(element, context) {
   ctx = context;
   root.addEventListener("click", onClick);
   root.addEventListener("change", onChange);
-  root.addEventListener("input", (event) => updateFormField(event.target));
+  root.addEventListener("input", (event) => updateField(event.target));
 }
 
 export async function refreshRecipes() {
@@ -134,9 +136,10 @@ function schedulePoll() {
   }, 4000);
 }
 
-function defaultForm({ suggested }) {
+function defaultForm(link, { suggested }) {
   const { nodes } = ctx.state;
   return {
+    model_link: link,
     release_tag: builder.releases[0]?.tag || "",
     cuda_variant: "default",
     local_image: "",
@@ -154,20 +157,19 @@ function closeForm() {
 }
 
 async function inspect() {
-  const link = root.querySelector("#recipe-link").value.trim();
-  builder.link = link;
+  const link = builder.link.trim();
   if (!link) return;
   await withBusy("inspect", async () => {
     builder.inspection = await apiPost("/catalog/models/inspect", { link });
-    builder.form = defaultForm(builder.inspection);
+    builder.form = defaultForm(link, builder.inspection);
   });
 }
 
 async function saveRecipe() {
   await withBusy("save", async () => {
-    const { node_ids, head_node_id, served_alias, display_name, settings } = builder.form;
+    const { model_link, node_ids, head_node_id, served_alias, display_name, settings } = builder.form;
     await apiPost("/recipes", {
-      model_link: builder.link,
+      model_link,
       ...runtimeBody(builder.form),
       node_ids,
       head_node_id,
@@ -246,6 +248,7 @@ function editAsNew(recipe) {
   builder.link = `${repo_id}@${revision}`;
   builder.inspection = { model: { repo_id, revision, weight_bytes, max_position_embeddings, warnings: [] }, fit: [] };
   builder.form = {
+    model_link: builder.link,
     release_tag: recipe.runtime.release_tag,
     cuda_variant: recipe.runtime.cuda_variant,
     local_image: recipe.runtime.local_image || "",
@@ -283,7 +286,7 @@ function onChange(event) {
   }
   if (field.matches("[data-recipe-runtime]")) selectRuntime(field.value);
   else if (field.matches("[data-recipe-node]")) toggleNode(field.dataset.recipeNode, field.checked);
-  else updateFormField(field);
+  else updateField(field);
   if (field.tagName === "SELECT" || field.type === "checkbox") render();
 }
 
@@ -302,7 +305,8 @@ function toggleNode(nodeId, checked) {
   if (!ids.has(form.head_node_id)) form.head_node_id = form.node_ids[0] || "";
 }
 
-function updateFormField({ dataset, type, value, checked }) {
+function updateField({ id, dataset, type, value, checked }) {
+  if (id === "recipe-link") builder.link = value;
   if (dataset.recipeField) builder.form[dataset.recipeField] = value;
   const setting = dataset.recipeSetting;
   if (!setting) return;
@@ -484,7 +488,7 @@ function renderRecipe(recipe) {
 function render() {
   const { recipes, inspection, form } = builder;
   const inspecting = builder.busy.has("inspect");
-  root.innerHTML = `
+  redraw(root, `
     <div class="page-intro">
       <p class="eyebrow">Recipe builder</p>
       <h1>Change models and runtimes</h1>
@@ -502,5 +506,5 @@ function render() {
     <section class="content-section">
       <div class="section-heading"><div><h2>Recipes</h2></div><span class="section-meta">${recipes.length}</span></div>
       <div class="model-grid">${recipes.map(renderRecipe).join("") || emptyState("No recipes yet", "Inspect a model link to create the first one.")}</div>
-    </section>`;
+    </section>`);
 }
