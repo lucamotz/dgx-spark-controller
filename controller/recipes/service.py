@@ -410,6 +410,8 @@ class RecipeService:
         cancelled, a running prepare is reattached on the worker, and a running
         delete ends ``needs-attention``.
         """
+        # First, because a run resumed below settles its own draft while it ends.
+        self._settle_busy_drafts()
         live = self.live_operation_ids()
         stale = self.journal.list_operations(
             states=[OperationState.QUEUED, OperationState.RUNNING]
@@ -426,7 +428,6 @@ class RecipeService:
                     self._queue_run(record.id, self._prepare.resume, draft_id, cancel)
             else:
                 self._delete.finish_interrupted(record)
-        self._settle_busy_drafts()
 
     def close(self, *, wait: bool = False) -> None:
         """Stop local work; prepare units keep running for the next start."""

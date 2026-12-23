@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -13,7 +14,9 @@ from harness import wait_until
 from recipe_fakes import NODES, RecipeServiceTestCase
 
 from controller.operations import OperationAction, OperationState, latest_node_progress
+from controller.recipes.nodeops import PrepareStatus
 from controller.recipes.render import template_bytes
+from controller.recipes.spec import RecipeDraft
 
 
 class RecipePrepareTests(RecipeServiceTestCase):
@@ -182,6 +185,34 @@ class RecipePrepareTests(RecipeServiceTestCase):
         self.assertEqual([prepared["profile_id"]], self.generated)
         self.assertTrue((self.profiles_dir / f"{prepared['profile_id']}.json").exists())
         self.assertEqual([], self.ops.removals)
+
+    def test_restart_keeps_a_prepare_that_finishes_while_drafts_settle(self) -> None:
+        operation_id, draft_id = self._interrupted_prepare()
+        second = self._service()
+        list_drafts, poll = second.store.list, self.ops.prepare_status
+        drafts_read = threading.Event()
+
+        def list_then_finish() -> list[RecipeDraft]:
+            # A run that was already resumed ends right after the drafts are read.
+            drafts = list_drafts()
+            drafts_read.set()
+            if second.live_operation_ids():
+                self._wait(operation_id)
+            return drafts
+
+        def poll_after_the_read(*args: str) -> PrepareStatus:
+            drafts_read.wait(timeout=10)
+            return poll(*args)
+
+        with (
+            patch.object(second.store, "list", list_then_finish),
+            patch.object(self.ops, "prepare_status", poll_after_the_read),
+        ):
+            second.recover_interrupted()
+            self.assertEqual(OperationState.SUCCEEDED, self._wait(operation_id))
+        prepared = second.get_draft(draft_id)
+        self.assertEqual("prepared", prepared["status"])
+        self.assertEqual([prepared["profile_id"]], self.generated)
 
     def test_restart_without_node_state_needs_attention_and_keeps_files(self) -> None:
         operation_id, draft_id = self._interrupted_prepare()
