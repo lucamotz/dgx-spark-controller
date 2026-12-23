@@ -12,7 +12,7 @@ import threading
 import time
 import unittest
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor, wait
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -38,6 +38,22 @@ NODE_IDS = [
 PROFILE_ID = load_profiles(EXAMPLES / "profiles")[0].profile_id
 LOAD = {"profile_id": PROFILE_ID, "node_ids": NODE_IDS}
 SLOT = datetime(2026, 11, 1, 3, 0).astimezone()
+
+
+class ObservedLock:
+    """A lock that tells when a caller has to wait for it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.contended = threading.Event()
+
+    def __enter__(self) -> None:
+        if not self._lock.acquire(blocking=False):
+            self.contended.set()
+            self._lock.acquire()
+
+    def __exit__(self, *_error: object) -> None:
+        self._lock.release()
 
 
 class HTTPTestCase(unittest.TestCase):
@@ -363,20 +379,25 @@ class UpdateRoutesTests(HTTPTestCase):
         store = SettingsStore(self.paths.data_dir / "schedule-test.json")
         saved_at = (SLOT - timedelta(days=1)).isoformat()
         store.save(UpdateSettings(enabled=True, updated_at=saved_at))
-        return UpdateService(
+        service = UpdateService(
             store=store,
             relay=self.host.update_relay,
             app=lambda: self.host.app,
             node_ops=self.host.current_update_ops,
             now=lambda: SLOT + timedelta(minutes=10),
         )
+        service._mutex = ObservedLock()
+        return service
 
-    def meanwhile(self, call: Callable[[], object]) -> Future:
-        """Make another request's ``call`` and give it time to get through."""
+    def meanwhile(self, service: UpdateService, call: Callable[[], object]) -> Future:
+        """Make another request's ``call`` until it ends or waits for the lock."""
+        stopped = service._mutex.contended
+        stopped.clear()
         executor = ThreadPoolExecutor(max_workers=1)
         self.addCleanup(executor.shutdown)
         request = executor.submit(call)
-        wait([request], timeout=0.2)
+        request.add_done_callback(lambda _request: stopped.set())
+        self.assertTrue(stopped.wait(timeout=5))
         return request
 
     def assert_request_refused(self, code: str, request: Future) -> None:
@@ -390,7 +411,7 @@ class UpdateRoutesTests(HTTPTestCase):
         checks = []
 
         def queue(_body: dict, *, idempotency_key: str, **_options: object) -> dict:
-            checks.append(self.meanwhile(service.start_check))
+            checks.append(self.meanwhile(service, service.start_check))
             self.journal.create_or_get_operation(
                 action=OperationAction.UPDATE,
                 idempotency_key=idempotency_key,
@@ -422,7 +443,8 @@ class UpdateRoutesTests(HTTPTestCase):
             if not updates:
                 updates.append(
                     self.meanwhile(
-                        lambda: service.submit_update({}, idempotency_key="update-now")
+                        service,
+                        lambda: service.submit_update({}, idempotency_key="update-now"),
                     )
                 )
             return found
@@ -436,6 +458,32 @@ class UpdateRoutesTests(HTTPTestCase):
             service.start_check()
 
         self.assert_request_refused("update_check_running", updates[0])
+
+    def test_only_one_of_two_updates_at_once_is_queued(self) -> None:
+        service = self.scheduled_service()
+        create = self.journal.create_or_get_operation
+        first = iter([True])
+        others = []
+
+        def create_after_another_request(**operation: object) -> object:
+            if next(first, False):
+                others.append(
+                    self.meanwhile(
+                        service,
+                        lambda: service.submit_update({}, idempotency_key="update-2"),
+                    )
+                )
+            return create(**operation)
+
+        with (
+            patch.object(
+                self.journal, "create_or_get_operation", create_after_another_request
+            ),
+            patch.object(self.host.app.update_engine, "run"),
+        ):
+            service.submit_update({}, idempotency_key="update-1")
+
+        self.assert_request_refused("update_in_progress", others[0])
 
     def test_due_slot_starts_one_update_per_slot(self) -> None:
         service = self.scheduled_service()

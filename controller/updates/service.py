@@ -63,8 +63,8 @@ class UpdateService:
         self._node_ops = node_ops
         self._tick_seconds = tick_seconds
         self._now = now
-        # Also held to queue an update or start a check: both need the nodes'
-        # relay port, so only one may get through.
+        # Also held to queue an update or start a check, so that neither can
+        # start between the other's look at what is running and its start.
         self._mutex = threading.Lock()
         self._facts: dict[str, NodeFacts] = {}
         self._checks: dict[str, UpdateCheck] = {}
@@ -174,7 +174,7 @@ class UpdateService:
             )
 
     def start_check(self) -> dict[str, Any]:
-        """Start a check unless an update needs the nodes' relay port."""
+        """Start a check unless an update is queued or running."""
         app, ops = self._require_configured()
         with self._mutex:
             _require_no_update(app)
