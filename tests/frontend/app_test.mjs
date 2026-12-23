@@ -1,0 +1,94 @@
+// SPDX-License-Identifier: Apache-2.0
+// SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
+
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import test, { mock } from "node:test";
+import { answerWith, openPage, settle } from "./dom.mjs";
+import { nodeResource, operationResource } from "./helpers.mjs";
+
+/* One controller for the whole file, because app.js boots once when it is
+ * imported. `operations` is its journal, newest first; a test changes it and
+ * lets time pass. `held` delays the answers for one operation. */
+const operations = [
+  operationResource({ id: "running", profile_id: "p-running" }),
+  operationResource({ id: "older", profile_id: "p-older", state: "succeeded", phase: "complete" }),
+];
+const held = new Map();
+const find = (id) => operations.find((operation) => operation.id === id);
+const bootstrap = () => ({
+  nodes: [nodeResource("spark-a", { last_refresh_at: "2099-01-01T00:00:00Z" })],
+  models: [], profiles: [], deployments: [], operations, warnings: [], watchdog: { paused: false, deployments: [] }, health: { status: "ok" },
+  setup: { setup_required: false, config_error: null },
+});
+const routes = { "GET /bootstrap": bootstrap, "GET /telemetry": { items: [] } };
+const serve = (operation) => {
+  routes[`GET /operations/${operation.id}`] = async () => { await held.get(operation.id); return find(operation.id); };
+};
+operations.forEach(serve);
+
+mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+const page = openPage(readFileSync(new URL("../../controller/webui/index.html", import.meta.url), "utf8"));
+const requests = answerWith(routes);
+await import("../../controller/webui/app.js");
+await settle();
+
+const row = (id) => page.querySelector(`#operation-list [data-operation-id="${id}"]`);
+const shown = () => page.querySelector("#operation-detail .detail-id")?.textContent;
+const pass = async (milliseconds) => { mock.timers.tick(milliseconds); await settle(); };
+const openPageNamed = (name) => page.querySelector(`button[data-page-link="${name}"]`).click();
+const polls = (id) => requests.filter(([route]) => route === `GET /operations/${id}`).length;
+
+test("the operation the user selects stays selected while another one runs", async () => {
+  openPageNamed("operations");
+  await pass(1800);
+  assert.equal(shown(), "running", "after a reload the running operation is shown");
+  row("older").click();
+  for (const wait of [1800, 1800, 15000]) {
+    await pass(wait);
+    assert.equal(shown(), "older");
+  }
+  const before = polls("running");
+  await pass(1800);
+  assert.equal(polls("running"), before + 1, "the running operation is still followed");
+});
+
+test("the late answer of a poll that was replaced does not stop the new one", async () => {
+  operations.unshift(operationResource({ id: "second", profile_id: "p-second" }));
+  serve(find("second"));
+  await pass(15000);
+  let release;
+  held.set("running", new Promise((resolve) => { release = resolve; }));
+  row("running").click();
+  row("second").click();
+  await settle();
+  Object.assign(find("running"), { state: "succeeded", phase: "complete" });
+  routes["GET /bootstrap"] = () => new Error("Busy."); // The next snapshot would start the poll again.
+  release();
+  await settle();
+  const before = polls("second");
+  await pass(1800);
+  assert.equal(polls("second"), before + 1);
+  assert.equal(shown(), "second");
+  routes["GET /bootstrap"] = bootstrap;
+});
+
+test("a new operation is shown when the user opens Operations, but does not replace what is read there", async () => {
+  Object.assign(find("second"), { state: "succeeded", phase: "complete" });
+  await pass(1800);
+  row("older").click();
+  operations.unshift(operationResource({ id: "third", profile_id: "p-third" }));
+  serve(find("third"));
+  await pass(15000);
+  await pass(1800);
+  assert.equal(shown(), "older");
+  Object.assign(find("third"), { state: "succeeded", phase: "complete" });
+  await pass(1800);
+  openPageNamed("dashboard");
+  operations.unshift(operationResource({ id: "fourth", profile_id: "p-fourth" }));
+  serve(find("fourth"));
+  await pass(15000);
+  openPageNamed("operations");
+  await pass(1800);
+  assert.equal(shown(), "fourth");
+});

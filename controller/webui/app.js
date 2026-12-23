@@ -130,7 +130,7 @@ const MODALS = [
 ];
 
 const deployContext = { profileId: null, targetNodeIds: [], conflictConfirmed: false };
-let stopOperationPoller = null;
+let followed = null; // The operation being polled, as { id, stop }.
 let telemetryPending = false;
 let modalReturnFocus = null;
 let activeLogText = "";
@@ -417,7 +417,6 @@ function mergeOperation(operation) {
   const index = state.operations.findIndex((item) => item.id === operation.id);
   if (index < 0) state.operations.unshift(operation);
   else state.operations[index] = { ...state.operations[index], ...operation };
-  state.selectedOperationId = operation.id;
 }
 
 async function refreshOperation(operationId) {
@@ -442,21 +441,28 @@ async function loadSnapshotAfter(operation) {
 }
 
 function startOperationPolling(operationId) {
-  stopOperationPoller?.();
-  stopOperationPoller = startPoller(async () => {
+  followed?.stop();
+  const poll = { id: operationId };
+  followed = poll;
+  poll.stop = startPoller(async () => {
     const operation = await refreshOperation(operationId);
     if (!operation || !isTerminalOperation(operation)) return;
-    stopOperationPoller?.();
-    stopOperationPoller = null;
+    poll.stop();
+    if (followed === poll) followed = null; // A late answer leaves the poll that replaced this one alone.
     await loadSnapshotAfter(operation);
     if (operation.state === "succeeded") toast("Operation completed.", "success");
     else toast("Operation needs attention.", "danger");
   }, 1800);
 }
 
+// Follows the selected operation while it runs, else the newest running one.
 function watchActiveOperation() {
-  const active = state.operations.find((operation) => !isTerminalOperation(operation));
-  if (active && (!stopOperationPoller || state.selectedOperationId !== active.id)) startOperationPolling(active.id);
+  const running = state.operations.filter((operation) => !isTerminalOperation(operation));
+  const active = running.find((operation) => operation.id === state.selectedOperationId) || running[0];
+  if (!active || active.id === followed?.id) return;
+  // The Operations page keeps what the user reads there.
+  if (state.page !== "operations" || !state.selectedOperationId) state.selectedOperationId = active.id;
+  startOperationPolling(active.id);
 }
 
 // Sends a mutation, then follows the operation it queued or reloads the snapshot.
@@ -465,6 +471,7 @@ async function runMutation(label, request) {
     const operation = operationFromPayload(await request());
     if (operation) {
       mergeOperation(operation);
+      state.selectedOperationId = operation.id;
       renderAll();
       startOperationPolling(operation.id);
       toast(`${label} started. Progress will remain visible if you reload.`, "success");
