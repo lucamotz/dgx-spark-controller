@@ -147,8 +147,8 @@ class ProbeCommandTests(unittest.TestCase):
             ("connect to host node port 22: Connection refused", "ssh_refused"),
             ("connect to host node port 22: No route to host", "unreachable"),
             ("connect to host node port 22: Host is down", "unreachable"),
-            ("connect to host node port 22: Network is down", "unreachable"),
-            ("port 22: Can't assign requested address", "unreachable"),
+            ("connect to host node port 22: Network is down", "ssh_failed"),
+            ("port 22: Can't assign requested address", "ssh_failed"),
             ("Connection reset by node port 22", "ssh_failed"),
         ):
             with self.subTest(stderr=stderr):

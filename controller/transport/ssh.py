@@ -24,6 +24,7 @@ from controller.domain import DEFAULT_SSH_PORT
 MAX_REMOTE_SCRIPT_BYTES = 64 * 1024
 PIPELINE_POLL_SECONDS = 0.2
 SSH_FAILED = 255  # the exit status of ssh for its own failures
+_HOST_KEY_CHANGED = "remote host identification has changed"
 
 
 class SSHExecutionError(RuntimeError):
@@ -51,7 +52,7 @@ def ssh_failure_reason(stderr: str) -> tuple[str, str] | None:
     def reports(*errors: str) -> bool:
         return any(error in lowered for error in errors)
 
-    if reports("remote host identification has changed", "has changed and you have"):
+    if reports(_HOST_KEY_CHANGED):
         return (
             "host_key_changed",
             "The node's SSH host key changed since it was trusted. Verify the node "
@@ -82,10 +83,13 @@ def ssh_failure_reason(stderr: str) -> tuple[str, str] | None:
         "no route to host",
         "host is down",
         "network is unreachable",
-        "network is down",
-        "assign requested address",
     ):
         return "unreachable", "The node did not answer on the network."
+    if reports("network is down", "assign requested address"):
+        return (
+            "ssh_failed",
+            "The controller host's own network is down or has no usable address.",
+        )
     if reports("identity file") and reports("not accessible"):
         return "ssh_key_not_found", "The selected SSH key file is not accessible."
     return None
@@ -239,17 +243,28 @@ class SSHExecutor:
         return result
 
     def _connection_failure(self, node_id: str, result: SSHExecution) -> str | None:
-        """Why the controller could not reach the node, if that is what failed.
+        """Why the controller never reached the node, if that is what failed.
 
-        A script whose last command is a failed ssh to another node exits with the
-        same status. Only a line that names this node's address is ssh's own.
+        The exit status alone does not tell: a script passes on that of an ssh to
+        another node, and a connection can drop while the script runs. So the text
+        must have a line that OpenSSH prints for a connection to this node that was
+        never made. A changed host key keeps OpenSSH's warning and fingerprint.
         """
         if result.returncode != SSH_FAILED or result.stdout:
             return None
-        address = re.escape(self.node(node_id).host)
-        own = re.compile(rf"(?i)(?<![\w.:-]){address}(?![\w.-]|:\w)")
-        lines = [line for line in result.stderr.splitlines() if own.search(line)]
-        reason = ssh_failure_reason("\n".join(lines))
+        node = self.node(node_id)
+        address = re.escape(node.host)
+        never_made = re.search(
+            rf"(?im)^(?:ssh: connect to host {address} port "
+            rf"|ssh: Could not resolve hostname {address}:"
+            rf"|{re.escape(node.user)}@{address}: Permission denied"
+            rf"|Connection (?:reset by|to) {address} port "
+            rf"|No \S+ host key is known for \[?{address}[] ]).*",
+            result.stderr,
+        )
+        if never_made is None or _HOST_KEY_CHANGED in result.stderr.lower():
+            return None
+        reason = ssh_failure_reason(never_made[0])
         return reason and f"the SSH connection to node {node_id} failed: {reason[1]}"
 
     def pipeline(
