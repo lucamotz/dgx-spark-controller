@@ -21,8 +21,10 @@ for test_file in tests/frontend/*_test.mjs; do node "$test_file"; done  # Node.j
 .venv/bin/pre-commit run eslint --all-files                # JavaScript lint only
 ```
 
-The frontend tests import the UI modules directly, so they cover only pure,
-exported helpers that need no DOM. Without a system Node.js, the runtime that
+The frontend tests import the UI modules directly. Most cover pure, exported
+helpers. Tests that use a page like an operator run it on the small DOM in
+`tests/frontend/dom.mjs`, which has no layout and no real focus or input
+handling: check those in a browser. Without a system Node.js, the runtime that
 pre-commit provisions for the ESLint and markdownlint hooks works too, for
 example `~/.cache/pre-commit/repo*/node_env-lts/bin/node`.
 

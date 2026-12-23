@@ -89,6 +89,11 @@ export async function refreshSetup() {
   render();
 }
 
+// What the wizard has learned from a node's SSH server: nothing yet.
+function unknownServer() {
+  return { hostKeys: [], identity: null, error: null, links: {}, nodeId: "", displayName: "", modelRoot: "" };
+}
+
 // The entry of a selected node; selects the host if it is not yet.
 function nodeEntry(host) {
   if (!wizard.selected.has(host)) {
@@ -97,13 +102,7 @@ function nodeEntry(host) {
       port: 22,
       user: wizard.overview.default_ssh_user,
       keyId: wizard.overview.ssh_keys[0]?.id || "",
-      hostKeys: [],
-      identity: null,
-      error: null,
-      links: {},
-      nodeId: "",
-      displayName: "",
-      modelRoot: "",
+      ...unknownServer(),
     });
   }
   return wizard.selected.get(host);
@@ -270,15 +269,27 @@ function onChange(event) {
   }
 }
 
-function updateNodeField({ dataset, value }) {
-  const name = dataset.nodeField;
+function updateNodeField(field) {
+  const { nodeField: name, host } = field.dataset;
   if (!name) return;
-  const entry = nodeEntry(dataset.host);
-  entry[name] = name === "port" ? Number(value) || 22 : value.trim();
-  if (["user", "keyId", "port"].includes(name)) {
-    entry.identity = null;
-    entry.error = null;
-  }
+  const entry = nodeEntry(host);
+  const value = name === "port" ? Number(field.value) || 22 : field.value.trim();
+  if (value === entry[name]) return;
+  entry[name] = value;
+  if (!["user", "keyId", "port"].includes(name)) return;
+  const learned = entry.hostKeys.length || entry.identity || entry.error;
+  if (name === "port") Object.assign(entry, unknownServer());
+  else Object.assign(entry, { identity: null, error: null });
+  if (name === "user") entry.modelRoot = ""; // Suggested from the home directory of the user.
+  if (learned) redrawAround(field);
+}
+
+// The field being typed in keeps its element, so the redraw does not interrupt the operator.
+function redrawAround(field) {
+  const { nodeField, host } = field.dataset;
+  render();
+  root.querySelector(`[data-node-field="${nodeField}"][data-host="${CSS.escape(host)}"]`).replaceWith(field);
+  field.focus();
 }
 
 // A command or public key with a button that copies it.
@@ -361,6 +372,8 @@ function renderNode(entry) {
   const busy = (task) => wizard.busy.has(`${task}:${entry.host}`);
   const button = (action, label, task, variant = "button-secondary") =>
     `<button class="button ${variant}" type="button" data-setup-action="${action}" data-host="${host}" ${busy(task) ? "disabled" : ""}>${label}</button>`;
+  // An answer must not arrive for a connection that has changed meanwhile.
+  const locked = ["hostkey", "identify", "links"].some(busy) ? "disabled" : "";
   const keys = entry.hostKeys;
   let hostKeyStep = button("host-keys", "Fetch host key", "hostkey");
   if (keys.length) {
@@ -376,9 +389,9 @@ function renderNode(entry) {
         <button class="text-button" type="button" data-setup-action="remove" data-host="${host}">Remove</button>
       </div>
       <div class="setup-grid">
-        ${nodeInput(entry, "user", "SSH user", `placeholder="the Linux user on the Spark" autocomplete="off"`)}
-        ${nodeInput(entry, "port", "SSH port", `type="number" min="1" max="65535"`)}
-        ${labelledField("SSH key", `<select class="select-input" data-node-field="keyId" data-host="${host}">${keyOptions(entry.keyId)}</select>`)}
+        ${nodeInput(entry, "user", "SSH user", `placeholder="the Linux user on the Spark" autocomplete="off" ${locked}`)}
+        ${nodeInput(entry, "port", "SSH port", `type="number" min="1" max="65535" ${locked}`)}
+        ${labelledField("SSH key", `<select class="select-input" data-node-field="keyId" data-host="${host}" ${locked}>${keyOptions(entry.keyId)}</select>`)}
       </div>
       <div class="setup-step">
         <span class="setup-step-label">1. Host key</span>
