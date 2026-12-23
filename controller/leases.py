@@ -85,7 +85,7 @@ class OperationLeases:
                     self.renew(operation_id)
                 except Exception:
                     # The operation's own thread stays authoritative and meets
-                    # the journal failure at its next checkpoint.
+                    # the journal error or lock conflict at its next checkpoint.
                     return
 
         keeper = threading.Thread(

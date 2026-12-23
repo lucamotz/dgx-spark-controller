@@ -66,6 +66,8 @@ class Reconciler:
         observations = {
             node_id: self._observe_or_none(node_id) for node_id in set(node_ids)
         }
+        # Complete before the loop over the deployments: an older stopped entry
+        # must recognize a newer replacement, whatever the journal order.
         known_by_node = _known_deployments_by_node(deployments, interrupted)
         ready, stopped, uncertain = self._refresh_deployments(
             deployments, observations, known_by_node

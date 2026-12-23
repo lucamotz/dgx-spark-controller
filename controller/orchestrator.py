@@ -371,7 +371,11 @@ class OperationOrchestrator:
                 result={"already_ready": True},
             )
 
-        progress.replaced = self._snapshot_replaced(operation_id, spec, observations)
+        conflicts = self._find_conflicts(spec, observations)
+        self._journal_rollback_snapshot(operation_id, spec, observations, conflicts)
+        progress.replaced = [
+            DeploymentSpec.from_dict(record.spec) for record in conflicts
+        ]
         self._stop_replaced(operation_id, spec, progress)
         self._verify_released_before_start(operation_id, spec, progress.replaced)
         self._record_handover(operation_id, spec, progress.replaced)
@@ -466,14 +470,13 @@ class OperationOrchestrator:
                 ) from error
         return observations
 
-    def _snapshot_replaced(
+    def _journal_rollback_snapshot(
         self,
         operation_id: str,
         spec: DeploymentSpec,
         observations: Mapping[str, NodeObservation],
-    ) -> list[DeploymentSpec]:
-        """Journal the deployments the load replaces, for a rollback."""
-        conflicts = self._find_conflicts(spec, observations)
+        conflicts: Sequence[DeploymentRecord],
+    ) -> None:
         self.journal.advance(
             operation_id,
             phase=OperationPhase.SNAPSHOTTING,
@@ -490,14 +493,14 @@ class OperationOrchestrator:
                 ],
             },
         )
-        return [DeploymentSpec.from_dict(record.spec) for record in conflicts]
 
     def _find_conflicts(
         self, spec: DeploymentSpec, observations: Mapping[str, NodeObservation]
     ) -> list[DeploymentRecord]:
-        """The managed deployments a load replaces, or a refusal of the switch.
+        """The managed deployments a load replaces.
 
-        A node outside the placement may hold nothing but a replaced deployment.
+        An unmanaged or unknown process refuses the switch. So does another
+        deployment on a node outside the placement.
         """
         replaced: dict[str, DeploymentRecord] = {}
         for node_id in spec.node_ids:
@@ -616,7 +619,8 @@ class OperationOrchestrator:
     ) -> None:
         """Record the proven stops before the start.
 
-        The journal then never shows two ready owners of one node.
+        The journal then never shows two ready owners of one node. A rollback
+        restores the replaced deployments to ready.
         """
         for previous in replaced:
             if previous.deployment_id != spec.deployment_id:
@@ -923,7 +927,10 @@ class OperationOrchestrator:
                 problems.append(error.message)
 
     def _stop_escalating(self, spec: DeploymentSpec, node_id: str) -> CommandResult:
-        """Stop one rank gracefully, then by force; both stop only that deployment."""
+        """Stop one rank gracefully, then by force; both stop only that deployment.
+
+        Force follows at once: the graceful stop has already waited out its timeout.
+        """
         result = self.transport.stop(
             node_id,
             spec.deployment_id,
@@ -966,7 +973,10 @@ class OperationOrchestrator:
         progress: _Progress,
         error: OperationError,
     ) -> OperationRecord:
-        """End a failed unload or recovery, which may have stopped some ranks."""
+        """End a failed unload or recovery.
+
+        Once a stop was tried, some ranks may be down, so the state is ``unknown``.
+        """
         if progress.mutated:
             self._save_deployment(
                 operation_id, spec, desired="stopped", observed="unknown"
