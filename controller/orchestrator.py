@@ -32,6 +32,7 @@ from controller.operations import (
     utc_now,
 )
 from controller.persistence import OperationJournal
+from controller.resources import redacted_traceback
 from controller.transport.base import CommandResult, NodeObservation, NodeTransport
 from controller.verification import (
     CompletionCanaryFailed,
@@ -1021,7 +1022,7 @@ def _as_operation_error(error: Exception) -> OperationError:
     """``error`` itself, or an ``internal_error`` once its traceback is logged."""
     if isinstance(error, OperationError):
         return error
-    logger.error("operation engine failed", exc_info=error)
+    logger.error("operation engine failed:\n%s", redacted_traceback(error))
     return OperationError(
         "internal_error",
         f"Unexpected operation engine error: {error}",

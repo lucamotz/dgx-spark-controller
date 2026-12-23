@@ -312,6 +312,17 @@ class UnexpectedErrorTests(LifecycleTestCase):
                 self.assertEqual(("stopped", "failed"), self.journaled_states("new"))
                 self.assertIn("Traceback", logs.output[0])
 
+    def test_log_has_the_traceback_without_secrets(self) -> None:
+        with (
+            failing_call(self.transport, "start", RuntimeError("HF_TOKEN=abc123")),
+            self.assertLogs("controller.orchestrator", "ERROR") as logs,
+        ):
+            self.load(spec("new"))
+
+        self.assertIn("in _start_ranks", logs.output[0])
+        self.assertIn("RuntimeError", logs.output[0])
+        self.assertNotIn("abc123", logs.output[0])
+
     def test_unload_and_recovery_end_uncertain(self) -> None:
         for action, submit in (
             (OperationAction.UNLOAD, self.engine.submit_unload),

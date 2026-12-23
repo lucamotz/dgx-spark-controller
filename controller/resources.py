@@ -11,6 +11,7 @@ recipe details never appear.
 from __future__ import annotations
 
 import re
+import traceback
 from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
@@ -154,6 +155,11 @@ def redact_secrets(text: str) -> str:
     return _HF_TOKEN_RE.sub(
         "[redacted]", _SENSITIVE_VALUE_RE.sub(r"\1=[redacted]", text)
     )
+
+
+def redacted_traceback(error: BaseException) -> str:
+    """The traceback of ``error`` for the log, without secrets in its messages."""
+    return redact_secrets("".join(traceback.format_exception(error)))
 
 
 def readable_lines(lines: Sequence[str], limit: int = 5) -> list[str]:
