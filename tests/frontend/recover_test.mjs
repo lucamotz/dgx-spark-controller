@@ -36,7 +36,7 @@ const openDialog = async (changes) => {
 
 test("the operator chooses which profile to recover", async () => {
   await openDialog({});
-  assert.deepEqual(options(), ["Model <B> · model-b", "Model A · model-a"], "only profiles that can be recovered");
+  assert.deepEqual(options(), ["model-b · Model <B>", "model-a · Model A"], "only profiles that can be recovered");
   assert.equal(choice().value, "model-b");
   assert.match(choice().closest("label").textContent, /^Profile to recover/);
   enter(choice(), "model-a");

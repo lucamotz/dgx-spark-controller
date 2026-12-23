@@ -524,7 +524,7 @@ async function recoverBaseline() {
   const likely = likelyProfile(shared);
   if (!likely) return toast("No reviewed recoverable cluster profile is registered.", "danger");
   const several = shared.length > 1;
-  const options = shared.map((profile) => selectOption(profile.id, `${profile.name} · ${profile.id}`, profile === likely));
+  const options = shared.map((profile) => selectOption(profile.id, `${profile.id} · ${profile.name}`, profile === likely));
   const confirmed = await requestConfirmation({
     title: "Recover DGX Spark baseline?",
     message: `Stop only containers matching ${several ? "the chosen profile" : likely.name}, then verify processes, endpoints, aliases, memory, and swap are clear on every assigned node. Unknown processes will not be stopped.`,
