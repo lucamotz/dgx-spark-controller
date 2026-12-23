@@ -11,6 +11,7 @@ through CDI, without a registered ``nvidia`` runtime.
 from __future__ import annotations
 
 import base64
+import json
 import shutil
 import socket
 import subprocess
@@ -259,9 +260,29 @@ class GPUContainerSupportTests(unittest.TestCase):
                 self.assertEqual(support, identity.gpu_container_support)
                 self.assertEqual(int(support is None), len(gpu_warnings(identity)))
 
-    def test_a_memory_size_that_is_no_number_is_unknown(self) -> None:
-        identity = interpret_probe(TARGET, probe_output(MEM_TOTAL="\u00b2"))
-        self.assertIsNone(identity.memory_total_bytes)
+    def test_memory_size_is_a_number_as_awk_prints_it_or_unknown(self) -> None:
+        for text, size in (("1.28e+11", 128 * 10**9), ("\u00b2", None)):
+            with self.subTest(text):
+                identity = interpret_probe(TARGET, probe_output(MEM_TOTAL=text))
+                self.assertEqual(size, identity.memory_total_bytes)
+
+    def test_broken_ip_output_has_no_address(self) -> None:
+        for addr_info, addresses in (
+            ([{"local": "192.0.2.4", "prefixlen": 24}], ("192.0.2.4",)),
+            ([{"local": True, "prefixlen": 24}], ()),
+            ([{"local": False, "prefixlen": 24}], ()),
+            ([{"local": 4, "prefixlen": 24}], ()),
+            (True, ()),
+            (5, ()),
+        ):
+            with self.subTest(addr_info=addr_info):
+                row = {"ifname": "enp1s0f0np0", "addr_info": addr_info}
+                output = probe_output(
+                    IP_JSON=json.dumps([row]),
+                    NET_DRIVERS="enp1s0f0np0 mlx5_core 200000",
+                )
+                identity = interpret_probe(TARGET, output)
+                self.assertEqual(addresses, identity.cluster_addresses)
 
     def test_output_that_python_cannot_read_counts_as_missing(self) -> None:
         digits = "9" * 5_000

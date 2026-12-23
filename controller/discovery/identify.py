@@ -16,14 +16,14 @@ import json
 import re
 import subprocess
 from collections import defaultdict
-from collections.abc import Iterable, Sequence
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from controller.discovery.commands import Runner, run_captured
 from controller.discovery.network import DiscoveryError
 from controller.domain import DEFAULT_SSH_PORT
-from controller.transport.script_output import decode_b64, parse_fields
+from controller.transport.script_output import decode_b64, parse_fields, parse_int
 from controller.transport.ssh import SSH_FAILED, batch_options, ssh_failure_reason
 
 PROBE_TIMEOUT_SECONDS = 25.0
@@ -214,12 +214,6 @@ def _clean(value: str, limit: int = 200) -> str:
     return "".join(char for char in value if char.isprintable()).strip()[:limit]
 
 
-def _int_or_none(value: str) -> int | None:
-    value = value.strip()
-    # int() refuses more than 4300 digits.
-    return int(value) if value.isdecimal() and len(value) <= 18 else None
-
-
 def _parse_json(text: str) -> Any:
     """Decode a JSON document, or return ``None`` if malformed."""
     try:
@@ -273,21 +267,24 @@ def _drivers_and_speeds(net_drivers: str) -> dict[str, tuple[str, int | None]]:
     for line in net_drivers.splitlines():
         parts = line.split()
         if len(parts) >= 2 and _INTERFACE_NAME_RE.fullmatch(parts[0]):
-            speed = _int_or_none(parts[2]) if len(parts) > 2 else None
+            speed = parse_int(parts[2]) if len(parts) > 2 else None
             drivers[parts[0]] = (_clean(parts[1], 40), speed)
     return drivers
 
 
-def _ipv4_cidrs(addr_info: Iterable[Any]) -> tuple[str, ...]:
+def _ipv4_cidrs(addr_info: Any) -> tuple[str, ...]:
     """Return the valid IPv4 addresses of one ``ip -j`` interface as CIDR strings."""
     cidrs: list[str] = []
-    for info in addr_info:
+    for info in addr_info if isinstance(addr_info, list) else []:
         if not isinstance(info, dict) or info.get("family", "inet") != "inet":
             continue
         local, prefix = info.get("local"), info.get("prefixlen")
+        # IPv4Address accepts a number too, and true is one.
+        if not isinstance(local, str):
+            continue
         try:
             ipaddress.IPv4Address(local)
-        except (TypeError, ValueError):
+        except ValueError:
             continue
         if isinstance(prefix, int) and 0 <= prefix <= 32:
             cidrs.append(f"{local}/{prefix}")
@@ -308,7 +305,7 @@ def _interfaces(ip_json: str, net_drivers: str) -> tuple[NetworkInterface, ...]:
         ):
             continue
         driver, speed = drivers.get(name, ("", None))
-        addresses = _ipv4_cidrs(row.get("addr_info") or [])
+        addresses = _ipv4_cidrs(row.get("addr_info"))
         interfaces.append(NetworkInterface(name, driver, speed, addresses))
     return tuple(interfaces)
 
@@ -408,9 +405,9 @@ def interpret_probe(target: SSHTarget, stdout: str) -> NodeIdentity:
         gpus=gpus,
         gpu_driver=gpu_driver,
         cuda_version=_clean(facts["CUDA"].replace("CUDA Version:", "")),
-        memory_total_bytes=_int_or_none(facts["MEM_TOTAL"]),
+        memory_total_bytes=parse_int(facts["MEM_TOTAL"]),
         home_dir=_clean(facts["HOME_DIR"]),
-        disk_free_bytes=_int_or_none(facts["DISK_FREE"]),
+        disk_free_bytes=parse_int(facts["DISK_FREE"]),
         docker_version=_clean(facts["DOCKER_VERSION"], 40),
         nvidia_runtime=nvidia_runtime,
         gpu_container_support=(
