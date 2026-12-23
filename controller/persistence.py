@@ -105,7 +105,10 @@ CREATE INDEX IF NOT EXISTS deployments_active_nodes
 
 def _json(value: Any) -> str:
     return json.dumps(
-        _redact(value), sort_keys=True, separators=(",", ":"), default=str
+        _redact(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        default=lambda item: redact_secrets(str(item)),
     )
 
 

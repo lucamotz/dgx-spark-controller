@@ -246,7 +246,8 @@ class PlacementVerifier:
     ) -> dict[str, Any]:
         """Require one bounded completion from the serving rank.
 
-        The journal gets text-free evidence only, never the prompt or the reply.
+        The events and the result carry text-free evidence only, never the prompt
+        or the reply. The prompt is part of the stored deployment spec.
         """
         serving = next(item for item in spec.assignments if not item.is_worker)
         self._journal.advance(

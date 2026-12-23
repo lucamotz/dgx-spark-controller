@@ -94,6 +94,19 @@ class OperationJournalTests(unittest.TestCase):
             self.journal.events(operation.id)[2].details,
         )
 
+    def test_exception_in_event_details_is_stored_without_secrets(self) -> None:
+        operation = self._operation("exception-in-details")
+        self.journal.advance(
+            operation.id,
+            code="note",
+            message="Pull failed.",
+            details={"error": RuntimeError("HF_TOKEN=abc123")},
+        )
+        self.assertEqual(
+            {"error": "HF_TOKEN=[redacted]"},
+            self.journal.events(operation.id)[-1].details,
+        )
+
     def test_long_message_does_not_block_the_journal(self) -> None:
         operation = self._operation("long-message")
         started = time.monotonic()
