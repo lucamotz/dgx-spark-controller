@@ -42,7 +42,7 @@ const state = {
   warnings: [],
   watchdog: { paused: false, deployments: [] },
   health: {},
-  setup: null,
+  setup: null, // Until the first snapshot sets it, the lists above are unknown, not empty.
   setupRedirected: false,
   selectedOperationId: null,
   modelFilter: "all",
@@ -257,12 +257,14 @@ async function loadSnapshot({ quiet = false } = {}) {
       showPage("setup");
     }
   }
+  elements.dashboardLoadButton.disabled = false;
+  elements.recoverButton.disabled = false;
   renderAll();
   watchActiveOperation();
 }
 
 function renderAll() {
-  renderDashboard(state, { summary: elements.summary, nodes: elements.nodes, recentOperations: elements.recentOperations }, {
+  if (state.setup) renderDashboard(state, { summary: elements.summary, nodes: elements.nodes, recentOperations: elements.recentOperations }, {
     onNodeAction: handleNodeAction,
     onOperationSelect: selectOperation,
   });
@@ -273,11 +275,11 @@ function renderAll() {
 }
 
 function renderModelsPage() {
-  renderModelCatalog(elements.models, state, state.modelFilter, openDeployModal);
+  if (state.setup) renderModelCatalog(elements.models, state, state.modelFilter, openDeployModal);
 }
 
 function renderOperationsPage() {
-  renderOperations({ list: elements.operations, detail: elements.operationDetail, count: elements.operationCount }, state, {
+  if (state.setup) renderOperations({ list: elements.operations, detail: elements.operationDetail, count: elements.operationCount }, state, {
     query: state.operationQuery,
     onSelect: selectOperation,
     onLogs: openLogs,
@@ -362,6 +364,7 @@ function renderDiagnostics() {
     ["Schema", health.schema_version || "not reported"],
     ["Last sync", state.lastSync ? formatDate(state.lastSync) : "not recorded"],
   ]);
+  if (!state.setup) return;
   const warnings = [...state.warnings, ...state.nodes.flatMap((node) => node.warnings.map((warning) => `${node.name}: ${warning}`))];
   elements.warningCount.textContent = countLabel(warnings.length, "item");
   elements.warningList.innerHTML = warningItems(warnings, "No warnings reported by the latest observation.");

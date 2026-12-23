@@ -511,7 +511,7 @@ function render() {
       <h1>Change models and runtimes</h1>
       <p class="lede">Paste a Hugging Face link, choose a released vLLM version or an operator-pinned local image, and tune a bounded set of serving settings. Preparing downloads everything first; switching happens only when you load the prepared profile.</p>
     </div>
-    ${ctx.state.nodes.length ? "" : emptyState("No nodes yet", "Finish Setup before building a recipe.")}
+    ${ctx.state.nodes.length || !ctx.state.setup ? "" : emptyState("No nodes yet", "Finish Setup before building a recipe.")}
     <section class="diagnostics-card setup-section">
       ${cardHeading("New recipe", "Weights from Hugging Face")}
       <div class="setup-grid setup-grid-wide">

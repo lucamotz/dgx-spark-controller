@@ -182,7 +182,8 @@ service [redacts](SECURITY.md#data-and-logs).
   before its first snapshot.
 - `GET /api/v1/bootstrap`: the one snapshot request. If it fails, the UI
   shows **Controller offline** and the error as a notice, and keeps the last
-  snapshot on screen.
+  snapshot on screen. Before the first snapshot the lists stay empty, and
+  **Load a model** and **Recover baseline** are disabled.
 - `GET /api/v1/telemetry`: polled about ten seconds after the previous
   request finishes, never overlapping, with a 30-second client timeout.
 - `GET /api/v1/operations/{id}`: polled about every 1.8 s while an operation
