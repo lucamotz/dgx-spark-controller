@@ -8,20 +8,26 @@ from __future__ import annotations
 import sqlite3
 import unittest
 
-from controller.operations import OperationAction, OperationPhase, OperationState
+from controller.operations import (
+    IllegalTransition,
+    LockConflict,
+    OperationAction,
+    OperationError,
+    OperationPhase,
+    OperationRecord,
+    OperationState,
+)
 from controller.persistence import OperationJournal
 
 
 class OperationJournalTests(unittest.TestCase):
     def setUp(self) -> None:
         self.journal = OperationJournal()
+        self.addCleanup(self.journal.close)
 
-    def tearDown(self) -> None:
-        self.journal.close()
-
-    def _operation(self, key: str, action: OperationAction = OperationAction.LOAD):
+    def _operation(self, key: str) -> OperationRecord:
         operation, created = self.journal.create_or_get_operation(
-            action=action,
+            action=OperationAction.LOAD,
             idempotency_key=key,
             request={"token": "must-not-persist"},
             node_ids=["node-a"],
@@ -63,7 +69,8 @@ class OperationJournalTests(unittest.TestCase):
         events = self.journal.events(operation.id)
         self.assertEqual([1, 2, 3], [event.sequence for event in events])
         with self.assertRaises(sqlite3.DatabaseError):
-            self.journal._connection.execute(  # deliberate schema-level integrity check
+            # The database itself must refuse, not only the journal's methods.
+            self.journal._connection.execute(
                 "UPDATE operation_events SET message = 'rewritten' "
                 "WHERE operation_id = ?",
                 (operation.id,),
@@ -73,10 +80,8 @@ class OperationJournalTests(unittest.TestCase):
         operation = self._operation("phase-graph")
         claimed, did_claim = self.journal.claim_operation(operation.id)
         self.assertTrue(did_claim)
-        repeated, did_claim_again = self.journal.claim_operation(operation.id)
-        self.assertFalse(did_claim_again)
-        self.assertEqual(claimed.id, repeated.id)
-        with self.assertRaisesRegex(Exception, "cannot move"):
+        self.assertEqual((claimed, False), self.journal.claim_operation(operation.id))
+        with self.assertRaises(IllegalTransition):
             self.journal.advance(
                 operation.id,
                 phase=OperationPhase.STARTING_HEAD,
@@ -88,7 +93,7 @@ class OperationJournalTests(unittest.TestCase):
         first = self._operation("lock-one")
         second = self._operation("lock-two")
         self.journal.acquire_locks(first.id, ["node-a"], lease_seconds=30)
-        with self.assertRaisesRegex(Exception, "locked"):
+        with self.assertRaises(LockConflict):
             self.journal.acquire_locks(second.id, ["node-a"], lease_seconds=30)
         self.journal.release_locks(first.id)
         self.journal.acquire_locks(second.id, ["node-a"], lease_seconds=30)
@@ -105,7 +110,7 @@ class OperationJournalTests(unittest.TestCase):
             error_code="expected",
         )
         self.assertEqual(OperationState.FAILED, final.state)
-        with self.assertRaisesRegex(Exception, "cannot move"):
+        with self.assertRaisesRegex(OperationError, "cannot move"):
             self.journal.advance(
                 operation.id,
                 phase=OperationPhase.LOCKING,
