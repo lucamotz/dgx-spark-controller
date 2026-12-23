@@ -5,7 +5,10 @@
 
 from __future__ import annotations
 
+import errno
 import http.client
+import io
+import os
 import socket
 import stat
 import tempfile
@@ -47,6 +50,22 @@ class FakeUpstream:
         if self._error is not None and len(self._chunks) == 1:
             raise self._error
         return self._chunks.pop(0) if self._chunks else b""
+
+
+class FullDisk(io.FileIO):
+    """A file on a disk without a free block."""
+
+    def write(self, _data: object) -> int:
+        raise OSError(errno.ENOSPC, "No space left on device")
+
+
+def temporary_file_on_a_full_disk(
+    *, dir: Path, prefix: str, delete: bool
+) -> io.BufferedWriter:
+    assert not delete
+    handle, name = tempfile.mkstemp(dir=dir, prefix=prefix)
+    os.close(handle)
+    return io.BufferedWriter(FullDisk(name, "w"), buffer_size=1024)
 
 
 class PeerSocket(socket.socket):
@@ -279,6 +298,25 @@ class UpdateRelayTests(unittest.TestCase):
         self.assertEqual(
             [self.cache / "ports.ubuntu.com/ubuntu-ports"], self.cached_files()
         )
+
+    def test_a_full_disk_neither_breaks_nor_miscounts_a_download(self) -> None:
+        for name, size in (("the last flush fails", 900), ("a write fails", 1_800)):
+            body = b"x" * size
+            relay = self.serve()
+            with (
+                self.subTest(name),
+                patch(
+                    "controller.updates.relay._open",
+                    return_value=(FakeUpstream(body=body), Mock()),
+                ),
+                patch(
+                    "controller.updates.relay.tempfile.NamedTemporaryFile",
+                    temporary_file_on_a_full_disk,
+                ),
+            ):
+                self.assertEqual((200, body), self.get(relay.port, PACKAGE))
+                self.assertEqual((1, 0), (relay.stats.files, relay.stats.errors))
+                self.assertEqual([], self.cached_files())
 
     def test_refuses_upstream_peers_on_this_host_or_its_link(self) -> None:
         port = self.serve().port
