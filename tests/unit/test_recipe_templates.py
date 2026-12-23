@@ -14,6 +14,7 @@ import tempfile
 import time
 import unittest
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -125,6 +126,26 @@ class StartScriptContractTests(unittest.TestCase):
         self.assertEqual(2, result.returncode)
         self.assertFalse(marker.exists())
         self.assertEqual([], argv)
+
+    def test_prefix_caching_is_turned_on_or_off_explicitly(self) -> None:
+        # vLLM uses prefix caching when neither option is given.
+        for enabled, option in (
+            (True, "--enable-prefix-caching"),
+            (False, "--no-enable-prefix-caching"),
+        ):
+            with self.subTest(option):
+                draft = make_draft()
+                settings = replace(draft.settings, enable_prefix_caching=enabled)
+                rendered = render(replace(draft, settings=settings))
+                environment = {
+                    **rendered.base_environment,
+                    **rendered.node_environment["spark-a"],
+                }
+                result, argv = start_rank(self.root, environment, self.MODEL_DIR)
+                self.assertEqual(0, result.returncode, result.stderr)
+                self.assertEqual(
+                    [option], [item for item in argv if "prefix-caching" in item]
+                )
 
     def test_unknown_keys_are_refused(self) -> None:
         environment, _profile = self._single_node()

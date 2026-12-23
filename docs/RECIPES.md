@@ -112,6 +112,11 @@ recipe again.
 Enable `trust_remote_code` only after reviewing the repository's code: vLLM
 then runs that code on every node.
 
+vLLM uses prefix caching unless it is told not to, so
+`"enable_prefix_caching": false` starts it with `--no-enable-prefix-caching`. A
+recipe that an older controller prepared with `false` still uses prefix caching:
+prepare it again to turn it off.
+
 `parallelism` decides how the selected nodes share the model:
 
 - `tensor` (default): the nodes form one tensor-parallel group of the node
