@@ -68,7 +68,9 @@ sequenceDiagram
    an unload of the replaced deployment would apply.
 7. Record the replaced deployment `stopped`. Start worker roles, then the
    head, using only the pinned script. The profile's argv fragments are
-   checks, not a replacement command.
+   checks, not a replacement command. If the answer to a start is lost, wait up
+   to the stop timeout for the rank to appear before the rollback, because the
+   command can still be on its way.
 8. Poll until process identity, `/health == 200` and the exact alias all pass,
    within the profile's startup timeout. A dead rank fails the load at once.
 9. If the profile enables `readiness.completion_canary`, send one bounded
@@ -86,7 +88,9 @@ sequenceDiagram
     although its answer was lost. The restore first waits for that, up to the
     stop timeout. It then leaves a deployment that is still ready alone;
     otherwise it repeats the stops that were not confirmed before it starts any
-    rank.
+    rank. When the answer to one of these starts is lost and the rank appears
+    within the stop timeout, it counts as started. If it does not, and every node
+    is idle or runs its own rank, the start is repeated once.
 
 If preflight observation proves the requested placement is already ready, the
 operation commits without any remote mutation.
@@ -246,8 +250,9 @@ sequenceDiagram
    one never reboots a node a second time.
 9. Restore the stopped deployments: run their preflight again, a second time if
    it fails, because one lost SSH answer is enough for that. Start workers
-   before heads, wait for identity, health and the exact alias, run each
-   enabled completion canary, and commit `ready`.
+   before heads, with one repeat after a lost answer as in a rollback, wait for
+   identity, health and the exact alias, run each enabled completion canary,
+   and commit `ready`.
 
 Helper runs are polled every 10 seconds. `update_progress` events carry each
 node's step and `node_back_online` its new kernel and driver. Nothing else is
@@ -257,6 +262,7 @@ retried:
 | --- | --- | --- |
 | a refusal in steps 1 to 4, or a relay or tunnel failure before the stop (`relay_tunnel_failed`, `relay_failed`) | untouched | `failed` |
 | a download that fails or cannot start on any node, or exceeds 4 hours | untouched | `failed`, `update_download_failed` or `update_timeout` |
+| an error before the first stop, such as a drain that fails | untouched | `failed` |
 | an error during the stop, expected or not; nothing is installed | restored at once if their nodes are proven idle, otherwise recorded `unknown` | `failed` if they serve again, otherwise `needs-attention` |
 | an install that fails, cannot start or ends without a readable result on a node | restored; that node is not rebooted, the others are | `needs-attention`, `update_install_failed` |
 | a node refuses its reboot | restored; the other nodes are rebooted | `needs-attention`, `node_reboot_refused` |

@@ -131,6 +131,8 @@ class CommandResult:
     ok: bool
     message: str = ""
     code: str = "ok"
+    # The connection failed or timed out, so the command may have taken effect.
+    answer_lost: bool = False
 
 
 @dataclass(frozen=True)

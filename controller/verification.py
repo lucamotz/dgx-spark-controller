@@ -63,6 +63,14 @@ class CompletionCanaryFailed(VerificationFailed):
         self.evidence = dict(evidence)
 
 
+def _runs_rank(observation: NodeObservation, spec: DeploymentSpec) -> bool:
+    return (
+        observation.managed
+        and observation.deployment_id == spec.deployment_id
+        and observation.is_process_running
+    )
+
+
 def require_canary_request(spec: DeploymentSpec) -> CanaryRequest | None:
     """The enabled canary of ``spec``; malformed settings fail its preflight."""
     try:
@@ -175,25 +183,80 @@ class PlacementVerifier:
                 ),
             )
 
-    def wait_idle(self, operation_id: str, spec: DeploymentSpec) -> None:
-        """Wait until no model runs on the nodes of ``spec``, which is to restart.
+    def wait_idle(
+        self, operation_id: str, spec: DeploymentSpec, node_ids: Iterable[str]
+    ) -> None:
+        """Wait until no model runs on ``node_ids``, where ``spec`` is to restart.
 
         The start scripts look only for their own container, not for another model.
         """
+        for node_id in node_ids:
+            self._wait_startable(
+                operation_id,
+                spec,
+                node_id,
+                lambda observation: observation.stopped_for(spec.deployment_id, 0),
+            )
+
+    def wait_startable(self, operation_id: str, spec: DeploymentSpec) -> None:
+        """Wait until every node of ``spec`` is idle or runs its own rank.
+
+        Only then can a start be repeated: a head script can start every rank.
+        """
         for node_id in spec.node_ids:
+            self._wait_startable(
+                operation_id,
+                spec,
+                node_id,
+                lambda observation: (
+                    _runs_rank(observation, spec)
+                    or observation.stopped_for(spec.deployment_id, 0)
+                ),
+            )
+
+    def rank_appears(
+        self, operation_id: str, spec: DeploymentSpec, node_id: str
+    ) -> bool:
+        """Whether a start whose answer was lost takes effect on ``node_id``.
+
+        The command can still be on its way, so an idle node proves nothing before
+        the stop timeout is over.
+        """
+        try:
             self._wait_until(
                 operation_id,
                 node_id,
-                lambda observation: observation.stopped_for(spec.deployment_id, 0),
+                lambda observation: _runs_rank(observation, spec),
                 timeout_seconds=spec.stop_timeout_seconds,
                 poll_seconds=self._poll_interval_seconds,
                 timeout_error=VerificationFailed(
-                    "memory_release_unverified",
-                    f"{spec.deployment_id} was not started again, because {node_id} "
-                    "may still run a model.",
-                    "Inspect the node before another mutation.",
+                    "start_not_observed", f"No rank appeared on {node_id}."
                 ),
             )
+        except VerificationFailed:
+            return False
+        return True
+
+    def _wait_startable(
+        self,
+        operation_id: str,
+        spec: DeploymentSpec,
+        node_id: str,
+        is_startable: Callable[[NodeObservation], bool],
+    ) -> None:
+        self._wait_until(
+            operation_id,
+            node_id,
+            is_startable,
+            timeout_seconds=spec.stop_timeout_seconds,
+            poll_seconds=self._poll_interval_seconds,
+            timeout_error=VerificationFailed(
+                "memory_release_unverified",
+                f"{spec.deployment_id} was not started again, because {node_id} "
+                "may still run a model.",
+                "Inspect the node before another mutation.",
+            ),
+        )
 
     def _wait_rank_ready(
         self, operation_id: str, spec: DeploymentSpec, assignment: NodeAssignment

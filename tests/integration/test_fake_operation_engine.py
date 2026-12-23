@@ -16,9 +16,11 @@ from lifecycle_fakes import (
     HEAD_AND_WORKER,
     ExitedContainer,
     FailingNewStart,
+    LateStart,
     LifecycleTestCase,
     failing_call,
     fake_nodes,
+    losing_start_answers,
     refuse_the_rollback,
     spec,
 )
@@ -138,10 +140,10 @@ class LoadAndUnloadTests(LifecycleTestCase):
                     ),
                 ):
                     if observations:
-                        getattr(verifier, wait)("operation", old)
+                        getattr(verifier, wait)("operation", old, old.node_ids)
                         continue
                     with self.assertRaises(VerificationFailed) as raised:
-                        getattr(verifier, wait)("operation", old)
+                        getattr(verifier, wait)("operation", old, old.node_ids)
                     self.assertEqual("memory_release_unverified", raised.exception.code)
 
     def test_stopped_verification_ignores_stale_exit_evidence(self) -> None:
@@ -667,7 +669,9 @@ class OutageAfterStart(FakeNodeTransport):
             return result
         self.node(node_id).reachable = False
         self.node(node_id).fail_stop = self.fail_stop
-        return CommandResult(False, "SSH timed out", "ssh_execution_failed")
+        return CommandResult(
+            False, "SSH timed out", "ssh_execution_failed", answer_lost=True
+        )
 
     def observe(self, node_id):
         if not self.node(node_id).reachable:
@@ -835,6 +839,47 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
         self.assertEqual("restored", operation.result["rollback"])
         self.assertEqual(("stopped", "failed"), self.journaled_states("single"))
 
+    def test_rollback_survives_one_lost_start_answer(self) -> None:
+        for takes_effect in (True, False):
+            self.transport.node("node-a").canary_completion_tokens = 0
+            with (
+                self.subTest(takes_effect=takes_effect),
+                losing_start_answers(self.transport, None, takes_effect),
+            ):
+                operation = self.load(spec("single", post_stop_free=32, canary=CANARY))
+
+                self.assertEqual("completion_canary_failed", operation.error_code)
+                self.assertEqual("restored", operation.result["rollback"])
+                self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+
+    def test_rollback_waits_for_a_start_that_takes_effect_late(self) -> None:
+        for effect_after in (0, 1, 3, 10):
+            for serving in (True, False):
+                with self.subTest(effect_after=effect_after, serving=serving):
+                    self.use_transport(
+                        LateStart(
+                            fake_nodes("node-a", "node-b"),
+                            "single",
+                            effect_after=effect_after,
+                        ),
+                        monotonic=itertools.count().__next__,
+                    )
+                    if serving:
+                        self.load_ready(self.cluster)
+
+                    operation = self.load(replace(self.single, stop_timeout_seconds=20))
+
+                    self.assertEqual(OperationState.FAILED, operation.state)
+                    self.assertIsNone(self.transport.pending_start)
+                    self.assertEqual(
+                        "tp" if serving else None,
+                        self.transport.observe("node-a").deployment_id,
+                    )
+                    self.assertEqual(
+                        ("stopped", "failed"), self.journaled_states("single")
+                    )
+                    self.unload("tp")
+
     def test_no_restore_beside_a_deployment_that_may_still_run(self) -> None:
         for lost_observations, fail_stop in ((float("inf"), False), (5, True)):
             with self.subTest(lost_observations=lost_observations):
@@ -871,6 +916,27 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
         self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
         self.assertEqual("rollback_incomplete", operation.error_code)
         self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+
+    def test_rollback_stops_no_worker_whose_head_may_still_run(self) -> None:
+        self.use_transport(self.transport, monotonic=itertools.count().__next__)
+        self.load_ready(replace(self.cluster, stop_timeout_seconds=5))
+
+        stop = self.transport.stop
+
+        def lose_the_head(node_id, *args, **options):
+            if node_id != "node-a":
+                return stop(node_id, *args, **options)
+            self.transport.node(node_id).reachable = False
+            return CommandResult(False, "The node did not answer.", "stop_failed")
+
+        with patch.object(self.transport, "stop", side_effect=lose_the_head) as stops:
+            operation = self.load(self.single)
+
+        self.assertEqual("rollback_incomplete", operation.error_code)
+        self.assertEqual({"node-a"}, {call.args[0] for call in stops.mock_calls})
+        self.transport.node("node-a").reachable = True
+        self.reconcile()
+        self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
 
     def test_replaced_deployment_is_unknown_when_its_rollback_cannot_begin(
         self,

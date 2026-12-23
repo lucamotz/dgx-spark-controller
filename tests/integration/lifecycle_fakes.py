@@ -101,6 +101,33 @@ class ExitedContainer(FakeNodeTransport):
         return observed
 
 
+class LateStart(FakeNodeTransport):
+    """Loses the answer of the next start of a deployment, which takes effect late."""
+
+    def __init__(self, nodes, deployment_id: str, *, effect_after: int) -> None:
+        super().__init__(nodes)
+        self.deployment_id = deployment_id
+        self.effect_after = effect_after
+        self.pending_start: tuple[Any, ...] | None = None
+
+    def start(self, node_id, spec, assignment):
+        if spec.deployment_id != self.deployment_id:
+            return super().start(node_id, spec, assignment)
+        self.deployment_id = ""
+        self.pending_start = (node_id, spec, assignment)
+        return CommandResult(
+            False, "The node did not answer.", "start_failed", answer_lost=True
+        )
+
+    def observe(self, node_id):
+        if self.pending_start is not None and node_id == self.pending_start[0]:
+            self.effect_after -= 1
+            if self.effect_after < 0:
+                pending, self.pending_start = self.pending_start, None
+                super().start(*pending)
+        return super().observe(node_id)
+
+
 def refuse_the_rollback(journal: OperationJournal) -> AbstractContextManager[Any]:
     """Make the journal write that begins a rollback fail."""
     advance = journal.advance
@@ -131,6 +158,29 @@ def failing_call(
         return real(*args, **kwargs)
 
     return patch.object(target, method, call)
+
+
+def losing_start_answers(
+    transport: FakeNodeTransport, *take_effect: bool | None
+) -> AbstractContextManager[Any]:
+    """Lose the answers of the next starts, each after or before it takes effect.
+
+    ``None`` lets one start through.
+    """
+    start = transport.start
+    effects = iter(take_effect)
+
+    def lose(*args: Any) -> CommandResult:
+        takes_effect = next(effects, None)
+        if takes_effect is None:
+            return start(*args)
+        if takes_effect:
+            start(*args)
+        return CommandResult(
+            False, "The node did not answer.", "start_failed", answer_lost=True
+        )
+
+    return patch.object(transport, "start", side_effect=lose)
 
 
 class LifecycleTestCase(unittest.TestCase):

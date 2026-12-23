@@ -222,28 +222,28 @@ class OperationOrchestrator:
         """Drain and stop deployments, then prove their release on every node.
 
         They stay desired ``ready``, so an interruption before their restore
-        leaves the drift visible. If a stop fails, all of them are restored, and
-        ``MaintenanceStopUndone`` says that they serve again.
+        leaves the drift visible. If a stop fails, all of them are restored.
+        ``MaintenanceStopUndone`` says that they serve as before.
         """
         specs = [DeploymentSpec.from_dict(record.spec) for record in records]
         progress = _Progress(replaced=specs)
         ranks = _ranks_of(specs)
         if not ranks:
             return
-        self.journal.advance(
-            operation_id,
-            phase=OperationPhase.DRAINING,
-            code="draining_for_maintenance",
-            message="Draining the serving deployments before maintenance.",
-        )
-        self._drain_ranks(ranks, "Resolve the drain failure before maintenance.")
-        self.journal.advance(
-            operation_id,
-            phase=OperationPhase.STOPPING_CONFLICTS,
-            code="stopping_for_maintenance",
-            message="Stopping serving roles before worker roles.",
-        )
         try:
+            self.journal.advance(
+                operation_id,
+                phase=OperationPhase.DRAINING,
+                code="draining_for_maintenance",
+                message="Draining the serving deployments before maintenance.",
+            )
+            self._drain_ranks(ranks, "Resolve the drain failure before maintenance.")
+            self.journal.advance(
+                operation_id,
+                phase=OperationPhase.STOPPING_CONFLICTS,
+                code="stopping_for_maintenance",
+                message="Stopping serving roles before worker roles.",
+            )
             self._stop_ranks(operation_id, ranks, progress)
             self.journal.advance(
                 operation_id,
@@ -260,6 +260,12 @@ class OperationOrchestrator:
                 )
         except Exception as error:
             failure = _as_operation_error(error)
+            if not progress.mutated:
+                raise MaintenanceStopUndone(
+                    failure.code,
+                    f"{_sentences([failure.message])} Nothing was stopped.",
+                    failure.remediation,
+                ) from None
             problems, _ = self._roll_back(
                 operation_id, progress, "Restoring the deployments after a failed stop."
             )
@@ -318,6 +324,7 @@ class OperationOrchestrator:
                 ),
                 remediation="Inspect the runtime recipe and node logs. The node "
                 "update may have changed the runtime.",
+                again=True,
             )
             evidence = self._verifier.prove_ready(operation_id, placements)
             for spec in specs:
@@ -791,13 +798,16 @@ class OperationOrchestrator:
             for rank in unstopped:
                 # A start refuses a container that still exists. Readiness, not
                 # this answer, decides whether the restart worked.
-                self._stop_gracefully(spec, rank.assignment.node_id)
-            self._verifier.wait_idle(operation_id, spec)
+                node_id = rank.assignment.node_id
+                self._stop_gracefully(spec, node_id)
+                # A rank that may still run must keep the ranks it needs.
+                self._verifier.wait_idle(operation_id, spec, [node_id])
+            self._verifier.wait_idle(operation_id, spec, spec.node_ids)
             for assignment in sorted(
                 spec.assignments, key=lambda item: (not item.is_worker, item.node_id)
             ):
                 _require_ok(
-                    self.transport.start(assignment.node_id, spec, assignment),
+                    self._start(operation_id, _Rank(spec, assignment), again=True),
                     "Prior placement restoration failed. Inspect the node before "
                     "another mutation.",
                 )
@@ -988,8 +998,12 @@ class OperationOrchestrator:
         worker_event: _Event,
         serving_event: _Event,
         remediation: str,
+        again: bool = False,
     ) -> None:
-        """Start the workers, then the serving ranks; add each one to ``started``."""
+        """Start the workers, then the serving ranks; add each one to ``started``.
+
+        ``again`` says that they served before; see ``_start``.
+        """
         workers = [rank for rank in ranks if rank.assignment.is_worker]
         serving = [rank for rank in ranks if not rank.assignment.is_worker]
         for phase, (code, message), batch in (
@@ -1003,12 +1017,28 @@ class OperationOrchestrator:
                 # Recorded before the call: a remote start can succeed and then
                 # lose its SSH response.
                 started.append(rank)
-                spec, assignment = rank
-                _require_ok(
-                    self.transport.start(assignment.node_id, spec, assignment),
-                    remediation,
-                )
+                _require_ok(self._start(operation_id, rank, again=again), remediation)
                 self.heartbeat(operation_id)
+
+    def _start(
+        self, operation_id: str, rank: _Rank, *, again: bool = False
+    ) -> CommandResult:
+        """Start a rank. If the answer is lost, wait for the start to take effect.
+
+        A rank that served before (``again``) then counts as started if it runs,
+        and is started once more if not. Readiness decides later.
+        """
+        spec, assignment = rank
+        result = self.transport.start(assignment.node_id, spec, assignment)
+        if not result.answer_lost:
+            return result
+        runs = self._verifier.rank_appears(operation_id, spec, assignment.node_id)
+        if not again:
+            return result
+        if runs:
+            return CommandResult(True, "the rank runs although the answer was lost")
+        self._verifier.wait_startable(operation_id, spec)
+        return self._start(operation_id, rank)
 
     def _drain_ranks(self, ranks: Iterable[_Rank], remediation: str) -> None:
         for spec, assignment in ranks:

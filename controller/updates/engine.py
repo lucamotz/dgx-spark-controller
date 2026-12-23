@@ -12,8 +12,8 @@ restore the deployments through the normal readiness and canary checks.
 A node whose install fails or cannot start, or that refuses its reboot, is
 not rebooted; the others still are, the deployments are still restored, and
 the operation ends ``needs-attention``. If the stop fails, nothing is installed
-and the deployments are restored at once. Only the restore's preflight is
-retried.
+and the deployments are restored at once. Only the restore repeats a step: its
+preflight, and a start whose answer was lost.
 """
 
 from __future__ import annotations
