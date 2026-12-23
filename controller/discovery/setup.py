@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
 
-from controller.config import parse_nodes_document
+from controller.config import ConfigError, nodes_file_exists, parse_nodes_document
 from controller.discovery import hostkeys, network, scanner, sshkeys
 from controller.discovery.identify import (
     NetworkInterface,
@@ -165,13 +165,17 @@ class SetupService:
     def overview(self) -> dict[str, Any]:
         """Local facts the wizard needs before the first scan."""
         networks = self.backend.local_networks()
+        try:
+            may_exist = nodes_file_exists(self.paths.nodes_file)
+        except ConfigError:
+            may_exist = True
         return {
             "networks": [item.to_dict() for item in networks],
             "default_targets": [
                 str(target) for target in network.default_scan_targets(networks)
             ],
             "ssh_keys": self.ssh_keys(),
-            "nodes_file_exists": self.paths.nodes_file.exists(),
+            "nodes_file_exists": may_exist,
             "default_ssh_user": local_user_name(),
         }
 
@@ -390,8 +394,25 @@ class SetupService:
         self._on_nodes_saved()
         return {"nodes": merged, "path": str(self.paths.nodes_file)}
 
+    def _read_nodes_file(self) -> bytes | None:
+        """The existing ``nodes.json``, or None.
+
+        One that cannot be read may be a good configuration, so it is never replaced.
+        """
+        try:
+            return self.paths.nodes_file.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            raise DiscoveryError(
+                "nodes_file_unreadable",
+                "The existing nodes.json or its folder cannot be read.",
+                "Give your user account access to both, then save again.",
+            ) from error
+
     def _saved_nodes(self) -> list[dict[str, Any]]:
-        if not self.paths.nodes_file.exists():
+        raw = self._read_nodes_file()
+        if raw is None:
             return []
         unreadable = DiscoveryError(
             "nodes_file_unreadable",
@@ -399,10 +420,9 @@ class SetupService:
             "Save with 'replace' to start a fresh configuration.",
         )
         try:
-            raw = self.paths.nodes_file.read_text(encoding="utf-8-sig")
-            document = json.loads(raw)
+            document = json.loads(raw.decode("utf-8-sig"))
             nodes = document.get("nodes", [])
-        except (OSError, ValueError, AttributeError) as error:
+        except (ValueError, AttributeError) as error:
             raise unreadable from error
         if not isinstance(nodes, list) or not all(
             isinstance(node, dict) for node in nodes
@@ -483,9 +503,10 @@ class SetupService:
 
     def _write_nodes(self, document: Mapping[str, Any]) -> None:
         target = self.paths.nodes_file
-        if target.exists():
+        existing = self._read_nodes_file()
+        if existing is not None:
             backup = target.with_name(f"nodes.json.bak-{int(self._clock())}")
-            backup.write_bytes(target.read_bytes())
+            backup.write_bytes(existing)
             os.chmod(backup, 0o600)
         write_private_json(target, document)
 

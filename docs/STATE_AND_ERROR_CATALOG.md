@@ -243,7 +243,7 @@ range). In the UI, a request that gets no answer fails with
 | `node_not_identified` | save attempted for a node not identified in the last 30 minutes |
 | `too_many_cluster_addresses` | link check refused: the other nodes report more than 256 cluster addresses |
 | `invalid_node_id`, `invalid_display_name`, `invalid_model_root`, `invalid_cluster_address`, `duplicate_node_id`, `invalid_node_config` | save rejected |
-| `nodes_file_unreadable` | the existing `nodes.json` cannot be merged; save with replace |
+| `nodes_file_unreadable` | the existing `nodes.json` cannot be merged; save with replace. If your user account has no access to it or its folder, it is never replaced; restore the access |
 
 Identification failures are returned in `identity.error_code`, not as HTTP
 errors: `auth_failed`, `host_key_untrusted`, `host_key_changed`,

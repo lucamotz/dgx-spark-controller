@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, NamedTuple
 
 from controller.app import ControllerApplication
-from controller.config import ConfigError, load_nodes, load_profiles
+from controller.config import ConfigError, load_nodes, load_profiles, nodes_file_exists
 from controller.discovery.hostkeys import ssh_known_hosts_options
 from controller.discovery.setup import (
     FakeDiscoveryBackend,
@@ -202,11 +202,11 @@ class ServiceHost:
         self.journal.close()
 
     def _build(self, *, start_reconciliation: bool) -> None:
-        if not self.nodes_path.exists():
-            with self._mutex:
-                self._config_error = None
-            return
         try:
+            if not nodes_file_exists(self.nodes_path):
+                with self._mutex:
+                    self._config_error = None
+                return
             nodes = load_nodes(self.nodes_path)
             profiles = load_profiles(*self.profile_dirs, allow_empty=True)
             transport, node_ops, update_ops = (
