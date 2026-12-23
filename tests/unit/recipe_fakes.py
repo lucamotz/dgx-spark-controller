@@ -265,6 +265,7 @@ class RecipeServiceTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.profiles_dir = self.root / "profiles"
+        self.profiles_dir.mkdir()
         self.reviewed_dir = self.root / "config" / "profiles"
         self.reviewed_dir.mkdir(parents=True)
         self.journal = OperationJournal()

@@ -108,6 +108,17 @@ def prepare_started(
     return None
 
 
+def prepared_profile_ids(journal: OperationJournal, draft_id: str) -> set[str]:
+    """The profile ids of all prepares of a draft, registered or not."""
+    return {
+        started[0]
+        for operation in journal.list_operations()
+        if operation.action is OperationAction.PREPARE
+        and operation.request.get("draft_id") == draft_id
+        and (started := prepare_started(journal, operation.id))
+    }
+
+
 def _unregistered_prepare(
     journal: OperationJournal,
     generated: GeneratedProfileStore,

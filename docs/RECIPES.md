@@ -348,6 +348,12 @@ model name.
   recipe that has generated profiles, or whose earlier prepare left node
   files, with `409 recipe_prepared`, so neither can be orphaned.
 
+Both are refused with `400 invalid_recipe` while the file of one of the
+recipe's own profiles cannot be read, or the folder `<data dir>/profiles/` is
+missing or cannot be listed: the delete would leave the profile and its recipe
+directories behind. Repair or remove the file, or restore the folder, then
+delete again.
+
 The request is refused with `409 profile_in_use` while any deployment of one
 of the recipe's profiles is not `stopped`, or while a load, unload or
 recovery for one of them is queued or running. Unload first. The operation

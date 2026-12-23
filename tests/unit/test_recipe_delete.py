@@ -8,7 +8,9 @@ from __future__ import annotations
 import json
 import os
 import unittest
+from collections.abc import Callable
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 from typing import Any
 from unittest.mock import patch
@@ -242,6 +244,54 @@ class RecipeDeleteTests(RecipeServiceTestCase):
                 self.addCleanup(folder.chmod, 0o700)
                 self._assert_removal_refused(draft_id, unreadable)
                 folder.chmod(0o700)
+
+    def test_a_recipe_stays_while_one_of_its_profiles_cannot_be_read(self) -> None:
+        def move_folder() -> Callable[[], object]:
+            moved = self.profiles_dir.rename(self.root / "elsewhere")
+            return lambda: moved.rename(self.profiles_dir)
+
+        def damage_file(profile_id: str) -> Callable[[], object]:
+            path = self.profiles_dir / f"{profile_id}.json"
+            text = path.read_text()
+            path.write_text("{")
+            return lambda: path.write_text(text)
+
+        draft_id, first = self._prepared()
+        operation = self.service.submit_prepare(draft_id, idempotency_key="again")
+        self.assertEqual(OperationState.SUCCEEDED, self._wait(operation.id))
+        second = self.service.get_draft(draft_id)["profile_id"]
+        for name, damage in (
+            ("profiles", move_folder),
+            (f"{first}.json", partial(damage_file, first)),
+            (f"{second}.json", partial(damage_file, second)),
+        ):
+            repair = damage()
+            with self.subTest(name, request="delete operation"):
+                with recipe_error(self, "invalid_recipe") as refused:
+                    self.service.submit_delete(draft_id, {}, idempotency_key="delete")
+                self.assertIn(f"{name} cannot be read", refused.exception.message)
+            with (
+                self.subTest(name, request="local delete"),
+                recipe_error(self, "invalid_recipe"),
+            ):
+                self.service.delete_draft(draft_id)
+            repair()
+        self._delete(draft_id, OperationState.SUCCEEDED)
+        self.assertEqual({}, self.ops.files)
+        self.assertEqual([], list(self.profiles_dir.iterdir()))
+
+    def test_queued_delete_checks_for_its_own_profiles_when_it_starts(self) -> None:
+        draft_id, _profile_id = self._prepared()
+        service = self._slow_service()
+        _other_id, prepare_id = self._submit_prepare(service, served_alias="qwen-other")
+        self._wait_for_progress(prepare_id)
+        delete = service.submit_delete(draft_id, {}, idempotency_key="queued")
+        self.profiles_dir.rename(self.root / "elsewhere")
+        self.assertTrue(service.cancel_operation(prepare_id))
+        self.assertEqual(OperationState.FAILED, self._wait(delete.id))
+        self.assertEqual("invalid_recipe", self._error_code(delete.id))
+        self.assertEqual(2, len(self.ops.files))
+        self.assertTrue((self.root / "recipes" / f"{draft_id}.json").exists())
 
     def test_files_that_are_no_recipe_or_profile_do_not_block_a_delete(self) -> None:
         for name in (

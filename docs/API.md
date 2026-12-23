@@ -611,7 +611,8 @@ file. A successful prepare removes such stale temporary files.
 `DELETE /api/v1/recipes/{id}` deletes a draft that has no generated profiles
 and changes nothing on the nodes. For a draft with generated profiles, or with
 `node_files_left` (an earlier prepare could not remove its recipe directory),
-it answers `409 recipe_prepared`.
+it answers `409 recipe_prepared`. While one of the draft's own profiles cannot be
+read, this route and the next one answer `400 invalid_recipe`.
 
 `POST /api/v1/recipes/{id}/delete` accepts no body, `{}` or
 `{"remove_artifacts": true}`, needs an `Idempotency-Key`, and returns a

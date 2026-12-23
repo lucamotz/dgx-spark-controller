@@ -277,6 +277,7 @@ class RecipeService:
             _require_idle(
                 draft, f"A recipe cannot be deleted while it is {draft.status}."
             )
+            self._delete.require_own_profiles(draft)
             if self._generated.for_draft(draft):
                 raise RecipeError(
                     "recipe_prepared",
@@ -354,6 +355,7 @@ class RecipeService:
             )
             profiles = self._generated.for_draft(draft)
             self._delete.require_not_in_use(profiles)
+            self._delete.require_own_profiles(draft)
             if remove_artifacts:
                 self._delete.require_readable_files()
             node_ids = set(draft.placement.node_ids)

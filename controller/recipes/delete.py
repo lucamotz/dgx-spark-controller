@@ -50,6 +50,7 @@ from controller.recipes.journaling import (
     finish_unless_terminal,
     note,
     operation_error,
+    prepared_profile_ids,
     unregistered_prepares,
 )
 from controller.recipes.nodeops import RecipeNodeOps
@@ -171,6 +172,7 @@ class DeleteRunner:
             # Checked again under the node leases: a lifecycle operation that
             # was queued after the request was accepted cannot slip through.
             self.require_not_in_use(run.profiles)
+            self.require_own_profiles(run.draft)
             remove_artifacts = record.request.get("remove_artifacts") is True
             if remove_artifacts:
                 self.require_readable_files()
@@ -307,6 +309,27 @@ class DeleteRunner:
                 reason,
                 "Unload the deployment and let its operations finish, then delete "
                 "the recipe.",
+            )
+
+    def require_own_profiles(self, draft: RecipeDraft) -> None:
+        """Refuse while a profile of ``draft`` cannot be read.
+
+        A delete would not see it, and would leave it and its node files behind.
+        """
+        _profiles, unreadable = read_profiles(self.generated.directory)
+        if not unreadable:
+            return
+        own = {self.generated.directory}
+        for profile_id in prepared_profile_ids(self.journal, draft.draft_id):
+            own.add(self.generated.path(profile_id))
+        names = [_short_name(path) for path in unreadable if path in own]
+        if names:
+            raise RecipeError(
+                "invalid_recipe",
+                f"{', '.join(names)} cannot be read, so this recipe's profiles are "
+                "not known.",
+                "Repair or remove each file and restore each folder that is named "
+                "here, then delete again.",
             )
 
     def require_readable_files(self) -> None:
