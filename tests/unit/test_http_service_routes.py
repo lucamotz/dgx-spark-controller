@@ -32,6 +32,9 @@ from controller.config import load_nodes
 from controller.host import ServiceHost
 from controller.server import create_server
 
+# JSON can escape a lone surrogate, which UTF-8 cannot encode.
+HALF_AN_EMOJI = "Qwen \ud83d"
+
 
 @patch("controller.discovery.sshkeys.find_key_candidates", fake_keys)
 class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
@@ -253,6 +256,40 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         self.assertEqual((404, "recipe_not_found"), (status, error["error"]["code"]))
         status, profiles = self.request("GET", "/api/v1/profiles")
         self.assertEqual((200, []), (status, profiles["items"]))
+
+    def test_text_that_utf8_cannot_encode_is_refused_and_not_saved(self) -> None:
+        self.onboard(self.host.setup)
+        for route in ("recipes", "deployments", "setup/nodes"):
+            with self.subTest(route):
+                status, body = self.request(
+                    "POST",
+                    f"/api/v1/{route}",
+                    {**QWEN_DRAFT, "display_name": HALF_AN_EMOJI},
+                )
+                self.assertEqual((400, "invalid_json"), (status, body["error"]["code"]))
+        self.assertEqual((200, {"items": []}), self.request("GET", "/api/v1/recipes"))
+
+    def test_a_recipe_saved_with_half_an_emoji_can_be_listed_and_deleted(self) -> None:
+        draft_id, prepared = self.prepared_recipe()
+        paths = self.host.paths
+        profile_id = prepared["result"]["profile_id"]
+        for path in (
+            paths.recipe_drafts_dir / f"{draft_id}.json",
+            paths.generated_profiles_dir / f"{profile_id}.json",
+        ):
+            document = json.loads(path.read_text())
+            path.write_text(json.dumps({**document, "display_name": HALF_AN_EMOJI}))
+        self.host.request_reload()
+        for route in ("bootstrap", "profiles", "recipes"):
+            with self.subTest(route):
+                status, body = self.request("GET", f"/api/v1/{route}")
+                self.assertEqual(200, status, body)
+        self.assertEqual(["Qwen ?"], [item["display_name"] for item in body["items"]])
+
+        status, accepted = self.request("POST", f"/api/v1/recipes/{draft_id}/delete")
+        self.assertEqual(202, status, accepted)
+        deleted = self.wait_operation(accepted["operation"]["id"])
+        self.assertEqual("succeeded", deleted["state"], deleted)
 
     def test_delete_is_refused_while_the_profile_is_loaded(self) -> None:
         draft_id, prepared = self.prepared_recipe()
