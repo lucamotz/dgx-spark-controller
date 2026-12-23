@@ -24,98 +24,39 @@ runtime are proven only by a live readiness check and canary.
 
 from __future__ import annotations
 
-import json
-import math
 import re
 import urllib.parse
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any
 
+from controller.catalog import http
+from controller.catalog.http import CatalogError
+from controller.catalog.huggingface.links import HFReference, check_repo_part
 from controller.domain import COMMIT_RE
 
-from . import http
-from .http import CatalogError
-
 HF_API_ROOT = "https://huggingface.co"
-LINK_HOSTS = frozenset({"huggingface.co", "www.huggingface.co", "hf.co"})
-DGX_SPARK_MEMORY_BYTES = 128 * 1024**3
-GPU_MEMORY_UTILIZATION = 0.85
 GIB = 1024**3
-MIN_KV_HEADROOM_FRACTION = 0.05
 LARGE_DOWNLOAD_BYTES = 100 * GIB
 MODEL_API_MAX_BYTES = 8 * 1024 * 1024
 CONFIG_MAX_BYTES = 1024 * 1024
-MAX_LINK_LENGTH = 2048
 MAX_FILE_BYTES = 2**50
 MAX_PARAMETER_COUNT = 10**15
 MAX_CONTEXT_LENGTH = 2**30
 MAX_CONFIG_COUNT = 2**16
-MAX_NODE_COUNT = 64
-SAFETENSORS_HEADER_MAX_BYTES = http.MAX_PREFIX_BYTES - 8
-HEADER_FETCH_WORKERS = 8
-MAX_HEADER_SHARDS = 256
 
-_REPO_PART_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,95}$")
-_REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
-_COMMIT_LINK_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _ARCHITECTURE_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 _DTYPE_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
 _LICENSE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _PYTORCH_BIN_RE = re.compile(r"^pytorch_model(?:-\d{1,5}-of-\d{1,5})?\.bin$")
 _WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".bin", ".pth", ".pt")
-# Routed experts in DeepSeek, Kimi, Qwen MoE, Mixtral, gpt-oss and Llama 4
-# checkpoints; ``shared_experts`` and ``shared_expert`` stay replicated.
-_ROUTED_EXPERT_RE = re.compile(r"\.experts\.")
-_ENGRAM_TABLE_RE = re.compile(r"\.engram\.embed\.")
-_NON_MODEL_SECTIONS = {
-    "datasets": "Dataset links are not models.",
-    "spaces": "Space links are not models.",
-    "collections": "Collection links are not models. Paste one model's link.",
-}
-_RESERVED_FIRST_SEGMENTS = frozenset(
-    {
-        "api",
-        "blog",
-        "chat",
-        "docs",
-        "enterprise",
-        "join",
-        "learn",
-        "login",
-        "models",
-        "new",
-        "notifications",
-        "oauth",
-        "organizations",
-        "papers",
-        "posts",
-        "pricing",
-        "search",
-        "settings",
-        "tasks",
-    }
-)
-_LINK_REMEDIATION = (
-    "Paste a model page link such as huggingface.co/Qwen/Qwen3-8B, "
-    "an 'org/name' id, or 'org/name@revision'."
-)
 _ACCESS_REMEDIATION = (
     "Accept the model's terms on huggingface.co with the account that owns "
     "the token, set HF_TOKEN for the controller so it can read config.json, "
     "and run `hf auth login` on every Spark node so the weights can be "
     "downloaded there."
 )
-
-
-@dataclass(frozen=True)
-class HFReference:
-    """A validated model repository id and optional requested revision."""
-
-    repo_id: str
-    revision: str | None
 
 
 @dataclass(frozen=True)
@@ -208,213 +149,7 @@ class HFModelInfo:
         }
 
 
-@dataclass(frozen=True)
-class FitEstimate:
-    """Advisory per-node memory fit for one placement and node count.
-
-    ``weights_per_node_bytes`` and ``headroom_per_node_bytes`` are ``None``
-    when a size the placement needs is unknown.
-    """
-
-    node_count: int
-    weights_per_node_bytes: int | None
-    usable_per_node_bytes: int
-    headroom_per_node_bytes: int | None
-    fits: bool
-    message: str
-    required_headroom_bytes: int = 0
-    placement: str = "tensor"
-    engram_on_disk: bool = False
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable representation."""
-        return {
-            "node_count": self.node_count,
-            "weights_per_node_bytes": self.weights_per_node_bytes,
-            "usable_per_node_bytes": self.usable_per_node_bytes,
-            "headroom_per_node_bytes": self.headroom_per_node_bytes,
-            "required_headroom_bytes": self.required_headroom_bytes,
-            "fits": self.fits,
-            "message": self.message,
-            "placement": self.placement,
-            "engram_on_disk": self.engram_on_disk,
-        }
-
-
-# Links ---------------------------------------------------------------------
-
-
-def _invalid_link(message: str) -> CatalogError:
-    return CatalogError("invalid_model_link", message, _LINK_REMEDIATION)
-
-
-def _validate_repo_part(part: str, label: str) -> str:
-    if (
-        not _REPO_PART_RE.fullmatch(part)
-        or ".." in part
-        or "--" in part
-        or part.endswith((".", "-"))
-        or part.lower().endswith(".git")
-    ):
-        raise _invalid_link(
-            f"The {label} must be 1-96 letters, digits, '.', '_' or '-', start "
-            "with a letter or digit, contain no '..' or '--', and not end with "
-            "'.', '-' or '.git'."
-        )
-    return part
-
-
-def _validate_revision(revision: str) -> str:
-    if (
-        not _REVISION_RE.fullmatch(revision)
-        or ".." in revision
-        or "//" in revision
-        or revision.endswith("/")
-    ):
-        raise _invalid_link(
-            "The revision must be a branch, tag or commit of 1-128 letters, "
-            "digits, '.', '_', '-' or '/' and must not contain '..'."
-        )
-    return revision
-
-
-def _check_first_segment(segment: str) -> None:
-    lowered = segment.lower()
-    if lowered in _NON_MODEL_SECTIONS:
-        raise _invalid_link(_NON_MODEL_SECTIONS[lowered])
-    if lowered in _RESERVED_FIRST_SEGMENTS:
-        raise _invalid_link("The link is not a model page.")
-
-
-def _reference(org: str, name: str, revision: str | None) -> HFReference:
-    _check_first_segment(org)
-    _validate_repo_part(org, "organization")
-    _validate_repo_part(name, "model name")
-    if revision is not None:
-        _validate_revision(revision)
-    return HFReference(repo_id=f"{org}/{name}", revision=revision)
-
-
-def _url_segments(value: str) -> list[str]:
-    parts = urllib.parse.urlsplit(value)
-    if parts.scheme.lower() not in ("http", "https"):
-        raise _invalid_link("Only https links to huggingface.co models are accepted.")
-    if "@" in parts.netloc:
-        raise _invalid_link("Model links must not contain credentials.")
-    if ":" in parts.netloc:
-        raise _invalid_link("Model links must not contain a port.")
-    if parts.netloc.lower() not in LINK_HOSTS:
-        raise _invalid_link("Only huggingface.co and hf.co model links are accepted.")
-    path = parts.path
-    if not path.startswith("/") or path == "/":
-        raise _invalid_link("The link does not name a model.")
-    segments = path[1:].split("/")
-    if segments[-1] == "":
-        segments.pop()
-    if any(segment == "" for segment in segments):
-        raise _invalid_link("The link contains an empty path segment.")
-    try:
-        decoded = [
-            urllib.parse.unquote(segment, encoding="utf-8", errors="strict")
-            for segment in segments
-        ]
-    except UnicodeDecodeError:
-        raise _invalid_link("The link has an invalid percent-encoding.") from None
-    if any(segment in ("", ".", "..") for segment in decoded):
-        raise _invalid_link("The link must not contain '.' or '..' segments.")
-    return decoded
-
-
-def _parse_url(value: str) -> HFReference:
-    decoded = _url_segments(value)
-    _check_first_segment(decoded[0])
-    if len(decoded) < 2:
-        raise _invalid_link(
-            "The link must include the organization, e.g. huggingface.co/org/name."
-        )
-    org, name, rest = decoded[0], decoded[1], decoded[2:]
-    revision: str | None = None
-    if rest:
-        section = rest[0]
-        if section in ("tree", "blob", "resolve"):
-            if len(rest) < 2:
-                raise _invalid_link(f"The {section} link does not name a revision.")
-            revision = rest[1]
-        elif section == "commit":
-            if len(rest) != 2 or not _COMMIT_LINK_RE.fullmatch(rest[1]):
-                raise _invalid_link(
-                    "A commit link must end with a 7-40 character hex commit id."
-                )
-            revision = rest[1].lower()
-        else:
-            raise _invalid_link(
-                "Only model page, tree, blob, resolve and commit links are supported."
-            )
-    return _reference(org, name, revision)
-
-
-def _parse_plain(value: str) -> HFReference:
-    repo, separator, revision = value.partition("@")
-    if separator and not revision:
-        raise _invalid_link("The revision after '@' is empty.")
-    segments = repo.split("/")
-    _check_first_segment(segments[0])
-    if len(segments) == 1:
-        raise _invalid_link("The model id must include the organization: org/name.")
-    if len(segments) != 2:
-        raise _invalid_link("A model id has exactly one '/', for example org/name.")
-    return _reference(segments[0], segments[1], revision if separator else None)
-
-
-def parse_hf_link(text: str) -> HFReference:
-    """Parse a pasted Hugging Face model link or ``org/name[@revision]`` id.
-
-    Accepted forms: ``https://huggingface.co/org/name`` and its ``http``,
-    ``www.``, ``hf.co`` and scheme-less equivalents (a trailing slash, query
-    and fragment are ignored), optionally followed by ``/tree/<rev>[/...]``,
-    ``/blob/<rev>/<file>``, ``/resolve/<rev>/<file>`` or ``/commit/<sha>``;
-    plain ``org/name``; and ``org/name@rev``. Path segments are
-    percent-decoded exactly once, so ``refs%2Fpr%2F1`` becomes ``refs/pr/1``.
-
-    Args:
-        text: Untrusted operator input.
-
-    Returns:
-        The validated reference; ``revision`` is ``None`` when not given.
-
-    Raises:
-        CatalogError: ``invalid_model_link`` for datasets, spaces,
-            collections, other hosts, credentials, ports, ``..``, ``--``, a
-            ``.git`` suffix, ids without an organization, or characters
-            outside the Hub's repository and revision syntax.
-
-    """
-    if not isinstance(text, str):
-        raise _invalid_link("The model link must be text.")
-    value = text.strip()
-    if not value:
-        raise _invalid_link("The model link is empty.")
-    if len(value) > MAX_LINK_LENGTH:
-        raise _invalid_link("The model link is too long.")
-    if (
-        any(ord(char) <= 0x20 or 0x7F <= ord(char) <= 0x9F for char in value)
-        or "\\" in value
-    ):
-        raise _invalid_link(
-            "The model link must not contain spaces, control characters or backslashes."
-        )
-    schemeless_prefixes = tuple(f"{host}/" for host in LINK_HOSTS)
-    if "://" not in value and value.lower().startswith(schemeless_prefixes):
-        value = "https://" + value
-    if "://" in value:
-        return _parse_url(value)
-    return _parse_plain(value)
-
-
-# Hub metadata --------------------------------------------------------------
-
-
-def _shape_error(detail: str) -> CatalogError:
+def shape_error(detail: str) -> CatalogError:
     return CatalogError(
         "upstream_unavailable",
         f"Hugging Face returned unusable model metadata: {detail}.",
@@ -461,7 +196,7 @@ def _bool_field(data: Mapping[str, Any], key: str) -> bool:
         return True
     if key == "gated" and isinstance(value, str) and value.strip():
         return True  # The Hub reports gated repositories as "auto" or "manual".
-    raise _shape_error(f"{key!r} has an unexpected type")
+    raise shape_error(f"{key!r} has an unexpected type")
 
 
 def _safe_file_name(name: Any) -> bool:
@@ -477,22 +212,22 @@ def _safe_file_name(name: Any) -> bool:
 def _siblings(data: Mapping[str, Any]) -> list[WeightFile]:
     raw = data.get("siblings")
     if not isinstance(raw, list):
-        raise _shape_error("the file listing is missing")
+        raise shape_error("the file listing is missing")
     files: list[WeightFile] = []
     for item in raw:
         if not isinstance(item, dict):
-            raise _shape_error("a file entry is not an object")
+            raise shape_error("a file entry is not an object")
         name = item.get("rfilename")
         size = item.get("size")
         if not isinstance(name, str) or not _safe_file_name(name):
-            raise _shape_error("a file entry has an unsafe or missing name")
+            raise shape_error("a file entry has an unsafe or missing name")
         if not http.is_int(size) or not 0 <= size <= MAX_FILE_BYTES:
-            raise _shape_error("a file entry has a missing or implausible size")
+            raise shape_error("a file entry has a missing or implausible size")
         files.append(WeightFile(name=name, size_bytes=size))
     return files
 
 
-def _gib(value: int) -> str:
+def format_gib(value: int) -> str:
     return f"{value / GIB:.1f} GiB"
 
 
@@ -759,13 +494,13 @@ def _first_token(
     return None
 
 
-def _auth_headers(token: str | None) -> dict[str, str] | None:
+def auth_headers(token: str | None) -> dict[str, str] | None:
     if token is None:
         return None
     return http.bearer_header(token, service="Hugging Face", env_name="HF_TOKEN")
 
 
-def _resolve_url(repo_id: str, sha: str, name: str) -> str:
+def file_url(repo_id: str, sha: str, name: str) -> str:
     repo = urllib.parse.quote(repo_id, safe="/")
     return f"{HF_API_ROOT}/{repo}/resolve/{sha}/{urllib.parse.quote(name)}"
 
@@ -785,13 +520,13 @@ def _canonical_repo_id(
 ) -> str:
     raw = data.get("id", data.get("modelId"))
     if not isinstance(raw, str) or raw.count("/") != 1:
-        raise _shape_error("the repository id is missing")
+        raise shape_error("the repository id is missing")
     org, name = raw.split("/")
     try:
-        _validate_repo_part(org, "organization")
-        _validate_repo_part(name, "model name")
+        check_repo_part(org, "organization")
+        check_repo_part(name, "model name")
     except CatalogError:
-        raise _shape_error("the repository id is not a valid model id") from None
+        raise shape_error("the repository id is not a valid model id") from None
     if raw.lower() != ref.repo_id.lower():
         warnings.append(
             f"Hugging Face redirected {ref.repo_id} to {raw}; the canonical id is used."
@@ -831,73 +566,13 @@ def _fetch_config(
             )
             return {}
         if exc.code == "not_found":
-            raise _shape_error(
+            raise shape_error(
                 "config.json is listed but missing at the resolved commit"
             ) from None
         raise
     if not isinstance(raw_config, dict):
-        raise _shape_error("config.json is not an object")
+        raise shape_error("config.json is not an object")
     return raw_config
-
-
-def _header_split(header: bytes, data_bytes: int) -> tuple[int, int]:
-    """Routed-expert and Engram-table bytes listed in one safetensors header.
-
-    Args:
-        header: The untrusted JSON header.
-        data_bytes: Size of the shard's data section, which every tensor's
-            ``data_offsets`` must lie within.
-
-    Returns:
-        The routed-expert and Engram embedding tensor bytes.
-
-    Raises:
-        CatalogError: ``upstream_unavailable`` for a header that is not a JSON
-            object, a tensor without two integer offsets inside the data
-            section, or tensors that add up to more than it holds.
-
-    """
-    try:
-        tensors = json.loads(header)
-    except (ValueError, RecursionError):
-        raise _shape_error("a safetensors header is not JSON") from None
-    if not isinstance(tensors, dict):
-        raise _shape_error("a safetensors header is not an object")
-    routed = engram = total = 0
-    for name, entry in tensors.items():
-        if name == "__metadata__":
-            continue
-        offsets = entry.get("data_offsets") if isinstance(entry, dict) else None
-        if not (
-            isinstance(offsets, list)
-            and len(offsets) == 2
-            and all(http.is_int(offset) for offset in offsets)
-            and 0 <= offsets[0] <= offsets[1] <= data_bytes
-        ):
-            raise _shape_error("a safetensors header has invalid tensor offsets")
-        size = offsets[1] - offsets[0]
-        total += size
-        if _ENGRAM_TABLE_RE.search(name):
-            engram += size
-        elif _ROUTED_EXPERT_RE.search(name):
-            routed += size
-    if total > data_bytes:
-        raise _shape_error("a safetensors header lists more bytes than its shard")
-    return routed, engram
-
-
-def _shard_split(
-    get_prefix: Callable[..., bytes],
-    url: str,
-    size_bytes: int,
-    headers: dict[str, str] | None,
-) -> tuple[int, int]:
-    """Read one shard's header length, then its header, and split its bytes."""
-    length = int.from_bytes(get_prefix(url, 8, headers=headers), "little")
-    if not 2 <= length <= min(SAFETENSORS_HEADER_MAX_BYTES, size_bytes - 8):
-        raise _shape_error("a safetensors header length is implausible")
-    header = get_prefix(url, 8 + length, headers=headers)[8:]
-    return _header_split(header, size_bytes - 8 - length)
 
 
 def fetch_model_info(
@@ -931,7 +606,7 @@ def fetch_model_info(
             transport error from ``get_json``.
 
     """
-    headers = _auth_headers(token)
+    headers = auth_headers(token)
     try:
         data = get_json(
             _model_api_url(ref), headers=headers, max_bytes=MODEL_API_MAX_BYTES
@@ -939,20 +614,20 @@ def fetch_model_info(
     except CatalogError as exc:
         raise _model_api_error(exc, ref, token is not None) from None
     if not isinstance(data, dict):
-        raise _shape_error("the response is not an object")
+        raise shape_error("the response is not an object")
 
     warnings: list[str] = []
     malformed: list[str] = []
     repo_id = _canonical_repo_id(data, ref, warnings)
     sha = data.get("sha")
     if not isinstance(sha, str) or not COMMIT_RE.fullmatch(sha):
-        raise _shape_error("the resolved commit is not a 40-hex lowercase sha")
+        raise shape_error("the resolved commit is not a 40-hex lowercase sha")
     requested = ref.revision if ref.revision is not None else "main"
     pinned_request = ref.revision is not None and COMMIT_RE.fullmatch(
         ref.revision.lower()
     )
     if pinned_request and sha != requested.lower():
-        raise _shape_error("the resolved commit does not match the requested one")
+        raise shape_error("the resolved commit does not match the requested one")
     gated = _bool_field(data, "gated")
     private = _bool_field(data, "private")
     if data.get("disabled") is True:
@@ -968,11 +643,11 @@ def fetch_model_info(
     if api_config is None:
         api_config = {}
     elif not isinstance(api_config, dict):
-        raise _shape_error("the embedded config is not an object")
+        raise shape_error("the embedded config is not an object")
 
     config: dict[str, Any] = {}
     if any(item.name == "config.json" for item in files):
-        config_url = _resolve_url(repo_id, sha, "config.json")
+        config_url = file_url(repo_id, sha, "config.json")
         config = _fetch_config(get_json, config_url, headers, gated, warnings)
     elif weight_format != "gguf":
         warnings.append(
@@ -1001,7 +676,7 @@ def fetch_model_info(
         )
     if total_bytes >= LARGE_DOWNLOAD_BYTES:
         warnings.append(
-            f"Large download: {_gib(total_bytes)} in total; every node that "
+            f"Large download: {format_gib(total_bytes)} in total; every node that "
             "serves the model needs a local copy."
         )
     license_name = _license(data.get("cardData"), malformed)
@@ -1065,174 +740,6 @@ def fetch_model_info(
         kv_heads=kv_heads,
         engram_layers=engram_layers,
     )
-
-
-def fetch_tensor_split(
-    info: HFModelInfo,
-    *,
-    token: str | None = None,
-    get_prefix: Callable[..., bytes] = http.get_hf_file_prefix,
-) -> HFModelInfo:
-    """Add the routed-expert and Engram table bytes from the shard headers.
-
-    For a safetensors model whose config names routed experts or Engram
-    layers, reads the header of each shard from ``/{repo}/resolve/{sha}/{file}``
-    at the pinned commit, ``HEADER_FETCH_WORKERS`` at a time. Any other model
-    is returned unchanged without a request.
-
-    Args:
-        info: Metadata from ``fetch_model_info``.
-        token: Optional Hugging Face token, sent only as ``Authorization``.
-        get_prefix: File prefix fetcher with the ``http.get_hf_file_prefix``
-            signature.
-
-    Returns:
-        ``info`` with ``routed_expert_bytes`` and ``engram_table_bytes`` set.
-
-    Raises:
-        CatalogError: ``invalid_token``, any transport error from
-            ``get_prefix``, or ``upstream_unavailable`` for more than
-            ``MAX_HEADER_SHARDS`` shards, a malformed header, or headers
-            without the routed-expert or Engram table tensors the config
-            reports.
-
-    """
-    if info.weight_format != "safetensors" or not (
-        info.routed_experts or info.engram_layers
-    ):
-        return info
-    if len(info.weight_files) > MAX_HEADER_SHARDS:
-        raise _shape_error(f"more than {MAX_HEADER_SHARDS} safetensors shards")
-    headers = _auth_headers(token)
-
-    def split(item: WeightFile) -> tuple[int, int]:
-        url = _resolve_url(info.repo_id, info.revision, item.name)
-        return _shard_split(get_prefix, url, item.size_bytes, headers)
-
-    pool = ThreadPoolExecutor(
-        max_workers=HEADER_FETCH_WORKERS, thread_name_prefix="dgx-catalog-headers"
-    )
-    try:
-        splits = list(pool.map(split, info.weight_files))
-    finally:
-        pool.shutdown(cancel_futures=True)
-    routed = sum(item[0] for item in splits)
-    engram = sum(item[1] for item in splits)
-    # Tensors whose names the patterns miss would count as replicated weights.
-    if (info.routed_experts and not routed) or (info.engram_layers and not engram):
-        raise _shape_error(
-            "the safetensors headers name no routed-expert or Engram table tensors"
-        )
-    return replace(info, routed_expert_bytes=routed, engram_table_bytes=engram)
-
-
-# Fit estimate --------------------------------------------------------------
-
-
-def estimate_fit(
-    info: HFModelInfo,
-    node_count: int,
-    placement: str = "tensor",
-    engram_on_disk: bool = False,
-) -> FitEstimate:
-    """Estimate whether the weights fit on ``node_count`` DGX Sparks.
-
-    ``usable = DGX_SPARK_MEMORY_BYTES * GPU_MEMORY_UTILIZATION`` (the vLLM
-    ``--gpu-memory-utilization`` the estimate assumes). The resident weights
-    are ``weight_bytes``, less ``engram_table_bytes`` when the Engram tables
-    stay on disk. The tensor placement splits them evenly,
-    ``ceil(resident / node_count)`` per node. The expert placement, one rank
-    per node, splits only the routed experts and replicates the rest:
-    ``resident - routed_expert_bytes + ceil(routed_expert_bytes / node_count)``.
-    The model fits when the remaining headroom is at least 5% of usable for KV
-    cache and activations. An estimate that needs an unknown size never fits.
-
-    Args:
-        info: Metadata from ``fetch_model_info``.
-        node_count: Node count, 1 to ``MAX_NODE_COUNT``.
-        placement: ``"tensor"`` or ``"expert"``.
-        engram_on_disk: Whether the Engram tables stay on each node's disk.
-
-    Returns:
-        The estimate with a one-sentence explanation.
-
-    Raises:
-        CatalogError: ``invalid_fit_parameters`` for an out-of-range node count
-            or another placement.
-
-    """
-    if (
-        not http.is_int(node_count)
-        or not 1 <= node_count <= MAX_NODE_COUNT
-        or placement not in ("tensor", "expert")
-    ):
-        raise CatalogError(
-            "invalid_fit_parameters",
-            f"Node count must be an integer from 1 to {MAX_NODE_COUNT} and the "
-            "placement 'tensor' or 'expert'.",
-        )
-    usable = int(DGX_SPARK_MEMORY_BYTES * GPU_MEMORY_UTILIZATION)
-    required = math.ceil(usable * MIN_KV_HEADROOM_FRACTION)
-    nodes = "1 node" if node_count == 1 else f"{node_count} nodes"
-    variant = ", Engram tables on disk" if engram_on_disk else ""
-    layout = f"{nodes} ({placement} parallelism{variant})"
-    weight_bytes = info.weight_bytes
-    routed = info.routed_expert_bytes if placement == "expert" else 0
-    engram = info.engram_table_bytes if engram_on_disk else 0
-    per_node: int | None = None
-    if not http.is_int(weight_bytes) or weight_bytes <= 0:
-        unknown = "Weight size is unknown"
-    elif routed is None or engram is None:
-        unknown = "The tensor sizes in the safetensors headers are unknown"
-    elif placement == "tensor":
-        per_node = -(-(weight_bytes - engram) // node_count)
-    else:
-        per_node = weight_bytes - engram - routed - (-routed // node_count)
-    if per_node is None:
-        return FitEstimate(
-            node_count=node_count,
-            weights_per_node_bytes=None,
-            usable_per_node_bytes=usable,
-            headroom_per_node_bytes=None,
-            fits=False,
-            message=f"{unknown}, so memory fit on {layout} cannot be estimated.",
-            required_headroom_bytes=required,
-            placement=placement,
-            engram_on_disk=engram_on_disk,
-        )
-    headroom = usable - per_node
-    fits = headroom >= required
-    budget = f"{_gib(usable)} usable at {GPU_MEMORY_UTILIZATION:.0%} utilization"
-    if fits:
-        message = (
-            f"Fits on {layout}: {_gib(per_node)} of weights per node leaves "
-            f"{_gib(headroom)} of the {budget} for KV cache and activations."
-        )
-    elif headroom < 0:
-        message = (
-            f"Does not fit on {layout}: {_gib(per_node)} of weights per node "
-            f"exceeds the {budget}."
-        )
-    else:
-        message = (
-            f"Does not fit on {layout}: {_gib(per_node)} of weights per node "
-            f"leaves only {_gib(headroom)} of the {budget}, below the "
-            f"{_gib(required)} needed for KV cache and activations."
-        )
-    return FitEstimate(
-        node_count=node_count,
-        weights_per_node_bytes=per_node,
-        usable_per_node_bytes=usable,
-        headroom_per_node_bytes=headroom,
-        fits=fits,
-        message=message,
-        required_headroom_bytes=required,
-        placement=placement,
-        engram_on_disk=engram_on_disk,
-    )
-
-
-# Naming --------------------------------------------------------------------
 
 
 def default_served_alias(info: HFModelInfo) -> str:
