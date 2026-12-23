@@ -127,7 +127,8 @@ class RunCapturedTests(unittest.TestCase):
             kwargs,
             {
                 "capture_output": True,
-                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
                 "timeout": 2,
                 "check": False,
                 "stdin": subprocess.DEVNULL,
@@ -142,7 +143,8 @@ class RunCapturedTests(unittest.TestCase):
             kwargs,
             {
                 "capture_output": True,
-                "text": True,
+                "encoding": "utf-8",
+                "errors": "replace",
                 "timeout": 5,
                 "check": False,
                 "input": "script",
