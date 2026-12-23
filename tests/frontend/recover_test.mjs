@@ -19,6 +19,7 @@ mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 const page = openPage(readFileSync(new URL("../../controller/webui/index.html", import.meta.url), "utf8"));
 const recovery = operationResource({ id: "op-recover", action: "recover", state: "succeeded" });
 const requests = answerWith({
+  "GET /api/health": { status: "ok", loading: false },
   "GET /bootstrap": () => snapshot, "GET /telemetry": { items: [] }, "GET /operations/op-recover": recovery, "POST /recover": { operation: recovery },
 });
 await import("../../controller/webui/app.js");
