@@ -16,7 +16,7 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
-from contextlib import AbstractContextManager
+from contextlib import AbstractContextManager, suppress
 from dataclasses import dataclass, field
 from typing import Any, NamedTuple
 
@@ -39,6 +39,7 @@ from controller.verification import (
     CompletionCanaryFailed,
     PlacementVerifier,
     PreflightFailed,
+    VerificationFailed,
     require_canary_request,
 )
 
@@ -70,6 +71,8 @@ class _Progress:
     replaced: list[DeploymentSpec] = field(default_factory=list)
     # Ranks of the replaced deployments that no answer confirmed as stopped.
     unstopped: list[_Rank] = field(default_factory=list)
+    # The one of them whose stop was tried, so it may still take effect.
+    failed_stop: _Rank | None = None
 
 
 class OperationOrchestrator:
@@ -611,11 +614,13 @@ class OperationOrchestrator:
         # A stop can take effect and then lose its SSH response.
         progress.mutated = True
         for rank in list(progress.unstopped):
+            progress.failed_stop = rank
             _require_ok(
                 self._stop_gracefully(rank.spec, rank.assignment.node_id),
                 "Verify the named unit and stop it safely before starting "
                 "another model.",
             )
+            progress.failed_stop = None
             progress.unstopped.remove(rank)
             self.heartbeat(operation_id)
 
@@ -674,6 +679,7 @@ class OperationOrchestrator:
         """Stop the partial new deployment and restore the replaced ones."""
         problems: list[str] = []
         stopped = not progress.started
+        unrestored = list(progress.replaced)
         try:
             self.journal.advance(
                 operation_id,
@@ -681,20 +687,23 @@ class OperationOrchestrator:
                 code="rollback_started",
                 message="Cleaning up partial deployment and restoring prior placement.",
             )
-            for previous in progress.replaced:
-                self._save_deployment(
-                    operation_id, previous, desired="ready", observed="unknown"
-                )
             self._stop_started_ranks(
                 operation_id, progress.started, problems, label="partial deployment"
             )
             stopped = not problems
+            if progress.failed_stop is not None:
+                self._await_failed_stop(operation_id, progress.failed_stop)
             for previous in progress.replaced:
                 self._restore_previous(operation_id, previous, progress.unstopped)
+                unrestored.remove(previous)
         except Exception as error:
             # Rollback must report any uncertainty, never hide it.
             problems.append(_as_operation_error(error).message)
 
+        for previous in unrestored:
+            self._save_deployment(
+                operation_id, previous, desired="ready", observed="unknown"
+            )
         # A load can restart its own deployment, whose record is settled above.
         if spec.deployment_id not in {item.deployment_id for item in progress.replaced}:
             self._save_deployment(
@@ -728,6 +737,16 @@ class OperationOrchestrator:
                 **evidence,
             },
         )
+
+    def _await_failed_stop(self, operation_id: str, rank: _Rank) -> None:
+        """Give a stop whose answer was lost its own timeout to take effect.
+
+        Until then the rank can look ready and go down a moment later.
+        """
+        with suppress(VerificationFailed):
+            self._verifier.wait_released(
+                operation_id, rank.spec, [rank.assignment.node_id]
+            )
 
     def _restore_previous(
         self, operation_id: str, spec: DeploymentSpec, unstopped: Sequence[_Rank]

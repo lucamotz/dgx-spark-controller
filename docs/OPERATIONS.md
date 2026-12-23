@@ -80,9 +80,10 @@ sequenceDiagram
     placement on all of its nodes, including those outside the new placement,
     only if its readiness can be proven again; otherwise record it `unknown`
     and end in `needs-attention`. A failed stop counts as a change, because it
-    may have taken effect before its answer was lost. The restore leaves a
-    deployment that is still ready alone; otherwise it repeats the stops that
-    were not confirmed before it starts any rank.
+    may take effect although its answer was lost. The restore first waits for
+    that, up to the stop timeout. It then leaves a deployment that is still ready
+    alone; otherwise it repeats the stops that were not confirmed before it
+    starts any rank.
 
 If preflight observation proves the requested placement is already ready, the
 operation commits without any remote mutation.

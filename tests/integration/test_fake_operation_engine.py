@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import itertools
 import sqlite3
 import unittest
 from dataclasses import replace
@@ -18,6 +19,7 @@ from lifecycle_fakes import (
     LifecycleTestCase,
     failing_call,
     fake_nodes,
+    refuse_the_rollback,
     spec,
 )
 
@@ -373,16 +375,9 @@ class UnexpectedErrorTests(LifecycleTestCase):
     def test_partial_deployment_is_unknown_when_its_rollback_cannot_begin(
         self,
     ) -> None:
-        advance = self.journal.advance
-
-        def refuse_the_rollback(operation_id, **options):
-            if options["code"] == "rollback_started":
-                raise sqlite3.OperationalError("database is locked")
-            return advance(operation_id, **options)
-
         self.transport.node("node-a").canary_completion_tokens = 0
         with (
-            patch.object(self.journal, "advance", refuse_the_rollback),
+            refuse_the_rollback(self.journal),
             self.assertLogs("controller.orchestrator", "ERROR"),
         ):
             operation = self.load(spec("new", canary=CANARY))
@@ -552,19 +547,29 @@ class ClusterPlacementTests(LifecycleTestCase):
 
 
 class LostStopAnswer(FakeNodeTransport):
-    """Loses the answer of the first stop, after or before it takes effect."""
+    """Loses the answer of the first stop, which takes effect late or never."""
 
-    def __init__(self, nodes, *, takes_effect: bool) -> None:
+    def __init__(self, nodes, *, effect_after: int | None) -> None:
         super().__init__(nodes)
-        self.takes_effect = takes_effect
+        self.effect_after = effect_after
         self.answer_lost = False
+        self.pending_stop = None
+
+    def observe(self, node_id):
+        if self.pending_stop is not None and self.effect_after is not None:
+            if self.effect_after == 0:
+                super().stop(*self.pending_stop, timeout_seconds=0)
+                self.pending_stop = None
+            else:
+                self.effect_after -= 1
+        return super().observe(node_id)
 
     def stop(self, node_id, deployment_id, **options):
+        self.pending_stop = None
         if self.answer_lost:
             return super().stop(node_id, deployment_id, **options)
         self.answer_lost = True
-        if self.takes_effect:
-            super().stop(node_id, deployment_id, **options)
+        self.pending_stop = (node_id, deployment_id)
         return CommandResult(False, "SSH timed out", "ssh_execution_failed")
 
     def start(self, node_id, spec, assignment):
@@ -657,14 +662,16 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
         self.assertEqual(("stopped", "failed"), self.journaled_states("single"))
 
     def test_lost_stop_answer_restores_the_replaced_deployment(self) -> None:
-        for takes_effect in (True, False):
-            with self.subTest(takes_effect=takes_effect):
+        cluster = replace(self.cluster, stop_timeout_seconds=20)
+        for effect_after in (0, 1, 2, 5, 10, None):
+            with self.subTest(effect_after=effect_after):
                 self.use_transport(
                     LostStopAnswer(
-                        fake_nodes("node-a", "node-b"), takes_effect=takes_effect
-                    )
+                        fake_nodes("node-a", "node-b"), effect_after=effect_after
+                    ),
+                    monotonic=itertools.count().__next__,
                 )
-                self.load_ready(self.cluster)
+                self.load_ready(cluster)
                 before = len(self.transport.calls)
 
                 operation = self.load(self.single)
@@ -673,15 +680,15 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
                 self.assertEqual("ssh_execution_failed", operation.error_code)
                 self.assertEqual("restored", operation.result["rollback"])
                 self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
-                for assignment in self.cluster.assignments:
+                for assignment in cluster.assignments:
                     self.assertTrue(
                         self.transport.observe(assignment.node_id).ready_for_assignment(
-                            assignment, self.cluster
+                            assignment, cluster
                         )
                     )
                 # A deployment the stop did not reach keeps serving.
                 self.assertEqual(
-                    takes_effect,
+                    effect_after is not None,
                     ("start", "node-a", "tp") in self.changes_since(before),
                 )
                 self.unload("tp")
@@ -698,6 +705,19 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
         self.assertEqual("rollback_incomplete", operation.error_code)
         self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
 
+    def test_replaced_deployment_is_unknown_when_its_rollback_cannot_begin(
+        self,
+    ) -> None:
+        with (
+            refuse_the_rollback(self.journal),
+            self.assertLogs("controller.orchestrator", "ERROR"),
+        ):
+            operation = self.load(spec("single", post_stop_free=33))
+
+        self.assertEqual("rollback_incomplete", operation.error_code)
+        self.assertIsNone(self.transport.observe("node-a").deployment_id)
+        self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+
     def test_unreleased_memory_restores_the_replaced_deployment(self) -> None:
         operation = self.load(spec("single", post_stop_free=33))
 
@@ -708,6 +728,20 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
         self.assertEqual("tp", self.transport.observe("node-a").deployment_id)
         self.assertEqual("tp", self.transport.observe("node-b").deployment_id)
         self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+
+    def test_confirmed_stop_is_not_awaited_again(self) -> None:
+        clock = itertools.count()
+        self.use_transport(self.transport, monotonic=clock.__next__)
+        self.load_ready(replace(self.cluster, stop_timeout_seconds=50))
+        # The replaced deployment stops but never proves its memory released.
+        self.transport.node("node-b").baseline_free_memory_bytes = 31
+        started = next(clock)
+
+        operation = self.load(self.single)
+
+        self.assertEqual("memory_release_unverified", operation.error_code)
+        self.assertEqual("restored", operation.result["rollback"])
+        self.assertLess(next(clock) - started, 100)
 
     def test_replaced_deployment_stops_within_its_own_timeout(self) -> None:
         self.load_ready(replace(self.cluster, stop_timeout_seconds=300))

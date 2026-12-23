@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import itertools
+import sqlite3
 import unittest
 from contextlib import AbstractContextManager
 from dataclasses import replace
@@ -98,6 +99,18 @@ class ExitedContainer(FakeNodeTransport):
                 facts={"exited_deployment_id": "exited"},
             )
         return observed
+
+
+def refuse_the_rollback(journal: OperationJournal) -> AbstractContextManager[Any]:
+    """Make the journal write that begins a rollback fail."""
+    advance = journal.advance
+
+    def refuse(operation_id, **options):
+        if options["code"] == "rollback_started":
+            raise sqlite3.OperationalError("database is locked")
+        return advance(operation_id, **options)
+
+    return patch.object(journal, "advance", refuse)
 
 
 def failing_call(
