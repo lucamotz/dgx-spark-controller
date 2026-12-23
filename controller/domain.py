@@ -23,6 +23,7 @@ COMMIT_RE = re.compile(r"[0-9a-f]{40}\Z")
 RELEASE_TAG_RE = re.compile(r"v\d+\.\d+\.\d+(?:\.post\d+)?(?:rc\d+)?\Z")
 # Local image ids also name a Docker tag, which allows 128 characters in all.
 LOCAL_IMAGE_ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}\Z")
+DEFAULT_SSH_PORT = 22
 ENGRAM_DISK_OFFLOAD = "engram-disk-offload"
 LOCAL_IMAGE_FEATURES = frozenset({ENGRAM_DISK_OFFLOAD})
 
@@ -99,6 +100,7 @@ class SSHConfig:
     user: str
     key_path: str
     connect_timeout_s: int = 10
+    port: int = DEFAULT_SSH_PORT
 
     def __post_init__(self) -> None:
         if (
@@ -109,6 +111,8 @@ class SSHConfig:
             raise ValueError("SSH address, user, and key_path are required")
         if self.connect_timeout_s <= 0:
             raise ValueError("SSH connect timeout must be positive")
+        if not 1 <= self.port <= 65535:
+            raise ValueError("SSH port must be between 1 and 65535")
 
 
 @dataclass(frozen=True)

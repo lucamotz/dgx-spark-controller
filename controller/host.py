@@ -278,6 +278,7 @@ def build_live_transport(
                 user=node.ssh.user,
                 key_path=node.ssh.key_path,
                 connect_timeout_seconds=node.ssh.connect_timeout_s,
+                port=node.ssh.port,
             )
             for node in nodes
         },

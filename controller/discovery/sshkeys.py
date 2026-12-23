@@ -26,12 +26,12 @@ from typing import Any
 
 from controller.discovery.commands import Runner, run_captured
 from controller.discovery.hostkeys import (
-    DEFAULT_SSH_PORT,
     decode_public_key_blob,
     validate_host,
     validate_port,
 )
 from controller.discovery.network import DiscoveryError
+from controller.domain import DEFAULT_SSH_PORT
 from controller.paths import xdg_base_dir
 
 NVIDIA_SYNC_KEY_NAME = "nvsync.key"

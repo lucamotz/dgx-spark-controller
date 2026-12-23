@@ -18,6 +18,8 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import IO, cast
 
+from controller.domain import DEFAULT_SSH_PORT
+
 MAX_REMOTE_SCRIPT_BYTES = 64 * 1024
 PIPELINE_POLL_SECONDS = 0.2
 
@@ -47,6 +49,7 @@ class SSHNode:
     user: str
     key_path: str
     connect_timeout_seconds: int = 10
+    port: int = DEFAULT_SSH_PORT
 
     def __post_init__(self) -> None:
         if not self.id or not self.host or not self.user or not self.key_path:
@@ -108,10 +111,13 @@ class SSHExecutor:
         self, node_id: str, remote_command: str = "bash -s"
     ) -> tuple[str, ...]:
         node = self.node(node_id)
+        # The default is not passed: a Port in the operator's ssh_config still counts.
+        port = () if node.port == DEFAULT_SSH_PORT else ("-p", str(node.port))
         return (
             "ssh",
             *batch_options(node.connect_timeout_seconds),
             *self._extra_options,
+            *port,
             "-i",
             node.expanded_key_path,
             node.destination,

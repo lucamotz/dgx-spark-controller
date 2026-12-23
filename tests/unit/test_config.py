@@ -146,6 +146,21 @@ class ConfigContractTests(unittest.TestCase):
 
             self.assert_rejected(load_profiles, root, ErrorCode.DUPLICATE_ID)
 
+    def test_ssh_port_is_optional_and_bounded(self):
+        data = _json(NODES_PATH)
+        ssh = data["nodes"][0]["ssh"]
+        for port in (1, 2222, 65535):
+            ssh["port"] = port
+            self.assertEqual(port, parse_nodes_document(data)[0].ssh.port)
+        for port in (0, 65536, "22", True, None):
+            with self.subTest(port=port):
+                ssh["port"] = port
+                self.assert_rejected(
+                    parse_nodes_document, data, ErrorCode.CONFIG_INVALID_VALUE
+                )
+        del ssh["port"]
+        self.assertEqual(22, parse_nodes_document(data)[0].ssh.port)
+
     def test_optional_defaults_are_applied_in_one_parser_boundary(self):
         data = _json(PROFILE_PATH)
         del data["revision"]

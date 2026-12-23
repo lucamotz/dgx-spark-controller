@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from controller.domain import (
+    DEFAULT_SSH_PORT,
     ID_RE,
     LOCAL_IMAGE_FEATURES,
     LOCAL_IMAGE_ID_RE,
@@ -322,13 +323,14 @@ def _parse_ssh(value: Any, path: str) -> SSHConfig:
         value,
         path,
         required=("address", "user", "key_path"),
-        optional=("connect_timeout_s",),
+        optional=("connect_timeout_s", "port"),
     )
     return SSHConfig(
         address=ssh.string("address"),
         user=ssh.string("user"),
         key_path=ssh.string("key_path"),
         connect_timeout_s=ssh.integer("connect_timeout_s", 10, minimum=1),
+        port=ssh.integer("port", DEFAULT_SSH_PORT, minimum=1, maximum=65535),
     )
 
 

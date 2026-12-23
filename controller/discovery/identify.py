@@ -21,7 +21,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from controller.discovery.commands import Runner, run_captured
-from controller.discovery.hostkeys import DEFAULT_SSH_PORT
+from controller.domain import DEFAULT_SSH_PORT
 from controller.transport.script_output import decode_b64, parse_fields
 from controller.transport.ssh import batch_options
 

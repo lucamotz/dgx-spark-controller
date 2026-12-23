@@ -184,8 +184,10 @@ timeout) and reports each as reachable or unreachable.
 nodes identified in this session can be saved; their SSH user, address,
 cluster addresses, labels and capabilities come from the identification, not
 from the save request. New nodes are merged into an existing file by node ID and management
-address unless you select **Replace**. An existing file is first copied to
-`nodes.json.bak-<epoch>`.
+address unless you select **Replace**. The SSH port does not tell two nodes
+apart: a node saved with another port replaces the one with the same address,
+and one save cannot hold two nodes with the same address. An existing file is
+first copied to `nodes.json.bak-<epoch>`.
 
 Saved nodes get the endpoint port range 8000–8999. The controller reloads as
 soon as no load, unload, recover or reconcile operation is running. Remote

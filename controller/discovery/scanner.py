@@ -25,7 +25,6 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from controller.discovery import mdns
-from controller.discovery.hostkeys import DEFAULT_SSH_PORT
 from controller.discovery.network import (
     MAX_SCAN_HOSTS,
     DiscoveryError,
@@ -38,6 +37,7 @@ from controller.discovery.probes import (
     reverse_dns_lookup,
     tcp_connect,
 )
+from controller.domain import DEFAULT_SSH_PORT
 
 # vLLM's default, the port this controller's recipes use when 8000 is not allowed,
 # and Ollama's default.
