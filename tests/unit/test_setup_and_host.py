@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -329,6 +330,51 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
 
     def _wait(self, predicate, timeout: float = 5.0):
         return wait_until(self, predicate, timeout=timeout)
+
+    @unittest.skipIf(os.geteuid() == 0, "root has access to everything")
+    def test_a_configuration_without_access_is_reported_and_never_replaced(
+        self,
+    ) -> None:
+        self.onboard(self.host.setup)
+        saved = self.paths.nodes_file.read_bytes()
+        for path, reason in (
+            (self.paths.config_dir, "folder cannot be read: Permission denied"),
+            (self.paths.nodes_file, "file cannot be read: [Errno 13]"),
+        ):
+            mode = path.stat().st_mode
+            self.addCleanup(path.chmod, mode)
+            path.chmod(0)
+            with self.subTest(path.name):
+                self.host.request_reload()
+                self.assertIsNone(self.host.app)
+                self.assertIn(reason, self.host.status()["config_error"]["message"])
+                self.assertTrue(self.host.setup.overview()["nodes_file_exists"])
+                for replace in (False, True):
+                    with assert_discovery_error(self, "nodes_file_unreadable") as error:
+                        self.host.setup.save_nodes(
+                            {**SAVE_FAKE_HOSTS, "replace": replace}
+                        )
+                    self.assertIn("access", error.exception.remediation)
+            path.chmod(mode)
+            self.assertEqual(saved, self.paths.nodes_file.read_bytes())
+
+    def test_a_link_to_a_missing_configuration_is_reported_and_kept(self) -> None:
+        self.onboard(self.host.setup)
+        nodes_file = self.paths.nodes_file
+        # Such as a file on a volume that is not mounted at the moment.
+        nodes_file.rename(self.paths.data_dir / "nodes.json")
+        nodes_file.symlink_to(self.paths.data_dir / "volume" / "nodes.json")
+        self.host.request_reload()
+
+        self.assertIsNotNone(self.host.status()["config_error"])
+        self.assertTrue(self.host.setup.overview()["nodes_file_exists"])
+        for replace in (False, True):
+            with (
+                self.subTest(replace=replace),
+                assert_discovery_error(self, "nodes_file_unreadable"),
+            ):
+                self.host.setup.save_nodes({**SAVE_FAKE_HOSTS, "replace": replace})
+            self.assertTrue(nodes_file.is_symlink())
 
     def test_setup_mode_to_loaded_generated_recipe(self) -> None:
         self.assertIsNone(self.host.app)

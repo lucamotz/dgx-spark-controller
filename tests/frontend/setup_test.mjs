@@ -145,6 +145,17 @@ test("each known_hosts comparison has its own note", () => {
   assert.equal(knownHostsNote(undefined), null);
 });
 
+test("a first run needs a controller without nodes and without a nodes.json", async () => {
+  for (const [setup_required, nodes_file_exists, eyebrow] of [
+    [true, false, "First run"],
+    [true, true, "Cluster membership"], // It cannot be read.
+    [false, false, "Cluster membership"], // Started with --nodes and another file.
+  ]) {
+    const { root } = await openSetup({ "GET /setup": { ...overview, setup_required, nodes_file_exists } });
+    assert.equal(root.querySelector(".eyebrow").textContent, eyebrow);
+  }
+});
+
 test("one list item per key: type and full fingerprint, never joined on one line", () => {
   const markup = fingerprintListMarkup([ed25519, ecdsa, rsa]);
   assert.equal(countMatches(markup, /<li class="fingerprint-item">/g), 3);

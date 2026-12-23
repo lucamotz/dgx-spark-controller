@@ -407,8 +407,15 @@ class KnownHostsStore:
         try:
             with self.path.open("r", encoding="utf-8", errors="replace") as handle:
                 data = handle.read(MAX_KNOWN_HOSTS_BYTES + 1)
-        except FileNotFoundError:
-            return []
+        except OSError as error:
+            if isinstance(error, FileNotFoundError) and not self.path.is_symlink():
+                return []
+            raise DiscoveryError(
+                "invalid_known_hosts_path",
+                "The controller known_hosts file or its folder cannot be read.",
+                "Give your user account access to both. If known_hosts is a link, "
+                "make sure that its target is there.",
+            ) from error
         if len(data) > MAX_KNOWN_HOSTS_BYTES:
             raise DiscoveryError(
                 "known_hosts_too_large",

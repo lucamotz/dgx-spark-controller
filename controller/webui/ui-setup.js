@@ -448,7 +448,7 @@ function renderSaveStep() {
 function render() {
   redraw(root, `
     <div class="page-intro">
-      <p class="eyebrow">${wizard.overview.setup_required ? "First run" : "Cluster membership"}</p>
+      <p class="eyebrow">${wizard.overview.setup_required && !wizard.overview.nodes_file_exists ? "First run" : "Cluster membership"}</p>
       <h1>Connect your DGX Spark cluster</h1>
       <p class="lede">Find Sparks on your network, confirm each node's SSH host key, identify it with a read-only probe, and save the cluster. Nothing on a node changes during setup.</p>
     </div>
