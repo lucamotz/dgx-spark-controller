@@ -229,7 +229,7 @@ class LocalService:
 
     @property
     def owns_child(self) -> bool:
-        """False before :meth:`start` and for a service that was already running."""
+        """Whether this object supervises a child it started and has not stopped."""
         return self._process is not None
 
     def log_hint(self) -> str:

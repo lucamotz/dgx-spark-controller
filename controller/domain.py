@@ -431,9 +431,9 @@ class SafetyContract:
 class AutoRecovery:
     """Opt-in recovery of a crashed deployment by the controller's watchdog.
 
-    The watchdog runs baseline recovery and loads the same profile revision, at
-    most ``max_attempts`` times within ``window_s``. The second attempt waits
-    ``backoff_s``, and each further one twice as long as the one before.
+    After a confirmed crash the watchdog runs baseline recovery and loads the same
+    profile revision, at most ``max_attempts`` times within ``window_s``. The second
+    attempt waits ``backoff_s``, and each further one twice as long as the one before.
     """
 
     enabled: bool = False
@@ -456,8 +456,8 @@ class CopyProbe:
     Every ``interval_s`` the watchdog asks the endpoint, at temperature 0, to
     copy ``lines``. A reply that misses a line fails; no reply, or one without
     content, is inconclusive. ``consecutive_failures`` in a row trip a quality
-    report. The lines must be synthetic; the reply is judged, never stored. The
-    token limit is 8192 because the transport cannot read back a longer reply.
+    report. The lines must be synthetic; the reply is judged, never stored.
+    ``max_tokens`` is at most 8192: the transport cannot read back a longer reply.
     """
 
     enabled: bool = False

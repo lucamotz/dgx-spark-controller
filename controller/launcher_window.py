@@ -3,7 +3,7 @@
 
 """The native pywebview window of the desktop launcher.
 
-This is the only module that touches a GUI toolkit.
+This is the only module that uses a GUI toolkit; ``launcher`` only imports pywebview.
 """
 
 from __future__ import annotations

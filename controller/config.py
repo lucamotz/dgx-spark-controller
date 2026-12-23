@@ -241,13 +241,13 @@ class _Fields:
     ) -> int:
         return self.parse(key, _integer, default, minimum=minimum, maximum=maximum)
 
-    def items[T](
+    def array[T](
         self, key: str, parse: Callable[[Any, str], T], default: Any = _REQUIRED
     ) -> tuple[T, ...]:
         return self.parse(key, _items, default, parse=parse)
 
     def strings(self, key: str, default: Any = _REQUIRED) -> tuple[str, ...]:
-        return self.items(key, _string, default)
+        return self.array(key, _string, default)
 
     def enum[E: Enum](
         self, key: str, enum_type: type[E], default: Any = _REQUIRED
@@ -340,7 +340,7 @@ def _parse_node(value: Any, path: str, *, seen: set[str]) -> NodeConfig:
     )
     node_id = node.parse("id", _id)
     _require_unique_id(node_id, node.path("id"), kind="node", seen=seen)
-    model_roots = node.items("model_roots", _absolute_path)
+    model_roots = node.array("model_roots", _absolute_path)
     if not model_roots:
         _invalid(node.path("model_roots"), "at least one model root is required")
     with _domain_errors(path):
@@ -365,7 +365,7 @@ def parse_nodes_document(value: Any) -> tuple[NodeConfig, ...]:
     document = _versioned_document(
         value, "nodes", NODE_SCHEMA_VERSION, required=("nodes",)
     )
-    nodes = document.items("nodes", partial(_parse_node, seen=set()))
+    nodes = document.array("nodes", partial(_parse_node, seen=set()))
     if not nodes:
         _invalid(document.path("nodes"), "at least one node is required")
     return nodes
@@ -410,7 +410,7 @@ def _parse_local_image(value: Any, path: str, *, seen: set[str]) -> LocalImage:
     dockerfile = image.parse("dockerfile", _relative_path)
     if dockerfile not in files:
         _invalid(image.path("dockerfile"), "must be one of the pinned files")
-    features = image.items("features", _local_image_feature, [])
+    features = image.array("features", _local_image_feature, [])
     return LocalImage(
         image_id=image_id,
         display_name=image.string("display_name"),
@@ -433,7 +433,7 @@ def parse_local_images_document(value: Any) -> tuple[LocalImage, ...]:
     document = _versioned_document(
         value, "local_images", LOCAL_IMAGES_SCHEMA_VERSION, required=("images",)
     )
-    return document.items("images", partial(_parse_local_image, seen=set()))
+    return document.array("images", partial(_parse_local_image, seen=set()))
 
 
 def _parse_artifact(value: Any, path: str) -> ModelArtifact:
@@ -455,7 +455,7 @@ def _parse_artifact(value: Any, path: str) -> ModelArtifact:
             "manifest_sha256",
         ),
     )
-    required_files = artifact.items("required_files", _absolute_path)
+    required_files = artifact.array("required_files", _absolute_path)
     with _domain_errors(path):
         return ModelArtifact(
             artifact_id=artifact.parse("artifact_id", _id),
@@ -482,7 +482,7 @@ def _parse_selector(value: Any, path: str) -> NodeSelector:
     return NodeSelector(
         required_labels=frozenset(selector.strings("required_labels", [])),
         required_capabilities=frozenset(selector.strings("required_capabilities", [])),
-        allowed_node_ids=frozenset(selector.items("allowed_node_ids", _id, [])),
+        allowed_node_ids=frozenset(selector.array("allowed_node_ids", _id, [])),
     )
 
 
@@ -840,7 +840,7 @@ def parse_profile_document(value: Any) -> ModelProfile:
         )
 
 
-def _unreadable(path: str | Path, message: str) -> ConfigError:
+def _file_error(path: str | Path, message: str) -> ConfigError:
     return ConfigError(ErrorCode.CONFIG_FILE_NOT_FOUND, str(path), message)
 
 
@@ -848,9 +848,9 @@ def _load_json(path: Path) -> Any:
     try:
         raw = path.read_text(encoding="utf-8")
     except FileNotFoundError:
-        raise _unreadable(path, "configuration file does not exist") from None
+        raise _file_error(path, "configuration file does not exist") from None
     except OSError as exc:
-        raise _unreadable(path, f"configuration file cannot be read: {exc}") from exc
+        raise _file_error(path, f"configuration file cannot be read: {exc}") from exc
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
@@ -895,9 +895,9 @@ def load_profiles(
         try:
             paths.extend(sorted(root.glob("*.json")))
         except OSError as exc:
-            raise _unreadable(root, f"profile directory cannot be read: {exc}") from exc
+            raise _file_error(root, f"profile directory cannot be read: {exc}") from exc
     if not paths and not allow_empty:
-        raise _unreadable(directory, "profile directory contains no JSON profiles")
+        raise _file_error(directory, "profile directory contains no JSON profiles")
     profiles: list[ModelProfile] = []
     seen: set[str] = set()
     for path in paths:

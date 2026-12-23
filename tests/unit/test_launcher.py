@@ -512,7 +512,7 @@ class LocalServiceTests(TempHomeTestCase):
     def test_cancel_during_startup_stops_child(self):
         process = FakeProcess()
         service = self.make_service(DOWN, process=process)
-        process.poll = service.cancel  # still running, but the user quits now
+        process.poll = lambda: service.cancel()  # still running; the user quits now
         self.assertFalse(service.start())
         self.assertIn("terminate", process.calls)
         self.assertFalse(service.owns_child)
