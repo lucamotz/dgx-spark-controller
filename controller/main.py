@@ -77,8 +77,10 @@ def lock_data_folder(folder: Path) -> None:
         except BlockingIOError:
             if time.monotonic() >= deadline:
                 raise SystemExit(
-                    f"Another controller uses the data folder {folder}. Stop it, or "
-                    "set DGX_CONTROLLER_HOME to another folder for this one."
+                    f"Another controller uses the data folder {folder}. After a "
+                    "force quit it may still be finishing an operation: wait and "
+                    "start again. Otherwise stop it, or set DGX_CONTROLLER_HOME to "
+                    "another folder for this one."
                 ) from None
             time.sleep(0.2)
         except OSError as error:
