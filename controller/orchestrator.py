@@ -1,25 +1,24 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Transactional load/unload engine built on the durable operation journal.
+"""Load, unload, recover and maintenance restarts as journaled transactions.
 
-The orchestrator has no SSH, shell, or HTTP-server knowledge.  It coordinates a
-``NodeTransport`` through an explicit safety sequence: preflight all nodes, stop
-and prove release of conflicting deployments on every node they use, start in
-role order, prove process identity, health, and model alias, then optionally run
-one bounded completion canary.  Failures after mutation clean up the partial new
-deployment and best-effort restore the recorded prior placement.
+The orchestrator has no SSH, shell or HTTP knowledge. It drives a
+``NodeTransport`` in a fixed order: preflight every node, stop the conflicting
+deployments and prove their release on every node they use, start workers before
+the head, prove readiness, then run the optional completion canary. A failure
+after a change stops the partial new deployment and restores the previous one.
 """
 
 from __future__ import annotations
 
-import threading
 import time
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 
+from controller.leases import OperationLeases
 from controller.operations import (
     DeploymentRecord,
     DeploymentSpec,
@@ -32,66 +31,27 @@ from controller.operations import (
     utc_now,
 )
 from controller.persistence import OperationJournal
-from controller.transport.base import (
-    CanaryRequest,
-    CommandResult,
-    NodeObservation,
-    NodeTransport,
-    UnitState,
-    canary_request_for,
+from controller.transport.base import CommandResult, NodeObservation, NodeTransport
+from controller.verification import (
+    CompletionCanaryFailed,
+    PlacementVerifier,
+    PreflightFailed,
+    require_canary_request,
 )
 
-
-class PreflightFailed(OperationError):
-    """Raised when a non-destructive node/profile check blocks a mutation."""
-
-    def __init__(self, failures: Sequence[Mapping[str, str]]) -> None:
-        summary = ", ".join(f"{item['node_id']}:{item['name']}" for item in failures)
-        recipe_detail = next(
-            (
-                item.get("message", "").rstrip(".")
-                for item in failures
-                if item.get("name") == "recipe_commit" and item.get("message")
-            ),
-            "",
-        )
-        message = f"Preflight failed ({summary})."
-        if recipe_detail:
-            message = f"{message} {recipe_detail}."
-        super().__init__(
-            "preflight_failed",
-            message,
-            failures[0].get(
-                "remediation", "Resolve the failing preflight check before retrying."
-            ),
-        )
-        self.failures = tuple(failures)
-
-
-class VerificationFailed(OperationError):
-    """Raised when observation cannot prove a safety invariant within its timeout."""
+# The code and message of a journal event.
+_Event = tuple[str, str]
 
 
 class OwnershipConflict(OperationError):
-    """Raised before stopping a process whose controller ownership is uncertain."""
+    """A process whose controller ownership is uncertain is never stopped."""
 
 
-class CompletionCanaryFailed(VerificationFailed):
-    """Raised when a ready endpoint cannot complete one bounded request."""
+class _Rank(NamedTuple):
+    """One node's part of a deployment."""
 
-    def __init__(self, message: str, evidence: Mapping[str, Any]) -> None:
-        super().__init__(
-            "completion_canary_failed",
-            message,
-            "The endpoint passed health and alias checks but could not generate. "
-            "Inspect the bounded runtime logs. Rollback has been attempted.",
-        )
-        self.evidence = dict(evidence)
-
-
-# Four renewals per lease leave room for a late one before a held lease lapses.
-_LEASE_SECONDS = 120.0
-_LEASE_RENEW_SECONDS = 30.0
+    spec: DeploymentSpec
+    assignment: NodeAssignment
 
 
 @dataclass
@@ -99,17 +59,15 @@ class _Progress:
     """Remote changes an operation has made, which decide its failure handling."""
 
     mutated: bool = False
-    started: list[NodeAssignment] = field(default_factory=list)
-    replaced: list[DeploymentRecord] = field(default_factory=list)
+    started: list[_Rank] = field(default_factory=list)
+    replaced: list[DeploymentSpec] = field(default_factory=list)
 
 
 class OperationOrchestrator:
-    """Run durable deployment operations against a transport implementation.
+    """Run durable deployment operations against a transport.
 
-    The class is synchronous by design: the local app may execute ``run`` from a
-    background worker, while tests can inspect every journal checkpoint without
-    event-loop machinery.  ``submit_*`` only persists work; ``run`` claims and
-    executes it exactly once.
+    ``submit_*`` only journals work; ``run`` claims and executes it exactly once,
+    synchronously, on the caller's thread.
     """
 
     def __init__(
@@ -123,13 +81,15 @@ class OperationOrchestrator:
     ) -> None:
         self.journal = journal
         self.transport = transport
-        self.poll_interval_seconds = max(0.0, poll_interval_seconds)
-        self._sleep = sleeper
-        self._monotonic = monotonic
-        # The node leases each operation holds, beside the cluster lease; the
-        # lease keeper renews exactly these.
-        self._lease_scopes: dict[str, tuple[str, ...]] = {}
-        self._lease_mutex = threading.Lock()
+        self._leases = OperationLeases(journal)
+        self._verifier = PlacementVerifier(
+            journal,
+            transport,
+            self._leases,
+            poll_interval_seconds=poll_interval_seconds,
+            sleeper=sleeper,
+            monotonic=monotonic,
+        )
 
     def submit_load(
         self,
@@ -138,7 +98,7 @@ class OperationOrchestrator:
         idempotency_key: str,
         requester: str | None = None,
     ) -> tuple[OperationRecord, bool]:
-        """Persist a load/switch request without changing any remote node."""
+        """Journal a load or switch request."""
         return self.journal.create_or_get_operation(
             action=OperationAction.LOAD,
             idempotency_key=idempotency_key,
@@ -150,7 +110,7 @@ class OperationOrchestrator:
     def submit_unload(
         self, deployment_id: str, *, idempotency_key: str, requester: str | None = None
     ) -> tuple[OperationRecord, bool]:
-        """Persist a request to unload one known deployment."""
+        """Journal a request to unload one known deployment."""
         deployment = self.journal.get_deployment(deployment_id)
         if deployment is None:
             raise KeyError(f"unknown deployment {deployment_id}")
@@ -169,7 +129,7 @@ class OperationOrchestrator:
         idempotency_key: str,
         requester: str | None = None,
     ) -> tuple[OperationRecord, bool]:
-        """Persist a profile-scoped baseline recovery request."""
+        """Journal a request to reset a reviewed placement to its idle baseline."""
         return self.journal.create_or_get_operation(
             action=OperationAction.RECOVER,
             idempotency_key=idempotency_key,
@@ -179,25 +139,24 @@ class OperationOrchestrator:
         )
 
     def run(self, operation_id: str) -> OperationRecord:
-        """Claim and execute a queued operation.
-
-        Returns existing work unchanged otherwise.
-        """
+        """Execute a queued operation; return any other one unchanged."""
         operation, claimed = self.journal.claim_operation(operation_id)
         if not claimed:
             return operation
         try:
             if operation.action == OperationAction.LOAD:
                 return self._run_load(
-                    operation, DeploymentSpec.from_dict(operation.request["deployment"])
+                    operation.id,
+                    DeploymentSpec.from_dict(operation.request["deployment"]),
                 )
             if operation.action == OperationAction.UNLOAD:
                 return self._run_unload(
-                    operation, str(operation.request["deployment_id"])
+                    operation.id, str(operation.request["deployment_id"])
                 )
             if operation.action == OperationAction.RECOVER:
                 return self._run_recover(
-                    operation, DeploymentSpec.from_dict(operation.request["deployment"])
+                    operation.id,
+                    DeploymentSpec.from_dict(operation.request["deployment"]),
                 )
             raise OperationError(
                 "unsupported_action", f"Cannot execute action {operation.action.value}."
@@ -216,703 +175,22 @@ class OperationOrchestrator:
                 ),
             )
 
-    def _run_load(
-        self, operation: OperationRecord, spec: DeploymentSpec
-    ) -> OperationRecord:
-        progress = _Progress()
-        with self._leases(operation.id, spec, "Acquiring placement leases."):
-            try:
-                return self._load(operation.id, spec, progress)
-            except OperationError as error:
-                if progress.mutated:
-                    return self._rollback_load(
-                        operation.id, spec, progress.started, progress.replaced, error
-                    )
-                return self.journal.finish_with_error(operation.id, error)
+    def preflight(self, spec: DeploymentSpec) -> list[Mapping[str, str]]:
+        """Every failed read-only preflight check of a placement."""
+        return self._verifier.preflight(spec)
 
-    def _load(
-        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
-    ) -> OperationRecord:
-        observations, extra_node_ids = self._refresh_load_scope(operation_id, spec)
-        self._advance(
-            operation_id,
-            OperationPhase.PREFLIGHTING,
-            "preflight_started",
-            "Running all read-only preflight checks.",
-        )
-        failures = self.preflight(spec)
-        if failures:
-            raise PreflightFailed(failures)
-        canary = self._canary_request(spec)
+    def maintenance_leases(
+        self, operation_id: str, node_ids: Sequence[str], message: str
+    ) -> AbstractContextManager[None]:
+        """Hold the cluster lease and the given nodes' leases for maintenance.
 
-        if self._placement_is_ready(spec, observations):
-            self._advance(
-                operation_id,
-                OperationPhase.COMMITTING,
-                "placement_already_ready",
-                "Requested deployment is already ready.",
-            )
-            self._save_deployment(
-                spec, operation_id, desired_state="ready", observed_state="ready"
-            )
-            return self.journal.finish(
-                operation_id,
-                state=OperationState.SUCCEEDED,
-                code="operation_succeeded",
-                message="Load request is already satisfied by observed state.",
-                result={"deployment_id": spec.deployment_id, "already_ready": True},
-            )
-
-        progress.replaced = self._find_conflicts(spec, observations)
-        self._advance(
-            operation_id,
-            OperationPhase.SNAPSHOTTING,
-            "snapshotting_prior_placement",
-            "Recording prior placement for rollback.",
-        )
-        self.journal.record_previous_placement(
-            operation_id,
-            {
-                "deployments": [record.to_dict() for record in progress.replaced],
-                "observed_node_ids": [*spec.node_ids, *extra_node_ids],
-                "extra_node_ids": list(extra_node_ids),
-            },
-        )
-        self._stop_replaced(operation_id, spec, progress)
-        self._verify_released_before_start(operation_id, spec, progress.replaced)
-        self._record_handover(operation_id, spec, progress.replaced)
-        self._start_placement(operation_id, spec, progress)
-        canary_evidence = self._verify_ready(operation_id, spec, canary)
-
-        self._advance(
-            operation_id,
-            OperationPhase.COMMITTING,
-            "committing_deployment",
-            "Persisting ready deployment state.",
-        )
-        self._save_deployment(
-            spec, operation_id, desired_state="ready", observed_state="ready"
-        )
-        outcome: dict[str, Any] = {
-            "deployment_id": spec.deployment_id,
-            "expected_alias": spec.expected_alias,
-        }
-        if canary_evidence is not None:
-            outcome["completion_canary"] = canary_evidence
-        return self.journal.finish(
-            operation_id,
-            state=OperationState.SUCCEEDED,
-            code="operation_succeeded",
-            message="Deployment is ready with the expected model alias.",
-            result=outcome,
-        )
-
-    def _refresh_load_scope(
-        self, operation_id: str, spec: DeploymentSpec
-    ) -> tuple[dict[str, NodeObservation], tuple[str, ...]]:
-        """Observe the placement plus every node a replaced deployment uses."""
-        self._advance(
-            operation_id,
-            OperationPhase.REFRESHING,
-            "refreshing_nodes",
-            "Refreshing selected node facts.",
-        )
-        observations = self._observe_assignments(spec.assignments)
-        self._require_reachable(observations)
-        # A deployment cannot keep running on part of its placement, so a
-        # switch replaces it on every node it uses, inside or outside the
-        # requested placement. Lease and observe those nodes before deciding.
-        extra_node_ids = self._replaced_nodes_outside(spec, observations)
-        if extra_node_ids:
-            self._advance(
-                operation_id,
-                OperationPhase.REFRESHING,
-                "extending_switch_scope",
-                "The replaced deployment also uses "
-                f"{', '.join(extra_node_ids)}. Acquiring leases on those "
-                "nodes and refreshing them.",
-            )
-            self._acquire(spec, operation_id, extra_node_ids)
-            observations.update(self._observe_nodes_outside(extra_node_ids))
-            self._require_reachable(observations)
-        return observations, extra_node_ids
-
-    def _stop_replaced(
-        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
-    ) -> None:
-        """Drain, then stop every rank of each replaced deployment."""
-        replaced_assignments = [
-            (record, assignment)
-            for record in progress.replaced
-            for assignment in DeploymentSpec.from_dict(record.spec).assignments
-        ]
-        if not replaced_assignments:
-            return
-        stopped_node_ids = sorted(
-            {assignment.node_id for _, assignment in replaced_assignments}
-        )
-        self._advance(
-            operation_id,
-            OperationPhase.DRAINING,
-            "draining_conflicts",
-            "Draining conflicting managed deployments.",
-        )
-        for record, assignment in replaced_assignments:
-            self._require_ok(
-                self.transport.drain(assignment.node_id, record.id),
-                "Resolve drain failure before stopping the deployment.",
-            )
-        self._advance(
-            operation_id,
-            OperationPhase.STOPPING_CONFLICTS,
-            "stopping_conflicts",
-            "Stopping conflicting managed deployments on "
-            f"{', '.join(stopped_node_ids)}.",
-        )
-        for record, assignment in sorted(
-            replaced_assignments, key=lambda pair: _serving_first(pair[1])
-        ):
-            result = self.transport.stop(
-                assignment.node_id,
-                record.id,
-                timeout_seconds=spec.stop_timeout_seconds,
-                force=False,
-            )
-            self._require_ok(
-                result,
-                "Verify the named unit and stop it safely before starting "
-                "another model.",
-            )
-            progress.mutated = True
-            self._heartbeat(operation_id)
-
-    def _verify_released_before_start(
-        self,
-        operation_id: str,
-        spec: DeploymentSpec,
-        replaced: Sequence[DeploymentRecord],
-    ) -> None:
-        self._advance(
-            operation_id,
-            OperationPhase.VERIFYING_STOPPED,
-            "verifying_memory_release",
-            "Verifying processes, endpoints, aliases, and memory are released "
-            "before start.",
-        )
-        self._wait_released(spec, operation_id)
-        # Outside the new placement only the replaced deployment must be
-        # gone, proven with the same release checks its unload would use.
-        for record in replaced:
-            replaced_spec = DeploymentSpec.from_dict(record.spec)
-            self._wait_released(
-                replaced_spec,
-                operation_id,
-                [
-                    node_id
-                    for node_id in replaced_spec.node_ids
-                    if node_id not in spec.node_ids
-                ],
-            )
-
-    def _record_handover(
-        self,
-        operation_id: str,
-        spec: DeploymentSpec,
-        replaced: Sequence[DeploymentRecord],
-    ) -> None:
-        # The replaced deployments are now proven stopped; record that before
-        # starting, so the journal never shows two ready owners of one node.
-        # A rollback restores them to ready.
-        for record in replaced:
-            if record.id != spec.deployment_id:
-                self._save_deployment(
-                    DeploymentSpec.from_dict(record.spec),
-                    operation_id,
-                    desired_state="stopped",
-                    observed_state="stopped",
-                )
-        self._save_deployment(
-            spec, operation_id, desired_state="ready", observed_state="starting"
-        )
-
-    def _start_placement(
-        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
-    ) -> None:
-        """Start worker roles before the serving head or single role."""
-        workers = [
-            assignment for assignment in spec.assignments if assignment.is_worker
-        ]
-        others = [
-            assignment for assignment in spec.assignments if not assignment.is_worker
-        ]
-        progress.mutated = True
-        if workers:
-            self._advance(
-                operation_id,
-                OperationPhase.STARTING_WORKERS,
-                "starting_workers",
-                "Starting worker roles.",
-            )
-            self._start_assignments(spec, workers, progress.started, operation_id)
-        if others:
-            self._advance(
-                operation_id,
-                OperationPhase.STARTING_HEAD,
-                "starting_serving_roles",
-                "Starting serving head/single roles.",
-            )
-            self._start_assignments(spec, others, progress.started, operation_id)
-
-    def _verify_ready(
-        self,
-        operation_id: str,
-        spec: DeploymentSpec,
-        canary: CanaryRequest | None,
-    ) -> dict[str, Any] | None:
-        """Prove readiness on every rank, then run the optional canary."""
-        self._advance(
-            operation_id,
-            OperationPhase.LOADING,
-            "waiting_for_runtime",
-            "Waiting for runtime startup.",
-        )
-        self._advance(
-            operation_id,
-            OperationPhase.VERIFYING_READY,
-            "verifying_readiness",
-            "Verifying identity, health, and expected model alias.",
-        )
-        for assignment in spec.assignments:
-            self._wait_ready(assignment, spec, operation_id)
-        if canary is None:
-            return None
-        return self._run_completion_canary(spec, canary, operation_id)
-
-    def _run_unload(
-        self, operation: OperationRecord, deployment_id: str
-    ) -> OperationRecord:
-        deployment = self.journal.get_deployment(deployment_id)
-        if deployment is None:
-            return self.journal.finish_with_error(
-                operation.id,
-                OperationError(
-                    "unknown_deployment",
-                    f"Deployment {deployment_id!r} does not exist.",
-                    "Refresh deployments and retry.",
-                ),
-            )
-        spec = DeploymentSpec.from_dict(deployment.spec)
-        progress = _Progress()
-        with self._leases(operation.id, spec, "Acquiring deployment leases."):
-            try:
-                return self._unload(operation.id, deployment_id, spec, progress)
-            except OperationError as error:
-                if not progress.mutated:
-                    return self.journal.finish_with_error(operation.id, error)
-                self._mark_uncertain(spec, operation.id)
-                return self.journal.finish_with_error(
-                    operation.id, error, needs_attention=True
-                )
-
-    def _unload(
-        self,
-        operation_id: str,
-        deployment_id: str,
-        spec: DeploymentSpec,
-        progress: _Progress,
-    ) -> OperationRecord:
-        self._advance(
-            operation_id,
-            OperationPhase.REFRESHING,
-            "refreshing_nodes",
-            "Refreshing deployment ownership.",
-        )
-        observations = self._observe_assignments(spec.assignments)
-        self._require_reachable(observations)
-        self._require_unload_ownership(deployment_id, observations)
-        if all(
-            observation.deployment_id is None for observation in observations.values()
-        ):
-            # Missing ownership is not stop evidence. Even a genuinely absent
-            # runtime must pass the same release checks as a completed stop.
-            self._wait_released(spec, operation_id)
-            self._save_deployment(
-                spec,
-                operation_id,
-                desired_state="stopped",
-                observed_state="stopped",
-            )
-            return self.journal.finish(
-                operation_id,
-                state=OperationState.SUCCEEDED,
-                code="already_stopped",
-                message="Deployment was already absent from every selected node.",
-                result={"deployment_id": deployment_id, "already_stopped": True},
-            )
-
-        self._advance(
-            operation_id,
-            OperationPhase.DRAINING,
-            "draining_deployment",
-            "Draining deployment before unload.",
-        )
-        for assignment in spec.assignments:
-            self._require_ok(
-                self.transport.drain(assignment.node_id, deployment_id),
-                "Resolve drain failure before retrying unload.",
-            )
-        self._advance(
-            operation_id,
-            OperationPhase.STOPPING_CONFLICTS,
-            "stopping_deployment",
-            "Stopping serving roles before worker roles.",
-        )
-        # Every rank, owned or not: a head-script recipe stops its workers from
-        # the head, also after the head container has exited.
-        for assignment in sorted(spec.assignments, key=_serving_first):
-            # A failed stop may have been partly applied, so it is not retry-safe.
-            progress.mutated = True
-            self._require_ok(
-                self._stop_escalating(
-                    assignment.node_id, deployment_id, spec.stop_timeout_seconds
-                ),
-                "Inspect the named unit. Do not use broad process matching.",
-            )
-            self._heartbeat(operation_id)
-        self._advance(
-            operation_id,
-            OperationPhase.VERIFYING_STOPPED,
-            "verifying_unload",
-            "Verifying endpoint closure, alias removal, and memory recovery.",
-        )
-        self._wait_released(spec, operation_id)
-        self._advance(
-            operation_id,
-            OperationPhase.COMMITTING,
-            "committing_unload",
-            "Persisting stopped deployment state.",
-        )
-        self._save_deployment(
-            spec, operation_id, desired_state="stopped", observed_state="stopped"
-        )
-        return self.journal.finish(
-            operation_id,
-            state=OperationState.SUCCEEDED,
-            code="operation_succeeded",
-            message="Deployment is stopped and memory release is verified.",
-            result={"deployment_id": deployment_id},
-        )
-
-    @staticmethod
-    def _require_unload_ownership(
-        deployment_id: str, observations: Mapping[str, NodeObservation]
-    ) -> None:
-        """Refuse an unload unless every observed workload is this deployment."""
-        for node_id, observation in observations.items():
-            if observation.deployment_id not in {None, deployment_id}:
-                raise OwnershipConflict(
-                    "ownership_mismatch",
-                    f"Node {node_id} is now owned by "
-                    f"{observation.deployment_id!r}, not {deployment_id!r}.",
-                    "Do not stop it automatically. Reconcile the deployment and "
-                    "inspect the node.",
-                )
-            if observation.shows_workload and (
-                not observation.managed or not observation.deployment_id
-            ):
-                raise OwnershipConflict(
-                    "unmanaged_deployment",
-                    f"Node {node_id} reports the deployment as unmanaged.",
-                    "Use the documented migration/maintenance procedure. Generic "
-                    "unload will not kill it.",
-                )
-
-    def _run_recover(
-        self, operation: OperationRecord, spec: DeploymentSpec
-    ) -> OperationRecord:
-        """Reset an exactly recognized reviewed placement to its idle baseline."""
-        progress = _Progress()
-        with self._leases(operation.id, spec, "Acquiring recovery leases."):
-            try:
-                return self._recover(operation.id, spec, progress)
-            except OperationError as error:
-                if progress.mutated:
-                    self._mark_uncertain(spec, operation.id)
-                return self.journal.finish_with_error(
-                    operation.id, error, needs_attention=progress.mutated
-                )
-
-    def _recover(
-        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
-    ) -> OperationRecord:
-        self._advance(
-            operation_id,
-            OperationPhase.REFRESHING,
-            "refreshing_nodes",
-            "Refreshing recovery targets.",
-        )
-        self._require_reachable(self._observe_assignments(spec.assignments))
-        self._advance(
-            operation_id,
-            OperationPhase.PREFLIGHTING,
-            "recovery_identity_check",
-            "Proving reviewed runtime identity on every target.",
-        )
-        self._advance(
-            operation_id,
-            OperationPhase.SNAPSHOTTING,
-            "recovery_scope_recorded",
-            "Recording the reviewed recovery scope.",
-        )
-        self.journal.record_previous_placement(
-            operation_id,
-            {
-                "recovery_profile_id": spec.profile_id,
-                "observed_node_ids": list(spec.node_ids),
-            },
-        )
-        self._advance(
-            operation_id,
-            OperationPhase.STOPPING_CONFLICTS,
-            "recovering_baseline",
-            "Stopping only the reviewed deployment recipe.",
-        )
-        progress.mutated = True
-        self._require_ok(
-            self.transport.recover(spec),
-            "Inspect the reviewed recipe identity. Recovery will not stop unknown "
-            "processes.",
-        )
-        self._advance(
-            operation_id,
-            OperationPhase.VERIFYING_STOPPED,
-            "verifying_recovery",
-            "Verifying process, endpoint, alias, memory, and swap baseline.",
-        )
-        self._wait_released(spec, operation_id)
-        self._save_deployment(
-            spec, operation_id, desired_state="stopped", observed_state="stopped"
-        )
-        return self.journal.finish(
-            operation_id,
-            state=OperationState.SUCCEEDED,
-            code="recovery_succeeded",
-            message="Reviewed placement is stopped and the node baseline is verified.",
-            result={"deployment_id": spec.deployment_id, "recovered": True},
-        )
+        No load, unload or recovery can interleave until the context ends.
+        """
+        return self._leases.hold(operation_id, node_ids, message)
 
     def heartbeat(self, operation_id: str) -> None:
-        """Renew the leases of a long maintenance step."""
-        self._heartbeat(operation_id)
-
-    def stop_for_maintenance(
-        self, operation_id: str, records: Sequence[DeploymentRecord]
-    ) -> None:
-        """Drain and stop deployments, then prove their release on every node.
-
-        The deployments stay desired ``ready``: a maintenance operation stops
-        them only to restore them afterwards, so an interruption leaves the
-        drift visible. A stop that cannot be proven marks them ``unknown``.
-        """
-        pairs = [
-            (DeploymentSpec.from_dict(record.spec), assignment)
-            for record in records
-            for assignment in DeploymentSpec.from_dict(record.spec).assignments
-        ]
-        if not pairs:
-            return
-        self._advance(
-            operation_id,
-            OperationPhase.DRAINING,
-            "draining_for_maintenance",
-            "Draining the serving deployments before maintenance.",
-        )
-        for spec, assignment in pairs:
-            self._require_ok(
-                self.transport.drain(assignment.node_id, spec.deployment_id),
-                "Resolve the drain failure before maintenance.",
-            )
-        self._advance(
-            operation_id,
-            OperationPhase.STOPPING_CONFLICTS,
-            "stopping_for_maintenance",
-            "Stopping serving roles before worker roles.",
-        )
-        try:
-            for spec, assignment in sorted(
-                pairs, key=lambda pair: _serving_first(pair[1])
-            ):
-                self._require_ok(
-                    self._stop_escalating(
-                        assignment.node_id,
-                        spec.deployment_id,
-                        spec.stop_timeout_seconds,
-                    ),
-                    "Inspect the named unit. Do not use broad process matching.",
-                )
-                self._heartbeat(operation_id)
-            self._advance(
-                operation_id,
-                OperationPhase.VERIFYING_STOPPED,
-                "verifying_maintenance_stop",
-                "Verifying endpoint closure, alias removal, and memory recovery.",
-            )
-            for record in records:
-                self._wait_released(DeploymentSpec.from_dict(record.spec), operation_id)
-        except OperationError:
-            for record in records:
-                self._save_deployment(
-                    DeploymentSpec.from_dict(record.spec),
-                    operation_id,
-                    desired_state="ready",
-                    observed_state="unknown",
-                )
-            raise
-        for record in records:
-            self._save_deployment(
-                DeploymentSpec.from_dict(record.spec),
-                operation_id,
-                desired_state="ready",
-                observed_state="stopped",
-            )
-
-    def restore_after_maintenance(
-        self, operation_id: str, specs: Sequence[DeploymentSpec]
-    ) -> list[dict[str, Any]]:
-        """Preflight, start and prove the deployments a maintenance stopped.
-
-        Runs each profile's preflight again (files, pinned hashes, images),
-        starts workers before heads, waits for identity, health and the exact
-        alias, and runs each enabled completion canary. On failure every
-        started rank is stopped and its release verified before the error is
-        raised; the deployments then stay desired ``ready``.
-
-        Returns:
-            Canary evidence per deployment that ran one.
-
-        """
-        if not specs:
-            return []
-        self.note(
-            operation_id,
-            "restore_preflight_started",
-            "Running the restored profiles' preflight checks.",
-        )
-        failures = [failure for spec in specs for failure in self.preflight(spec)]
-        if failures:
-            raise PreflightFailed(failures)
-        canaries = [(spec, self._canary_request(spec)) for spec in specs]
-        started: list[tuple[DeploymentSpec, NodeAssignment]] = []
-        try:
-            for spec in specs:
-                self._save_deployment(
-                    spec, operation_id, desired_state="ready", observed_state="starting"
-                )
-            for workers in (True, False):
-                batch = [
-                    (spec, assignment)
-                    for spec in specs
-                    for assignment in spec.assignments
-                    if assignment.is_worker is workers
-                ]
-                if not batch:
-                    continue
-                self._advance(
-                    operation_id,
-                    OperationPhase.STARTING_WORKERS
-                    if workers
-                    else OperationPhase.STARTING_HEAD,
-                    "restoring_workers" if workers else "restoring_serving_roles",
-                    "Restoring worker roles."
-                    if workers
-                    else "Restoring serving head/single roles.",
-                )
-                for spec, assignment in batch:
-                    started.append((spec, assignment))
-                    self._require_ok(
-                        self.transport.start(assignment.node_id, spec, assignment),
-                        "Inspect the runtime recipe and node logs. The node "
-                        "update may have changed the runtime.",
-                    )
-                    self._heartbeat(operation_id)
-            self._advance(
-                operation_id,
-                OperationPhase.LOADING,
-                "waiting_for_runtime",
-                "Waiting for runtime startup.",
-            )
-            self._advance(
-                operation_id,
-                OperationPhase.VERIFYING_READY,
-                "verifying_readiness",
-                "Verifying identity, health, and expected model alias.",
-            )
-            evidence: list[dict[str, Any]] = []
-            for spec, canary in canaries:
-                for assignment in spec.assignments:
-                    self._wait_ready(assignment, spec, operation_id)
-                if canary is not None:
-                    result = self._run_completion_canary(spec, canary, operation_id)
-                    evidence.append({"deployment_id": spec.deployment_id, **result})
-        except OperationError as error:
-            raise self._undo_restore(operation_id, specs, started, error) from None
-        for spec in specs:
-            self._save_deployment(
-                spec, operation_id, desired_state="ready", observed_state="ready"
-            )
-        return evidence
-
-    def _undo_restore(
-        self,
-        operation_id: str,
-        specs: Sequence[DeploymentSpec],
-        started: Sequence[tuple[DeploymentSpec, NodeAssignment]],
-        error: OperationError,
-    ) -> OperationError:
-        """Stop every rank a failed restore started; describe what is left."""
-        problems: list[str] = []
-        if started:
-            self._advance(
-                operation_id,
-                OperationPhase.ROLLING_BACK,
-                "restore_cleanup_started",
-                "Stopping the ranks the failed restore started.",
-            )
-        for spec, assignment in reversed(tuple(started)):
-            result = self._stop_escalating(
-                assignment.node_id, spec.deployment_id, spec.stop_timeout_seconds
-            )
-            if not result.ok:
-                problems.append(
-                    f"could not stop {spec.deployment_id} on {assignment.node_id}: "
-                    f"{result.message}"
-                )
-        for spec, assignment in started:
-            try:
-                self._wait_stopped(assignment.node_id, spec, operation_id)
-            except OperationError as wait_error:
-                problems.append(wait_error.message)
-        for spec in specs:
-            self._save_deployment(
-                spec,
-                operation_id,
-                desired_state="ready",
-                observed_state="unknown" if problems else "stopped",
-            )
-        detail = ""
-        if problems:
-            sentences = " ".join(problem.rstrip(".") + "." for problem in problems)
-            detail = f" Cleanup could not be proven: {sentences}"
-        restored = OperationError(
-            error.code,
-            f"{error.message}{detail}",
-            error.remediation,
-        )
-        if isinstance(error, CompletionCanaryFailed):
-            restored = CompletionCanaryFailed(
-                f"{error.message}{detail}", error.evidence
-            )
-        return restored
+        """Renew the operation's leases during a long step."""
+        self._leases.renew(operation_id)
 
     def note(
         self,
@@ -922,170 +200,258 @@ class OperationOrchestrator:
         details: Mapping[str, Any] | None = None,
     ) -> None:
         """Journal an event at the operation's current phase."""
-        current = self.journal.get_operation(operation_id)
-        if current is None:
-            raise KeyError(operation_id)
+        self.journal.advance(operation_id, code=code, message=message, details=details)
+
+    def stop_for_maintenance(
+        self, operation_id: str, records: Sequence[DeploymentRecord]
+    ) -> None:
+        """Drain and stop deployments, then prove their release on every node.
+
+        They stay desired ``ready``, so an interruption before their restore
+        leaves the drift visible. A stop that cannot be proven marks them
+        ``unknown``.
+        """
+        specs = [DeploymentSpec.from_dict(record.spec) for record in records]
+        ranks = _ranks_of(specs)
+        if not ranks:
+            return
         self.journal.advance(
             operation_id,
-            phase=current.phase,
-            code=code,
-            message=message,
-            details=details,
+            phase=OperationPhase.DRAINING,
+            code="draining_for_maintenance",
+            message="Draining the serving deployments before maintenance.",
         )
+        self._drain_ranks(ranks, "Resolve the drain failure before maintenance.")
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.STOPPING_CONFLICTS,
+            code="stopping_for_maintenance",
+            message="Stopping serving roles before worker roles.",
+        )
+        try:
+            self._stop_ranks(operation_id, ranks)
+            self.journal.advance(
+                operation_id,
+                phase=OperationPhase.VERIFYING_STOPPED,
+                code="verifying_maintenance_stop",
+                message="Verifying endpoint closure, alias removal, and memory "
+                "recovery.",
+            )
+            for spec in specs:
+                self._verifier.wait_released(operation_id, spec)
+        except OperationError:
+            for spec in specs:
+                self._save_deployment(
+                    operation_id, spec, desired="ready", observed="unknown"
+                )
+            raise
+        for spec in specs:
+            self._save_deployment(
+                operation_id, spec, desired="ready", observed="stopped"
+            )
 
-    def _rollback_load(
+    def restore_after_maintenance(
+        self, operation_id: str, specs: Sequence[DeploymentSpec]
+    ) -> list[dict[str, Any]]:
+        """Preflight, start and prove the deployments a maintenance stopped.
+
+        On failure every started rank is stopped before the error is raised; the
+        deployments stay desired ``ready``. Returns the evidence of each
+        completion canary that ran.
+        """
+        if not specs:
+            return []
+        self.note(
+            operation_id,
+            "restore_preflight_started",
+            "Running the restored profiles' preflight checks.",
+        )
+        self._require_preflight(specs)
+        placements = [(spec, require_canary_request(spec)) for spec in specs]
+        started: list[_Rank] = []
+        try:
+            for spec in specs:
+                self._save_deployment(
+                    operation_id, spec, desired="ready", observed="starting"
+                )
+            self._start_ranks(
+                operation_id,
+                _ranks_of(specs),
+                started,
+                worker_event=("restoring_workers", "Restoring worker roles."),
+                serving_event=(
+                    "restoring_serving_roles",
+                    "Restoring serving head/single roles.",
+                ),
+                remediation="Inspect the runtime recipe and node logs. The node "
+                "update may have changed the runtime.",
+            )
+            evidence = self._verifier.prove_ready(operation_id, placements)
+        except OperationError as error:
+            raise self._undo_restore(operation_id, specs, started, error) from None
+        for spec in specs:
+            self._save_deployment(operation_id, spec, desired="ready", observed="ready")
+        return [
+            {"deployment_id": deployment_id, **canary}
+            for deployment_id, canary in evidence.items()
+        ]
+
+    def _undo_restore(
         self,
         operation_id: str,
-        spec: DeploymentSpec,
-        started: Sequence[NodeAssignment],
-        prior_records: Sequence[DeploymentRecord],
-        original_error: OperationError,
-    ) -> OperationRecord:
-        """Stop partial new work, then prove best-effort prior-placement restoration."""
-        rollback_errors: list[str] = []
-        try:
-            self._advance(
+        specs: Sequence[DeploymentSpec],
+        started: Sequence[_Rank],
+        error: OperationError,
+    ) -> OperationError:
+        """Stop every rank a failed restore started; describe what is left."""
+        problems: list[str] = []
+        if started:
+            self.journal.advance(
                 operation_id,
-                OperationPhase.ROLLING_BACK,
-                "rollback_started",
-                "Cleaning up partial deployment and restoring prior placement.",
+                phase=OperationPhase.ROLLING_BACK,
+                code="restore_cleanup_started",
+                message="Stopping the ranks the failed restore started.",
             )
-            for assignment in reversed(tuple(started)):
-                result = self._stop_escalating(
-                    assignment.node_id, spec.deployment_id, spec.stop_timeout_seconds
-                )
-                if not result.ok:
-                    rollback_errors.append(
-                        f"could not stop partial deployment on {assignment.node_id}: "
-                        f"{result.message}"
-                    )
-            for assignment in started:
-                try:
-                    self._wait_stopped(assignment.node_id, spec, operation_id)
-                except OperationError as error:
-                    rollback_errors.append(error.message)
-            for record in prior_records:
-                prior_spec = DeploymentSpec.from_dict(record.spec)
-                self._restore_record(prior_spec, operation_id)
-                self._save_deployment(
-                    prior_spec,
-                    operation_id,
-                    desired_state="ready",
-                    observed_state="ready",
-                )
-        except Exception as error:
-            # Rollback must report any uncertainty, never hide it.
-            rollback_errors.append(str(error))
-
-        self._save_deployment(
-            spec, operation_id, desired_state="stopped", observed_state="failed"
-        )
-        evidence: dict[str, Any] = {}
-        if isinstance(original_error, CompletionCanaryFailed):
-            evidence["completion_canary"] = original_error.evidence
-        if rollback_errors:
-            detail = " ".join(problem.rstrip(".") + "." for problem in rollback_errors)
-            return self.journal.finish_with_error(
+        self._stop_started_ranks(operation_id, started, problems)
+        for spec in specs:
+            self._save_deployment(
                 operation_id,
-                OperationError(
-                    "rollback_incomplete",
-                    f"{original_error.message} Rollback could not be proven: {detail}",
-                    "Do not start another deployment. Inspect every affected node and "
-                    "run reconciliation.",
-                ),
-                needs_attention=True,
-                result=evidence or None,
+                spec,
+                desired="ready",
+                observed="unknown" if problems else "stopped",
             )
-        return self.journal.finish_with_error(
-            operation_id,
-            original_error,
-            result={
-                "deployment_id": spec.deployment_id,
-                "rollback": "restored",
-                **evidence,
-            },
+        if not problems:
+            return error
+        return OperationError(
+            error.code,
+            f"{error.message} Cleanup could not be proven: {_sentences(problems)}",
+            error.remediation,
         )
 
-    def _restore_record(self, spec: DeploymentSpec, operation_id: str) -> None:
-        """Restore a prior deployment in dependency order and prove its readiness."""
-        for assignment in sorted(
-            spec.assignments, key=lambda item: (not item.is_worker, item.node_id)
+    def _run_load(self, operation_id: str, spec: DeploymentSpec) -> OperationRecord:
+        progress = _Progress()
+        with self._leases.hold(
+            operation_id, spec.node_ids, "Acquiring placement leases."
         ):
-            self._require_ok(
-                self.transport.start(assignment.node_id, spec, assignment),
-                "Prior placement restoration failed. Inspect the node before another "
-                "mutation.",
-            )
-        for assignment in spec.assignments:
-            self._wait_ready(assignment, spec, operation_id)
+            try:
+                return self._load(operation_id, spec, progress)
+            except OperationError as error:
+                if progress.mutated:
+                    return self._rollback_load(operation_id, spec, progress, error)
+                return self.journal.finish_with_error(operation_id, error)
 
-    def _find_conflicts(
-        self, spec: DeploymentSpec, observations: Mapping[str, NodeObservation]
-    ) -> list[DeploymentRecord]:
-        """Return the managed deployments a load replaces, or refuse the switch.
+    def _load(
+        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
+    ) -> OperationRecord:
+        observations = self._observe_load_scope(operation_id, spec)
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.PREFLIGHTING,
+            code="preflight_started",
+            message="Running all read-only preflight checks.",
+        )
+        self._require_preflight([spec])
+        canary = require_canary_request(spec)
 
-        Deployments observed on the requested nodes are replaced on every node
-        they use. A node outside the placement may therefore hold nothing but a
-        replaced deployment; anything else there refuses the switch.
-        """
-        requested = set(spec.node_ids)
-        records: dict[str, DeploymentRecord] = {}
-        for node_id in spec.node_ids:
-            record = self._managed_owner(node_id, observations[node_id])
-            if record is not None:
-                records[record.id] = record
-        for node_id, observation in observations.items():
-            if node_id in requested:
-                continue
-            record = self._managed_owner(node_id, observation)
-            if record is not None and record.id not in records:
-                raise OwnershipConflict(
-                    "partial_cluster_conflict",
-                    f"Node {node_id} is outside the requested placement and is "
-                    f"owned by deployment {record.id!r}, not by a deployment this "
-                    "switch replaces.",
-                    "Reconcile the controller journal, then unload that deployment "
-                    "before retrying.",
-                )
-        return list(records.values())
+        if all(
+            observations[assignment.node_id].ready_for_assignment(assignment, spec)
+            for assignment in spec.assignments
+        ):
+            self.journal.advance(
+                operation_id,
+                phase=OperationPhase.COMMITTING,
+                code="placement_already_ready",
+                message="Requested deployment is already ready.",
+            )
+            return self._commit_proven_state(
+                operation_id,
+                spec,
+                "ready",
+                message="Load request is already satisfied by observed state.",
+                result={"already_ready": True},
+            )
 
-    def _managed_owner(
-        self, node_id: str, observation: NodeObservation
-    ) -> DeploymentRecord | None:
-        """Return the known managed deployment on a node, refusing anything else."""
-        if not observation.shows_workload:
-            return None
-        active = observation.deployment_id
-        if not active or not observation.managed:
-            raise OwnershipConflict(
-                "unmanaged_conflict",
-                f"Node {node_id} has a process or endpoint that is not proven "
-                "controller-managed.",
-                "Do not stop it automatically. Reconcile or use the documented "
-                "migration procedure.",
+        conflicts = self._find_conflicts(spec, observations)
+        self._journal_rollback_snapshot(operation_id, spec, observations, conflicts)
+        progress.replaced = [
+            DeploymentSpec.from_dict(record.spec) for record in conflicts
+        ]
+        self._stop_replaced(operation_id, spec, progress)
+        self._verify_released_before_start(operation_id, spec, progress.replaced)
+        self._record_handover(operation_id, spec, progress.replaced)
+        progress.mutated = True
+        self._start_ranks(
+            operation_id,
+            _ranks_of([spec]),
+            progress.started,
+            worker_event=("starting_workers", "Starting worker roles."),
+            serving_event=(
+                "starting_serving_roles",
+                "Starting serving head/single roles.",
+            ),
+            remediation="Inspect the allowlisted runtime recipe and node logs before "
+            "retrying.",
+        )
+        evidence = self._verifier.prove_ready(operation_id, [(spec, canary)])
+
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.COMMITTING,
+            code="committing_deployment",
+            message="Persisting ready deployment state.",
+        )
+        result: dict[str, Any] = {"expected_alias": spec.expected_alias}
+        if spec.deployment_id in evidence:
+            result["completion_canary"] = evidence[spec.deployment_id]
+        return self._commit_proven_state(
+            operation_id,
+            spec,
+            "ready",
+            message="Deployment is ready with the expected model alias.",
+            result=result,
+        )
+
+    def _observe_load_scope(
+        self, operation_id: str, spec: DeploymentSpec
+    ) -> dict[str, NodeObservation]:
+        """Observe the placement plus every node a replaced deployment uses."""
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.REFRESHING,
+            code="refreshing_nodes",
+            message="Refreshing selected node facts.",
+        )
+        observations = self._observe_reachable(spec.node_ids)
+        # A deployment cannot keep running on part of its placement, so a switch
+        # replaces it on every node it uses. Lease and observe those nodes
+        # before deciding.
+        extra_node_ids = self._replaced_nodes_outside(spec, observations)
+        if extra_node_ids:
+            self.journal.advance(
+                operation_id,
+                phase=OperationPhase.REFRESHING,
+                code="extending_switch_scope",
+                message="The replaced deployment also uses "
+                f"{', '.join(extra_node_ids)}. Acquiring leases on those "
+                "nodes and refreshing them.",
             )
-        record = self.journal.get_deployment(active)
-        if record is None:
-            raise OwnershipConflict(
-                "unknown_managed_conflict",
-                f"Node {node_id} reports unknown managed deployment {active!r}.",
-                "Reconcile the controller journal before attempting a switch.",
-            )
-        return record
+            self._leases.extend(operation_id, extra_node_ids)
+            observations.update(self._observe_nodes_outside(extra_node_ids))
+            _require_reachable(observations)
+        return observations
 
     def _replaced_nodes_outside(
         self, spec: DeploymentSpec, observations: Mapping[str, NodeObservation]
     ) -> tuple[str, ...]:
         """Nodes outside the placement used by a deployment the load may replace."""
-        requested = set(spec.node_ids)
-        extra: set[str] = set()
+        used: set[str] = set()
         for observation in observations.values():
             if not (observation.managed and observation.deployment_id):
                 continue
             record = self.journal.get_deployment(observation.deployment_id)
             if record is not None:
-                extra.update(set(record.node_ids) - requested)
-        return tuple(sorted(extra))
+                used.update(record.node_ids)
+        return tuple(sorted(used.difference(spec.node_ids)))
 
     def _observe_nodes_outside(
         self, node_ids: Sequence[str]
@@ -1104,396 +470,598 @@ class OperationOrchestrator:
                 ) from error
         return observations
 
-    def preflight(self, spec: DeploymentSpec) -> list[Mapping[str, str]]:
-        """Every failed read-only preflight check of a placement."""
-        failures: list[Mapping[str, str]] = []
-        for assignment in spec.assignments:
-            for check in self.transport.preflight(assignment.node_id, spec, assignment):
-                if not check.passed:
-                    failures.append(
-                        {
-                            "node_id": assignment.node_id,
-                            "name": check.name,
-                            "message": check.message,
-                            "remediation": check.remediation,
-                        }
-                    )
-        return failures
-
-    def _start_assignments(
+    def _journal_rollback_snapshot(
         self,
-        spec: DeploymentSpec,
-        assignments: Sequence[NodeAssignment],
-        started: list[NodeAssignment],
         operation_id: str,
+        spec: DeploymentSpec,
+        observations: Mapping[str, NodeObservation],
+        conflicts: Sequence[DeploymentRecord],
     ) -> None:
-        for assignment in assignments:
-            # Record mutation intent before entering a transport call. A remote
-            # start can partially succeed and then lose its SSH response.
-            started.append(assignment)
-            self._require_ok(
-                self.transport.start(assignment.node_id, spec, assignment),
-                "Inspect the allowlisted runtime recipe and node logs before retrying.",
-            )
-            self._heartbeat(operation_id)
-
-    def _wait_ready(
-        self, assignment: NodeAssignment, spec: DeploymentSpec, operation_id: str
-    ) -> None:
-        def ready(observation: NodeObservation) -> bool:
-            if (
-                observation.reachable
-                and observation.unit_state is UnitState.STOPPED
-                and observation.facts.get("exited_deployment_id") == spec.deployment_id
-            ):
-                raise VerificationFailed(
-                    "cluster_container_exited",
-                    "The reviewed cluster container exited on node "
-                    f"{assignment.node_id} after its launcher completed.",
-                    "Inspect the bounded rank logs. Targeted rollback has been "
-                    "attempted.",
-                )
-            return observation.ready_for_assignment(assignment, spec)
-
-        self._wait_for(
-            assignment.node_id,
-            ready,
-            spec.startup_timeout_seconds,
-            "readiness_timeout",
-            f"Node {assignment.node_id} did not prove readiness for alias "
-            f"{spec.expected_alias!r}.",
-            "Check the named unit, endpoint health and served model alias. Rollback "
-            "has been attempted.",
-            operation_id,
-            max(self.poll_interval_seconds, spec.readiness_poll_seconds),
-        )
-
-    @staticmethod
-    def _canary_request(spec: DeploymentSpec) -> CanaryRequest | None:
-        try:
-            return canary_request_for(spec)
-        except ValueError as error:
-            raise PreflightFailed(
-                [
-                    {
-                        "node_id": spec.node_ids[0],
-                        "name": "completion_canary",
-                        "message": str(error),
-                        "remediation": "Correct the profile's completion canary "
-                        "settings before loading it.",
-                    }
-                ]
-            ) from error
-
-    def _run_completion_canary(
-        self, spec: DeploymentSpec, request: CanaryRequest, operation_id: str
-    ) -> dict[str, Any]:
-        """Send one bounded completion to the serving role and require success.
-
-        Only text-free evidence reaches the journal: pass/fail, HTTP status,
-        latency, completion tokens, and finish reason.
-        """
-        serving = next(item for item in spec.assignments if not item.is_worker)
-        self._advance(
-            operation_id,
-            OperationPhase.VERIFYING_READY,
-            "completion_canary_started",
-            f"Sending one bounded completion request on {serving.node_id}.",
-        )
-        result = self.transport.completion_canary(serving.node_id, spec, request)
-        evidence = {"node_id": serving.node_id, **result.evidence()}
-        tokens = result.completion_tokens
-        latency = result.latency_ms
-        summary = (
-            f"HTTP {result.http_status or 'none'}, "
-            f"{'no' if tokens is None else tokens} completion tokens, "
-            f"finish reason {result.finish_reason or 'none'}, "
-            f"{'unmeasured' if latency is None else f'{latency} ms'}"
-        )
-        if not result.passed:
-            detail = (result.message or "no detail").strip().rstrip(".")[:300]
-            message = (
-                f"Completion canary failed on {serving.node_id} ({summary}): {detail}."
-            )
-            self.journal.advance(
-                operation_id,
-                phase=OperationPhase.VERIFYING_READY,
-                code="completion_canary_failed",
-                message=message,
-                details=evidence,
-            )
-            raise CompletionCanaryFailed(message, evidence)
         self.journal.advance(
             operation_id,
-            phase=OperationPhase.VERIFYING_READY,
-            code="completion_canary_passed",
-            message=f"Completion canary passed on {serving.node_id} ({summary}).",
-            details=evidence,
+            phase=OperationPhase.SNAPSHOTTING,
+            code="snapshotting_prior_placement",
+            message="Recording prior placement for rollback.",
         )
-        return evidence
-
-    def _wait_released(
-        self,
-        spec: DeploymentSpec,
-        operation_id: str,
-        node_ids: Iterable[str] | None = None,
-    ) -> None:
-        """Prove release of ``spec`` on its nodes, or only on ``node_ids``."""
-        for node_id in spec.node_ids if node_ids is None else node_ids:
-            self._wait_stopped(node_id, spec, operation_id)
-
-    def _wait_stopped(
-        self, node_id: str, spec: DeploymentSpec, operation_id: str
-    ) -> None:
-        minimum_free_memory_bytes = spec.stopped_free_memory_bytes
-
-        def stopped(observation: NodeObservation) -> bool:
-            return observation.stopped_for(
-                spec.deployment_id, minimum_free_memory_bytes
-            )
-
-        self._wait_for(
-            node_id,
-            stopped,
-            spec.stop_timeout_seconds,
-            "memory_release_unverified",
-            f"Node {node_id} did not prove process/endpoint/alias removal and memory "
-            "recovery.",
-            "Do not start another model. Inspect the named unit and memory state, then "
-            "reconcile.",
+        self.journal.record_previous_placement(
             operation_id,
-            self.poll_interval_seconds,
+            {
+                "deployments": [record.to_dict() for record in conflicts],
+                "observed_node_ids": list(observations),
+                "extra_node_ids": [
+                    node_id for node_id in observations if node_id not in spec.node_ids
+                ],
+            },
         )
 
-    def _wait_for(
-        self,
-        node_id: str,
-        predicate: Callable[[NodeObservation], bool],
-        timeout_seconds: float,
-        code: str,
-        message: str,
-        remediation: str,
-        operation_id: str,
-        poll_seconds: float,
-    ) -> NodeObservation:
-        deadline = self._monotonic() + timeout_seconds
-        while True:
-            observation = self.transport.observe(node_id)
-            if predicate(observation):
-                return observation
-            if observation.unit_state is UnitState.FAILED and observation.facts.get(
-                "launcher_failed"
-            ):
-                raise VerificationFailed(
-                    "cluster_launcher_failed",
-                    f"The reviewed cluster launcher failed on node {node_id}.",
-                    "Inspect the bounded rank logs. Targeted rollback has been "
-                    "attempted.",
+    def _find_conflicts(
+        self, spec: DeploymentSpec, observations: Mapping[str, NodeObservation]
+    ) -> list[DeploymentRecord]:
+        """The managed deployments a load replaces.
+
+        An unmanaged or unknown process refuses the switch. So does another
+        deployment on a node outside the placement.
+        """
+        replaced: dict[str, DeploymentRecord] = {}
+        for node_id in spec.node_ids:
+            record = self._managed_owner(node_id, observations[node_id])
+            if record is not None:
+                replaced[record.id] = record
+        for node_id, observation in observations.items():
+            if node_id in spec.node_ids:
+                continue
+            record = self._managed_owner(node_id, observation)
+            if record is not None and record.id not in replaced:
+                raise OwnershipConflict(
+                    "partial_cluster_conflict",
+                    f"Node {node_id} is outside the requested placement and is "
+                    f"owned by deployment {record.id!r}, not by a deployment this "
+                    "switch replaces.",
+                    "Reconcile the controller journal, then unload that deployment "
+                    "before retrying.",
                 )
-            if self._monotonic() >= deadline:
-                raise VerificationFailed(code, message, remediation)
-            self._heartbeat(operation_id)
-            self._sleep(poll_seconds)
+        return list(replaced.values())
 
-    def _observe_assignments(
-        self, assignments: Sequence[NodeAssignment]
-    ) -> dict[str, NodeObservation]:
-        return {
-            assignment.node_id: self.transport.observe(assignment.node_id)
-            for assignment in assignments
-        }
-
-    @staticmethod
-    def _require_reachable(observations: Mapping[str, NodeObservation]) -> None:
-        unreachable = [
-            node_id
-            for node_id, observation in observations.items()
-            if not observation.reachable
-        ]
-        if unreachable:
-            raise OperationError(
-                "node_unreachable",
-                f"Nodes are unreachable: {', '.join(unreachable)}.",
-                "Restore transport connectivity and refresh observations before "
-                "retrying.",
+    def _managed_owner(
+        self, node_id: str, observation: NodeObservation
+    ) -> DeploymentRecord | None:
+        """The known managed deployment on a node; anything else is refused."""
+        if not observation.shows_workload:
+            return None
+        deployment_id = observation.deployment_id
+        if not deployment_id or not observation.managed:
+            raise OwnershipConflict(
+                "unmanaged_conflict",
+                f"Node {node_id} has a process or endpoint that is not proven "
+                "controller-managed.",
+                "Do not stop it automatically. Reconcile or use the documented "
+                "migration procedure.",
             )
-
-    @staticmethod
-    def _placement_is_ready(
-        spec: DeploymentSpec, observations: Mapping[str, NodeObservation]
-    ) -> bool:
-        return all(
-            observations[assignment.node_id].ready_for_assignment(assignment, spec)
-            for assignment in spec.assignments
-        )
-
-    @contextmanager
-    def _leases(
-        self, operation_id: str, spec: DeploymentSpec, message: str
-    ) -> Iterator[None]:
-        """Hold this operation's leases, renewed in the background, until it ends.
-
-        The body's own failure handling, including a rollback, still runs while
-        the leases are held.
-        """
-        with self._held_leases(
-            operation_id, message, lambda: self._acquire(spec, operation_id)
-        ):
-            yield
-
-    @contextmanager
-    def maintenance_leases(
-        self, operation_id: str, node_ids: Sequence[str], message: str
-    ) -> Iterator[None]:
-        """Hold the cluster lease and every given node's lease for maintenance.
-
-        A cluster update holds them from its first check until the deployments
-        it stopped are restored, so no load, unload or recovery can interleave.
-        """
-        scope = tuple(sorted(set(node_ids)))
-
-        def acquire() -> None:
-            self._renew(operation_id, scope)
-            with self._lease_mutex:
-                self._lease_scopes[operation_id] = scope
-
-        with self._held_leases(operation_id, message, acquire):
-            yield
-
-    @contextmanager
-    def _held_leases(
-        self, operation_id: str, message: str, acquire: Callable[[], None]
-    ) -> Iterator[None]:
-        held = False
-        keeper: tuple[threading.Event, threading.Thread] | None = None
-        try:
-            self._advance(
-                operation_id, OperationPhase.LOCKING, "acquiring_locks", message
+        record = self.journal.get_deployment(deployment_id)
+        if record is None:
+            raise OwnershipConflict(
+                "unknown_managed_conflict",
+                f"Node {node_id} reports unknown managed deployment {deployment_id!r}.",
+                "Reconcile the controller journal before attempting a switch.",
             )
-            acquire()
-            held = True
-            keeper = self._start_lease_keeper(operation_id)
-            yield
-        finally:
-            if keeper is not None:
-                stop, thread = keeper
-                stop.set()
-                thread.join(timeout=1.0)
-            with self._lease_mutex:
-                self._lease_scopes.pop(operation_id, None)
-            if held:
-                self.journal.release_locks(operation_id)
+        return record
 
-    def _acquire(
-        self,
-        spec: DeploymentSpec,
-        operation_id: str,
-        extra_node_ids: Iterable[str] = (),
+    def _stop_replaced(
+        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
     ) -> None:
-        """Acquire, or extend, this operation's leases all-or-nothing.
-
-        Extending keeps every lease already held. A live lease of another
-        operation on any requested resource raises ``LockConflict`` before the
-        journal records a new one, so a refused extension mutates nothing.
-        """
-        with self._lease_mutex:
-            held = self._lease_scopes.get(operation_id, ())
-        node_ids = tuple(sorted(set(spec.node_ids).union(extra_node_ids, held)))
-        self._renew(operation_id, node_ids)
-        with self._lease_mutex:
-            self._lease_scopes[operation_id] = node_ids
-
-    def _renew(self, operation_id: str, node_ids: Sequence[str]) -> None:
-        self.journal.acquire_locks(operation_id, node_ids, lease_seconds=_LEASE_SECONDS)
-
-    def _heartbeat(self, operation_id: str) -> None:
-        with self._lease_mutex:
-            node_ids = self._lease_scopes.get(operation_id)
-        if node_ids is not None:
-            self._renew(operation_id, node_ids)
-
-    def _start_lease_keeper(
-        self, operation_id: str
-    ) -> tuple[threading.Event, threading.Thread]:
-        stop = threading.Event()
-
-        def keep_alive() -> None:
-            while not stop.wait(_LEASE_RENEW_SECONDS):
-                try:
-                    self._heartbeat(operation_id)
-                except Exception:
-                    # The foreground operation remains authoritative and will
-                    # surface journal/transport failure at its next checkpoint.
-                    return
-
-        thread = threading.Thread(
-            target=keep_alive, name=f"lease-{operation_id[:8]}", daemon=True
+        """Drain, then stop every rank of each replaced deployment."""
+        ranks = _ranks_of(progress.replaced)
+        if not ranks:
+            return
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.DRAINING,
+            code="draining_conflicts",
+            message="Draining conflicting managed deployments.",
         )
-        thread.start()
-        return stop, thread
+        self._drain_ranks(
+            ranks, "Resolve drain failure before stopping the deployment."
+        )
+        node_ids = sorted({assignment.node_id for _, assignment in ranks})
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.STOPPING_CONFLICTS,
+            code="stopping_conflicts",
+            message="Stopping conflicting managed deployments on "
+            f"{', '.join(node_ids)}.",
+        )
+        for replaced, assignment in sorted(ranks, key=_serving_first):
+            _require_ok(
+                self.transport.stop(
+                    assignment.node_id,
+                    replaced.deployment_id,
+                    timeout_seconds=spec.stop_timeout_seconds,
+                    force=False,
+                ),
+                "Verify the named unit and stop it safely before starting "
+                "another model.",
+            )
+            progress.mutated = True
+            self.heartbeat(operation_id)
 
-    def _advance(
-        self, operation_id: str, phase: OperationPhase, code: str, message: str
+    def _verify_released_before_start(
+        self,
+        operation_id: str,
+        spec: DeploymentSpec,
+        replaced: Sequence[DeploymentSpec],
+    ) -> None:
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.VERIFYING_STOPPED,
+            code="verifying_memory_release",
+            message="Verifying processes, endpoints, aliases, and memory are released "
+            "before start.",
+        )
+        self._verifier.wait_released(operation_id, spec)
+        # Outside the new placement only the replaced deployment must be gone,
+        # proven with the release checks its own unload would use.
+        for previous in replaced:
+            self._verifier.wait_released(
+                operation_id,
+                previous,
+                [
+                    node_id
+                    for node_id in previous.node_ids
+                    if node_id not in spec.node_ids
+                ],
+            )
+
+    def _record_handover(
+        self,
+        operation_id: str,
+        spec: DeploymentSpec,
+        replaced: Sequence[DeploymentSpec],
+    ) -> None:
+        """Record the proven stops before the start.
+
+        The journal then never shows two ready owners of one node. A rollback
+        restores the replaced deployments to ready.
+        """
+        for previous in replaced:
+            if previous.deployment_id != spec.deployment_id:
+                self._save_deployment(
+                    operation_id, previous, desired="stopped", observed="stopped"
+                )
+        self._save_deployment(operation_id, spec, desired="ready", observed="starting")
+
+    def _rollback_load(
+        self,
+        operation_id: str,
+        spec: DeploymentSpec,
+        progress: _Progress,
+        original_error: OperationError,
     ) -> OperationRecord:
-        return self.journal.advance(
-            operation_id, phase=phase, code=code, message=message
+        """Stop the partial new deployment and restore the replaced ones."""
+        problems: list[str] = []
+        try:
+            self.journal.advance(
+                operation_id,
+                phase=OperationPhase.ROLLING_BACK,
+                code="rollback_started",
+                message="Cleaning up partial deployment and restoring prior placement.",
+            )
+            self._stop_started_ranks(
+                operation_id, progress.started, problems, label="partial deployment"
+            )
+            for previous in progress.replaced:
+                self._restore_previous(operation_id, previous)
+        except Exception as error:
+            # Rollback must report any uncertainty, never hide it.
+            problems.append(str(error))
+
+        self._save_deployment(operation_id, spec, desired="stopped", observed="failed")
+        evidence: dict[str, Any] = {}
+        if isinstance(original_error, CompletionCanaryFailed):
+            evidence["completion_canary"] = original_error.evidence
+        if problems:
+            return self.journal.finish_with_error(
+                operation_id,
+                OperationError(
+                    "rollback_incomplete",
+                    f"{original_error.message} Rollback could not be proven: "
+                    f"{_sentences(problems)}",
+                    "Do not start another deployment. Inspect every affected node and "
+                    "run reconciliation.",
+                ),
+                needs_attention=True,
+                result=evidence or None,
+            )
+        return self.journal.finish_with_error(
+            operation_id,
+            original_error,
+            result={
+                "deployment_id": spec.deployment_id,
+                "rollback": "restored",
+                **evidence,
+            },
+        )
+
+    def _restore_previous(self, operation_id: str, spec: DeploymentSpec) -> None:
+        """Start a replaced deployment again, workers first, and prove it ready."""
+        for assignment in sorted(
+            spec.assignments, key=lambda item: (not item.is_worker, item.node_id)
+        ):
+            _require_ok(
+                self.transport.start(assignment.node_id, spec, assignment),
+                "Prior placement restoration failed. Inspect the node before another "
+                "mutation.",
+            )
+        self._verifier.wait_ready(operation_id, spec)
+        self._save_deployment(operation_id, spec, desired="ready", observed="ready")
+
+    def _run_unload(self, operation_id: str, deployment_id: str) -> OperationRecord:
+        deployment = self.journal.get_deployment(deployment_id)
+        if deployment is None:
+            raise OperationError(
+                "unknown_deployment",
+                f"Deployment {deployment_id!r} does not exist.",
+                "Refresh deployments and retry.",
+            )
+        spec = DeploymentSpec.from_dict(deployment.spec)
+        progress = _Progress()
+        with self._leases.hold(
+            operation_id, spec.node_ids, "Acquiring deployment leases."
+        ):
+            try:
+                return self._unload(operation_id, spec, progress)
+            except OperationError as error:
+                return self._finish_failed_stop(operation_id, spec, progress, error)
+
+    def _unload(
+        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
+    ) -> OperationRecord:
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.REFRESHING,
+            code="refreshing_nodes",
+            message="Refreshing deployment ownership.",
+        )
+        observations = self._observe_reachable(spec.node_ids)
+        _require_unload_ownership(spec.deployment_id, observations)
+        if all(
+            observation.deployment_id is None for observation in observations.values()
+        ):
+            # Missing ownership is not stop evidence. Even a genuinely absent
+            # runtime must pass the same release checks as a completed stop.
+            self._verifier.wait_released(operation_id, spec)
+            return self._commit_proven_state(
+                operation_id,
+                spec,
+                "stopped",
+                code="already_stopped",
+                message="Deployment was already absent from every selected node.",
+                result={"already_stopped": True},
+            )
+
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.DRAINING,
+            code="draining_deployment",
+            message="Draining deployment before unload.",
+        )
+        # Every rank, owned or not: a head-script recipe stops its workers from
+        # the head, also after the head container has exited.
+        ranks = _ranks_of([spec])
+        self._drain_ranks(ranks, "Resolve drain failure before retrying unload.")
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.STOPPING_CONFLICTS,
+            code="stopping_deployment",
+            message="Stopping serving roles before worker roles.",
+        )
+        # A failed stop may have been partly applied, so it is not retry-safe.
+        progress.mutated = True
+        self._stop_ranks(operation_id, ranks)
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.VERIFYING_STOPPED,
+            code="verifying_unload",
+            message="Verifying endpoint closure, alias removal, and memory recovery.",
+        )
+        self._verifier.wait_released(operation_id, spec)
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.COMMITTING,
+            code="committing_unload",
+            message="Persisting stopped deployment state.",
+        )
+        return self._commit_proven_state(
+            operation_id,
+            spec,
+            "stopped",
+            message="Deployment is stopped and memory release is verified.",
+        )
+
+    def _run_recover(self, operation_id: str, spec: DeploymentSpec) -> OperationRecord:
+        progress = _Progress()
+        with self._leases.hold(
+            operation_id, spec.node_ids, "Acquiring recovery leases."
+        ):
+            try:
+                return self._recover(operation_id, spec, progress)
+            except OperationError as error:
+                return self._finish_failed_stop(operation_id, spec, progress, error)
+
+    def _recover(
+        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
+    ) -> OperationRecord:
+        """Reset an exactly recognized reviewed placement to its idle baseline."""
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.REFRESHING,
+            code="refreshing_nodes",
+            message="Refreshing recovery targets.",
+        )
+        self._observe_reachable(spec.node_ids)
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.PREFLIGHTING,
+            code="recovery_identity_check",
+            message="Proving reviewed runtime identity on every target.",
+        )
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.SNAPSHOTTING,
+            code="recovery_scope_recorded",
+            message="Recording the reviewed recovery scope.",
+        )
+        self.journal.record_previous_placement(
+            operation_id,
+            {
+                "recovery_profile_id": spec.profile_id,
+                "observed_node_ids": list(spec.node_ids),
+            },
+        )
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.STOPPING_CONFLICTS,
+            code="recovering_baseline",
+            message="Stopping only the reviewed deployment recipe.",
+        )
+        progress.mutated = True
+        _require_ok(
+            self.transport.recover(spec),
+            "Inspect the reviewed recipe identity. Recovery will not stop unknown "
+            "processes.",
+        )
+        self.journal.advance(
+            operation_id,
+            phase=OperationPhase.VERIFYING_STOPPED,
+            code="verifying_recovery",
+            message="Verifying process, endpoint, alias, memory, and swap baseline.",
+        )
+        self._verifier.wait_released(operation_id, spec)
+        return self._commit_proven_state(
+            operation_id,
+            spec,
+            "stopped",
+            code="recovery_succeeded",
+            message="Reviewed placement is stopped and the node baseline is verified.",
+            result={"recovered": True},
+        )
+
+    def _require_preflight(self, specs: Sequence[DeploymentSpec]) -> None:
+        failures = [failure for spec in specs for failure in self.preflight(spec)]
+        if failures:
+            raise PreflightFailed(failures)
+
+    def _observe_reachable(self, node_ids: Sequence[str]) -> dict[str, NodeObservation]:
+        observations = {
+            node_id: self.transport.observe(node_id) for node_id in node_ids
+        }
+        _require_reachable(observations)
+        return observations
+
+    def _start_ranks(
+        self,
+        operation_id: str,
+        ranks: Sequence[_Rank],
+        started: list[_Rank],
+        *,
+        worker_event: _Event,
+        serving_event: _Event,
+        remediation: str,
+    ) -> None:
+        """Start the workers, then the serving ranks; add each one to ``started``."""
+        workers = [rank for rank in ranks if rank.assignment.is_worker]
+        serving = [rank for rank in ranks if not rank.assignment.is_worker]
+        for phase, (code, message), batch in (
+            (OperationPhase.STARTING_WORKERS, worker_event, workers),
+            (OperationPhase.STARTING_HEAD, serving_event, serving),
+        ):
+            if not batch:
+                continue
+            self.journal.advance(operation_id, phase=phase, code=code, message=message)
+            for rank in batch:
+                # Recorded before the call: a remote start can succeed and then
+                # lose its SSH response.
+                started.append(rank)
+                spec, assignment = rank
+                _require_ok(
+                    self.transport.start(assignment.node_id, spec, assignment),
+                    remediation,
+                )
+                self.heartbeat(operation_id)
+
+    def _drain_ranks(self, ranks: Iterable[_Rank], remediation: str) -> None:
+        for spec, assignment in ranks:
+            _require_ok(
+                self.transport.drain(assignment.node_id, spec.deployment_id),
+                remediation,
+            )
+
+    def _stop_ranks(self, operation_id: str, ranks: Iterable[_Rank]) -> None:
+        """Stop the serving ranks, then the workers."""
+        for spec, assignment in sorted(ranks, key=_serving_first):
+            _require_ok(
+                self._stop_escalating(spec, assignment.node_id),
+                "Inspect the named unit. Do not use broad process matching.",
+            )
+            self.heartbeat(operation_id)
+
+    def _stop_started_ranks(
+        self,
+        operation_id: str,
+        started: Sequence[_Rank],
+        problems: list[str],
+        *,
+        label: str = "",
+    ) -> None:
+        """Stop ranks in reverse start order; add each failure to ``problems``."""
+        for spec, assignment in reversed(started):
+            result = self._stop_escalating(spec, assignment.node_id)
+            if not result.ok:
+                problems.append(
+                    f"could not stop {label or spec.deployment_id} on "
+                    f"{assignment.node_id}: {result.message}"
+                )
+        for spec, assignment in started:
+            try:
+                self._verifier.wait_released(operation_id, spec, [assignment.node_id])
+            except OperationError as error:
+                problems.append(error.message)
+
+    def _stop_escalating(self, spec: DeploymentSpec, node_id: str) -> CommandResult:
+        """Stop one rank gracefully, then by force; both stop only that deployment.
+
+        Force follows at once: the graceful stop has already waited out its timeout.
+        """
+        result = self.transport.stop(
+            node_id,
+            spec.deployment_id,
+            timeout_seconds=spec.stop_timeout_seconds,
+            force=False,
+        )
+        if not result.ok:
+            result = self.transport.stop(
+                node_id,
+                spec.deployment_id,
+                timeout_seconds=spec.stop_timeout_seconds,
+                force=True,
+            )
+        return result
+
+    def _commit_proven_state(
+        self,
+        operation_id: str,
+        spec: DeploymentSpec,
+        state: str,
+        *,
+        code: str = "operation_succeeded",
+        message: str,
+        result: Mapping[str, Any] | None = None,
+    ) -> OperationRecord:
+        """End an operation that proved the deployment ``ready`` or ``stopped``."""
+        self._save_deployment(operation_id, spec, desired=state, observed=state)
+        return self.journal.finish(
+            operation_id,
+            state=OperationState.SUCCEEDED,
+            code=code,
+            message=message,
+            result={"deployment_id": spec.deployment_id, **(result or {})},
+        )
+
+    def _finish_failed_stop(
+        self,
+        operation_id: str,
+        spec: DeploymentSpec,
+        progress: _Progress,
+        error: OperationError,
+    ) -> OperationRecord:
+        """End a failed unload or recovery.
+
+        Once a stop was tried, some ranks may be down, so the state is ``unknown``.
+        """
+        if progress.mutated:
+            self._save_deployment(
+                operation_id, spec, desired="stopped", observed="unknown"
+            )
+        return self.journal.finish_with_error(
+            operation_id, error, needs_attention=progress.mutated
         )
 
     def _save_deployment(
-        self,
-        spec: DeploymentSpec,
-        operation_id: str,
-        *,
-        desired_state: str,
-        observed_state: str,
-    ) -> DeploymentRecord:
-        existing = self.journal.get_deployment(spec.deployment_id)
+        self, operation_id: str, spec: DeploymentSpec, *, desired: str, observed: str
+    ) -> None:
         now = utc_now()
-        return self.journal.save_deployment(
+        self.journal.save_deployment(
             DeploymentRecord(
                 id=spec.deployment_id,
                 profile_id=spec.profile_id,
                 expected_alias=spec.expected_alias,
                 node_ids=spec.node_ids,
-                desired_state=desired_state,
-                observed_state=observed_state,
+                desired_state=desired,
+                observed_state=observed,
                 spec=spec.to_dict(),
                 endpoint=spec.endpoint,
                 owning_operation_id=operation_id,
-                created_at=existing.created_at if existing else now,
+                created_at=now,
                 updated_at=now,
             )
         )
 
-    def _mark_uncertain(self, spec: DeploymentSpec, operation_id: str) -> None:
-        """Record that a failed stop may have left the deployment partly running."""
-        self._save_deployment(
-            spec, operation_id, desired_state="stopped", observed_state="unknown"
+
+def _ranks_of(specs: Iterable[DeploymentSpec]) -> list[_Rank]:
+    return [
+        _Rank(spec, assignment) for spec in specs for assignment in spec.assignments
+    ]
+
+
+def _serving_first(rank: _Rank) -> tuple[bool, str]:
+    return (rank.assignment.is_worker, rank.assignment.node_id)
+
+
+def _sentences(problems: Iterable[str]) -> str:
+    return " ".join(problem.rstrip(".") + "." for problem in problems)
+
+
+def _require_ok(result: CommandResult, remediation: str) -> None:
+    if not result.ok:
+        raise OperationError(
+            result.code or "transport_failed",
+            result.message or "Transport command failed.",
+            remediation,
         )
 
-    def _stop_escalating(
-        self, node_id: str, deployment_id: str, timeout_seconds: float
-    ) -> CommandResult:
-        result = self.transport.stop(
-            node_id, deployment_id, timeout_seconds=timeout_seconds, force=False
+
+def _require_reachable(observations: Mapping[str, NodeObservation]) -> None:
+    unreachable = [
+        node_id
+        for node_id, observation in observations.items()
+        if not observation.reachable
+    ]
+    if unreachable:
+        raise OperationError(
+            "node_unreachable",
+            f"Nodes are unreachable: {', '.join(unreachable)}.",
+            "Restore transport connectivity and refresh observations before retrying.",
         )
-        if not result.ok:
-            # ``stop`` has already observed its bounded graceful timeout;
-            # escalation is narrow and still bound to the named deployment.
-            result = self.transport.stop(
-                node_id, deployment_id, timeout_seconds=timeout_seconds, force=True
+
+
+def _require_unload_ownership(
+    deployment_id: str, observations: Mapping[str, NodeObservation]
+) -> None:
+    """Refuse an unload unless every observed workload is this deployment."""
+    for node_id, observation in observations.items():
+        if observation.deployment_id not in {None, deployment_id}:
+            raise OwnershipConflict(
+                "ownership_mismatch",
+                f"Node {node_id} is now owned by "
+                f"{observation.deployment_id!r}, not {deployment_id!r}.",
+                "Do not stop it automatically. Reconcile the deployment and "
+                "inspect the node.",
             )
-        return result
-
-    @staticmethod
-    def _require_ok(result: CommandResult, remediation: str) -> None:
-        if not result.ok:
-            raise OperationError(
-                result.code or "transport_failed",
-                result.message or "Transport command failed.",
-                remediation,
+        if observation.shows_workload and (
+            not observation.managed or not observation.deployment_id
+        ):
+            raise OwnershipConflict(
+                "unmanaged_deployment",
+                f"Node {node_id} reports the deployment as unmanaged.",
+                "Use the documented migration/maintenance procedure. Generic "
+                "unload will not kill it.",
             )
-
-
-def _serving_first(assignment: NodeAssignment) -> tuple[bool, str]:
-    return (assignment.is_worker, assignment.node_id)

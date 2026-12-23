@@ -4,8 +4,7 @@
 """Pinned journal traces of the lifecycle flows against fake nodes.
 
 Event codes, phases, messages, results and the order of transport calls are an
-operator-visible contract. A deliberate change updates the fixture in the same
-commit; regenerate it with::
+operator-visible contract. Regenerate the fixture in the commit that changes one::
 
     DGX_UPDATE_TRACE_GOLDENS=1 python -m pytest \\
         tests/integration/test_operation_traces.py
@@ -25,10 +24,10 @@ from unittest.mock import patch
 
 from lifecycle_fakes import (
     CANARY,
+    HEAD_AND_WORKER,
     ExitedContainer,
     FailingNewStart,
-    execute_load,
-    execute_unload,
+    fake_nodes,
 )
 from lifecycle_fakes import spec as lifecycle_spec
 
@@ -42,7 +41,7 @@ from controller.orchestrator import OperationOrchestrator
 from controller.persistence import OperationJournal
 from controller.reconcile import Reconciler
 from controller.transport.base import NodeObservation, UnitState
-from controller.transport.fake import FakeNode, FakeNodeTransport
+from controller.transport.fake import FakeNodeTransport
 
 GOLDEN = Path(__file__).resolve().parents[1] / "fixtures" / "lifecycle" / "traces.json"
 UPDATE = os.environ.get("DGX_UPDATE_TRACE_GOLDENS") == "1"
@@ -56,7 +55,6 @@ def spec(
     """A traced deployment: one-second waits poll each node three times."""
     return lifecycle_spec(
         deployment_id,
-        f"{deployment_id}-alias",
         *assignments,
         **{"post_stop_free": 32, "startup_timeout": 1, "stop_timeout": 1, **options},
     )
@@ -67,12 +65,7 @@ class Harness:
 
     def __init__(self, transport: FakeNodeTransport | None = None) -> None:
         self.journal = OperationJournal()
-        self.transport = transport or FakeNodeTransport(
-            {
-                node_id: FakeNode(node_id, baseline_free_memory_bytes=32)
-                for node_id in ("node-a", "node-b")
-            }
-        )
+        self.transport = transport or FakeNodeTransport(fake_nodes("node-a", "node-b"))
         self.clock = 0.0
         self.engine = OperationOrchestrator(
             self.journal,
@@ -87,21 +80,21 @@ class Harness:
     def _sleep(self, seconds: float) -> None:
         self.clock += seconds
 
-    def load(self, deployment: DeploymentSpec, key: str) -> OperationRecord:
-        return self._track(execute_load(self.engine, deployment, idempotency_key=key))
+    def load(self, deployment: DeploymentSpec, key: str) -> None:
+        queued, _ = self.engine.submit_load(deployment, idempotency_key=key)
+        self._run(queued)
 
-    def unload(self, deployment_id: str, key: str) -> OperationRecord:
-        return self._track(
-            execute_unload(self.engine, deployment_id, idempotency_key=key)
-        )
+    def unload(self, deployment_id: str, key: str) -> None:
+        queued, _ = self.engine.submit_unload(deployment_id, idempotency_key=key)
+        self._run(queued)
 
-    def recover(self, deployment: DeploymentSpec, key: str) -> OperationRecord:
+    def recover(self, deployment: DeploymentSpec, key: str) -> None:
         queued, _ = self.engine.submit_recover(deployment, idempotency_key=key)
-        return self._track(self.engine.run(queued.id))
+        self._run(queued)
 
-    def _track(self, operation: OperationRecord) -> OperationRecord:
-        self.operations.append(operation)
-        return operation
+    def _run(self, queued: OperationRecord) -> None:
+        self.operations.append(queued)
+        self.engine.run(queued.id)
 
     def trace(self) -> dict[str, Any]:
         operations = []
@@ -162,14 +155,14 @@ def _normalise(trace: dict[str, Any]) -> dict[str, Any]:
 
 def _idle_load_and_unload() -> Harness:
     harness = Harness()
-    harness.load(spec("dep-a", NodeAssignment("node-a")), "load")
+    harness.load(spec("dep-a"), "load")
     harness.unload("dep-a", "unload")
     return harness
 
 
 def _already_ready_load() -> Harness:
     harness = Harness()
-    deployment = spec("ready", NodeAssignment("node-a"))
+    deployment = spec("ready")
     harness.transport.seed_deployment(
         "node-a", deployment_id="ready", alias="ready-alias", memory_bytes=8
     )
@@ -179,49 +172,29 @@ def _already_ready_load() -> Harness:
 
 def _single_node_switch() -> Harness:
     harness = Harness()
-    harness.load(spec("old", NodeAssignment("node-a"), required_memory=19), "old")
-    harness.load(
-        spec("new", NodeAssignment("node-a"), required_memory=16, minimum_free=16),
-        "switch",
-    )
+    harness.load(spec("old", required_memory=19), "old")
+    harness.load(spec("new", required_memory=16, minimum_free=16), "switch")
     return harness
 
 
 def _cluster_to_single_switch() -> Harness:
     harness = Harness()
-    harness.load(
-        spec(
-            "tp", NodeAssignment("node-a", "head"), NodeAssignment("node-b", "worker")
-        ),
-        "tp",
-    )
-    harness.load(spec("single", NodeAssignment("node-a")), "switch")
+    harness.load(spec("tp", *HEAD_AND_WORKER), "tp")
+    harness.load(spec("single"), "switch")
     return harness
 
 
 def _failed_start_restores_prior() -> Harness:
-    harness = Harness(
-        FailingNewStart(
-            {
-                node_id: FakeNode(node_id, baseline_free_memory_bytes=32)
-                for node_id in ("node-a", "node-b")
-            }
-        )
-    )
-    harness.load(
-        spec(
-            "tp", NodeAssignment("node-a", "head"), NodeAssignment("node-b", "worker")
-        ),
-        "tp",
-    )
-    harness.load(spec("single", NodeAssignment("node-a")), "switch")
+    harness = Harness(FailingNewStart(fake_nodes("node-a", "node-b")))
+    harness.load(spec("tp", *HEAD_AND_WORKER), "tp")
+    harness.load(spec("single"), "switch")
     return harness
 
 
 def _wrong_alias_rolls_back() -> Harness:
     harness = Harness()
     harness.transport.node("node-a").alias_override = "wrong-model"
-    harness.load(spec("wrong", NodeAssignment("node-a")), "load")
+    harness.load(spec("wrong"), "load")
     return harness
 
 
@@ -229,26 +202,19 @@ def _rollback_cannot_stop() -> Harness:
     harness = Harness()
     harness.transport.node("node-a").alias_override = "wrong-model"
     harness.transport.node("node-a").fail_stop = True
-    harness.load(spec("stuck", NodeAssignment("node-a")), "load")
+    harness.load(spec("stuck"), "load")
     return harness
 
 
 def _cluster_head_start_fails() -> Harness:
     harness = Harness()
     harness.transport.node("node-a").fail_start = True
-    harness.load(
-        spec(
-            "tp", NodeAssignment("node-a", "head"), NodeAssignment("node-b", "worker")
-        ),
-        "load",
-    )
+    harness.load(spec("tp", *HEAD_AND_WORKER), "load")
     return harness
 
 
 def _exited_container_fails_readiness() -> Harness:
-    harness = Harness(
-        ExitedContainer({"node-a": FakeNode("node-a", baseline_free_memory_bytes=32)})
-    )
+    harness = Harness(ExitedContainer(fake_nodes("node-a")))
     harness.load(spec("exited", NodeAssignment("node-a", "head")), "load")
     return harness
 
@@ -266,9 +232,7 @@ def _launcher_failure_fails_readiness() -> Harness:
                 )
             return observed
 
-    harness = Harness(
-        FailedLauncher({"node-a": FakeNode("node-a", baseline_free_memory_bytes=32)})
-    )
+    harness = Harness(FailedLauncher(fake_nodes("node-a")))
     harness.load(spec("launcher", NodeAssignment("node-a", "head")), "load")
     return harness
 
@@ -278,7 +242,7 @@ def _unmanaged_conflict_refused() -> Harness:
     harness.transport.seed_deployment(
         "node-a", deployment_id="foreign", alias="foreign", managed=False
     )
-    harness.load(spec("wanted", NodeAssignment("node-a")), "load")
+    harness.load(spec("wanted"), "load")
     return harness
 
 
@@ -291,14 +255,14 @@ def _lock_conflict_refused() -> Harness:
         node_ids=["node-a"],
     )
     harness.journal.acquire_locks(other.id, ["node-a"], cluster=False)
-    harness.load(spec("blocked", NodeAssignment("node-a")), "load")
+    harness.load(spec("blocked"), "load")
     return harness
 
 
 def _preflight_failure_refused() -> Harness:
     harness = Harness()
     harness.transport.node("node-a").preflight_failures = {"script_hash": "mismatch"}
-    harness.load(spec("dep-a", NodeAssignment("node-a")), "load")
+    harness.load(spec("dep-a"), "load")
     harness.load(
         spec("dep-b", NodeAssignment("node-b"), canary={**CANARY, "max_tokens": "1"}),
         "bad-canary",
@@ -309,13 +273,13 @@ def _preflight_failure_refused() -> Harness:
 def _unreachable_node_refused() -> Harness:
     harness = Harness()
     harness.transport.node("node-a").reachable = False
-    harness.load(spec("dep-a", NodeAssignment("node-a")), "load")
+    harness.load(spec("dep-a"), "load")
     return harness
 
 
 def _partial_unload_needs_attention() -> Harness:
     harness = Harness()
-    harness.load(spec("dep-a", NodeAssignment("node-a")), "load")
+    harness.load(spec("dep-a"), "load")
     harness.transport.node("node-a").fail_stop = True
     harness.unload("dep-a", "unload")
     return harness
@@ -323,7 +287,7 @@ def _partial_unload_needs_attention() -> Harness:
 
 def _absent_unload_checks_memory() -> Harness:
     harness = Harness()
-    harness.load(spec("dep-a", NodeAssignment("node-a")), "load")
+    harness.load(spec("dep-a"), "load")
     harness.transport.stop("node-a", "dep-a", timeout_seconds=0)
     harness.transport.node("node-a").active_memory_bytes = 31
     harness.unload("dep-a", "low-memory")
@@ -334,7 +298,7 @@ def _absent_unload_checks_memory() -> Harness:
 
 def _unload_ownership_refused() -> Harness:
     harness = Harness()
-    harness.load(spec("dep-a", NodeAssignment("node-a")), "load")
+    harness.load(spec("dep-a"), "load")
     harness.transport.stop("node-a", "dep-a", timeout_seconds=0)
     harness.transport.seed_deployment(
         "node-a", deployment_id="other", alias="other", managed=True
@@ -360,9 +324,7 @@ def _cluster_unload_stops_head_first() -> Harness:
 
 def _recovery_resets_and_refuses() -> Harness:
     harness = Harness()
-    orphan = spec(
-        "orphan", NodeAssignment("node-a", "head"), NodeAssignment("node-b", "worker")
-    )
+    orphan = spec("orphan", *HEAD_AND_WORKER)
     for node_id in ("node-a", "node-b"):
         harness.transport.seed_deployment(
             node_id,
@@ -383,9 +345,9 @@ def _recovery_resets_and_refuses() -> Harness:
 def _canary_pass_and_failing_switch() -> Harness:
     harness = Harness()
     harness.transport.node("node-a").canary_finish_reason = "length"
-    harness.load(spec("first", NodeAssignment("node-a"), canary=dict(CANARY)), "ok")
+    harness.load(spec("first", canary=CANARY), "ok")
     harness.transport.node("node-a").canary_completion_tokens = 0
-    harness.load(spec("second", NodeAssignment("node-a"), canary=dict(CANARY)), "bad")
+    harness.load(spec("second", canary=CANARY), "bad")
     return harness
 
 
@@ -396,7 +358,7 @@ def _cluster_canary_targets_head() -> Harness:
             "tp",
             NodeAssignment("node-b", "worker"),
             NodeAssignment("node-a", "head"),
-            canary=dict(CANARY),
+            canary=CANARY,
         ),
         "load",
     )
@@ -405,8 +367,8 @@ def _cluster_canary_targets_head() -> Harness:
 
 def _reconcile_resolves_interrupted_work() -> Harness:
     harness = Harness()
-    harness.load(spec("old", NodeAssignment("node-a")), "old")
-    harness.load(spec("new", NodeAssignment("node-a")), "switch")
+    harness.load(spec("old"), "old")
+    harness.load(spec("new"), "switch")
     stale = harness.journal.get_deployment("old")
     assert stale is not None
     harness.journal.save_deployment(

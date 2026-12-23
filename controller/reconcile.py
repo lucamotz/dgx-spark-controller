@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Restart reconciliation for durable operations and observed deployments."""
+"""Settle journaled deployments and interrupted operations from fresh observations."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from controller.transport.base import NodeObservation, NodeTransport
 
 @dataclass(frozen=True)
 class ReconciliationReport:
-    """Result of a read/repair pass; no unmanaged process is ever killed."""
+    """What one reconciliation proved, by deployment, node and operation ID."""
 
     ready_deployments: tuple[str, ...]
     stopped_deployments: tuple[str, ...]
@@ -34,11 +34,10 @@ class ReconciliationReport:
 
 
 class Reconciler:
-    """Rebuild controller state from transport observations after process restart.
+    """Rebuild the journal's view of the nodes, for example after a restart.
 
-    Only a deployment matching a known persisted specification is adopted.  Other
-    observed processes are returned as unmanaged evidence for an operator and are
-    intentionally left alone.
+    Only a deployment that matches a journaled specification is adopted. Any
+    other process is reported as unmanaged and left alone.
     """
 
     def __init__(
@@ -50,16 +49,12 @@ class Reconciler:
     ) -> None:
         self.journal = journal
         self.transport = transport
-        # Operations still executing in this process are alive, not interrupted;
-        # never resolve them.
+        # Operations still executing in this process are not interrupted.
         self._live_operations = live_operations
 
     def reconcile(self, node_ids: Sequence[str]) -> ReconciliationReport:
-        """Refresh known placements.
-
-        Interrupted operations are terminally resolved when provable.
-        """
-        deployments = self.journal.list_deployments(include_stopped=True)
+        """Observe the nodes, then settle deployments and interrupted operations."""
+        deployments = self.journal.list_deployments()
         live = set(self._live_operations())
         interrupted = [
             operation
@@ -69,10 +64,10 @@ class Reconciler:
             if operation.id not in live and operation.action not in RECIPE_ACTIONS
         ]
         observations = {
-            node_id: self._safe_observe(node_id) for node_id in set(node_ids)
+            node_id: self._observe_or_none(node_id) for node_id in set(node_ids)
         }
-        # Build this before evaluating state so an older stopped entry can
-        # recognize a newer known replacement regardless of journal ordering.
+        # Complete before the loop over the deployments: an older stopped entry
+        # must recognize a newer replacement, whatever the journal order.
         known_by_node = _known_deployments_by_node(deployments, interrupted)
         ready, stopped, uncertain = self._refresh_deployments(
             deployments, observations, known_by_node
@@ -102,18 +97,12 @@ class Reconciler:
         uncertain: list[str] = []
         for deployment in deployments:
             spec = DeploymentSpec.from_dict(deployment.spec)
-            deployment_observations = {
-                node_id: observations.get(node_id) for node_id in spec.node_ids
-            }
-            status = self._status_for(spec, deployment_observations)
+            status = _observed_status(spec, observations)
             if status == "ready":
                 self._save_observed(deployment, "ready", desired_state="ready")
                 ready.append(deployment.id)
-            elif self._deployment_was_replaced_by_known_managed(
-                deployment, deployment_observations, known_by_node
-            ):
-                # A known managed replacement proves a switch superseded this
-                # placement, so it is no longer wanted either.
+            elif _was_replaced(spec, observations, known_by_node):
+                # A switch superseded it, so it is no longer wanted either.
                 self._save_observed(deployment, "stopped", desired_state="stopped")
                 stopped.append(deployment.id)
             elif status == "stopped":
@@ -149,7 +138,7 @@ class Reconciler:
         completed: list[str] = []
         needs_attention: list[str] = []
         for operation in operations:
-            if self._operation_success_is_proven(operation, observations):
+            if self._success_is_proven(operation, observations):
                 self.journal.finish(
                     operation.id,
                     state=OperationState.SUCCEEDED,
@@ -180,103 +169,95 @@ class Reconciler:
             self.journal.release_locks(operation.id)
         return completed, needs_attention
 
-    def _safe_observe(self, node_id: str) -> NodeObservation | None:
+    def _observe_or_none(self, node_id: str) -> NodeObservation | None:
         try:
             return self.transport.observe(node_id)
         except Exception:
             return None
 
-    @staticmethod
-    def _status_for(
-        spec: DeploymentSpec, observations: Mapping[str, NodeObservation | None]
-    ) -> str:
-        all_absent = True
-        all_ready = True
-        for assignment in spec.assignments:
-            observation = observations.get(assignment.node_id)
-            if observation is None or not observation.reachable:
-                return "unknown"
-            if observation.ready_for_assignment(assignment, spec):
-                all_absent = False
-                continue
-            all_ready = False
-            if observation.shows_workload:
-                return "unknown"
-        if all_ready:
-            return "ready"
-        return "stopped" if all_absent else "unknown"
-
-    @staticmethod
-    def _deployment_was_replaced_by_known_managed(
-        deployment: DeploymentRecord,
-        observations: Mapping[str, NodeObservation | None],
-        known_by_node: Mapping[str, set[str]],
-    ) -> bool:
-        """Mark a historical placement stopped when a known replacement is live.
-
-        Reconciliation intentionally does not infer ownership from a port or a
-        process name.  It may make this narrow historical-state exception only
-        when every observed active process is explicitly controller-managed and
-        identified as another persisted deployment on that node.
-        """
-        deployment_id = deployment.id
-        replacement_seen = False
-        for node_id, observation in observations.items():
-            if observation is None or not observation.reachable:
-                return False
-            if not observation.shows_workload:
-                continue
-            if (
-                observation.managed
-                and observation.deployment_id
-                and observation.deployment_id != deployment_id
-                and observation.deployment_id in known_by_node.get(node_id, set())
-            ):
-                replacement_seen = True
-                continue
-            return False
-        return replacement_seen
-
-    def _operation_success_is_proven(
+    def _success_is_proven(
         self,
         operation: OperationRecord,
         observations: Mapping[str, NodeObservation | None],
     ) -> bool:
-        # Other tools and versions also write the journal, so a request may lack
-        # the fields read here; such an operation is not proven.
-        if operation.action == OperationAction.LOAD:
-            try:
-                spec = DeploymentSpec.from_dict(operation.request["deployment"])
-            except (KeyError, TypeError, ValueError):
+        try:
+            spec = self._target_spec(operation)
+        except (KeyError, TypeError, ValueError):
+            # Other tools and versions also write the journal, so a request may
+            # lack the fields read here; such an operation is not proven.
+            return False
+        if spec is None:
+            return False
+        if operation.action is OperationAction.LOAD:
+            return _observed_status(spec, observations) == "ready"
+        for node_id in spec.node_ids:
+            observation = observations.get(node_id)
+            if observation is None or not observation.stopped_for(
+                spec.deployment_id, spec.stopped_free_memory_bytes
+            ):
                 return False
-            return (
-                self._status_for(
-                    spec,
-                    {node_id: observations.get(node_id) for node_id in spec.node_ids},
-                )
-                == "ready"
+        return True
+
+    def _target_spec(self, operation: OperationRecord) -> DeploymentSpec | None:
+        """The placement a load, unload or recovery works on."""
+        if operation.action in {OperationAction.LOAD, OperationAction.RECOVER}:
+            return DeploymentSpec.from_dict(operation.request["deployment"])
+        if operation.action is OperationAction.UNLOAD:
+            deployment = self.journal.get_deployment(
+                str(operation.request["deployment_id"])
             )
-        if operation.action in {OperationAction.UNLOAD, OperationAction.RECOVER}:
-            try:
-                if operation.action is OperationAction.RECOVER:
-                    spec = DeploymentSpec.from_dict(operation.request["deployment"])
-                else:
-                    deployment = self.journal.get_deployment(
-                        str(operation.request["deployment_id"])
-                    )
-                    if deployment is None:
-                        return False
-                    spec = DeploymentSpec.from_dict(deployment.spec)
-            except (KeyError, TypeError, ValueError):
-                return False
-            minimum = spec.stopped_free_memory_bytes
-            return all(
-                observation is not None
-                and observation.stopped_for(spec.deployment_id, minimum)
-                for node_id in spec.node_ids
-                for observation in (observations.get(node_id),)
-            )
-        return False
+            if deployment is not None:
+                return DeploymentSpec.from_dict(deployment.spec)
+        return None
+
+
+def _observed_status(
+    spec: DeploymentSpec, observations: Mapping[str, NodeObservation | None]
+) -> str:
+    """``ready`` or ``stopped`` when every rank proves it, else ``unknown``."""
+    all_absent = True
+    all_ready = True
+    for assignment in spec.assignments:
+        observation = observations.get(assignment.node_id)
+        if observation is None or not observation.reachable:
+            return "unknown"
+        if observation.ready_for_assignment(assignment, spec):
+            all_absent = False
+            continue
+        all_ready = False
+        if observation.shows_workload:
+            return "unknown"
+    if all_ready:
+        return "ready"
+    return "stopped" if all_absent else "unknown"
+
+
+def _was_replaced(
+    spec: DeploymentSpec,
+    observations: Mapping[str, NodeObservation | None],
+    known_by_node: Mapping[str, set[str]],
+) -> bool:
+    """Whether only other known managed deployments still run on its nodes.
+
+    A port or a process name never proves this: each workload must be managed and
+    identified as another journaled deployment of that node.
+    """
+    replacement_seen = False
+    for node_id in spec.node_ids:
+        observation = observations.get(node_id)
+        if observation is None or not observation.reachable:
+            return False
+        if not observation.shows_workload:
+            continue
+        if (
+            not observation.managed
+            or not observation.deployment_id
+            or observation.deployment_id == spec.deployment_id
+            or observation.deployment_id not in known_by_node.get(node_id, set())
+        ):
+            return False
+        replacement_seen = True
+    return replacement_seen
 
 
 def _known_deployments_by_node(

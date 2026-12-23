@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Explicit projections from reviewed configuration into orchestration records.
+"""Project a reviewed profile and its nodes into a ``DeploymentSpec``.
 
-The HTTP application deals only in profile and node identifiers.  This module is
-the one place where the immutable configuration dataclasses become the smaller,
-durable :class:`~controller.operations.DeploymentSpec` consumed by the
-orchestrator.  Keeping this projection separate makes it impossible for a
-browser request to supply a script, a path, flags, or an SSH invocation.
+This is the only way a request becomes a deployment, so a browser can name a
+profile and nodes but never supply a script, a path, flags or an SSH invocation.
 """
 
 from __future__ import annotations
@@ -24,11 +21,11 @@ MIB = 1024 * 1024
 
 
 class ProjectionError(ControllerError, ValueError):
-    """A safe request/configuration mismatch found before an operation is queued."""
+    """The request does not fit the reviewed configuration."""
 
 
 def validate_placement(profile: ModelProfile, nodes: Sequence[NodeConfig]) -> None:
-    """Prove a requested placement satisfies the reviewed profile selector."""
+    """Require the node count, selector and endpoint port the profile reviewed."""
     if len(nodes) != profile.node_count:
         raise ProjectionError(
             "invalid_placement",
@@ -43,8 +40,9 @@ def validate_placement(profile: ModelProfile, nodes: Sequence[NodeConfig]) -> No
             "A deployment cannot select the same node more than once.",
             "Select each configured node at most once.",
         )
+    selector = profile.node_selector
+    port = profile.endpoint.port
     for node in nodes:
-        selector = profile.node_selector
         if selector.allowed_node_ids and node.node_id not in selector.allowed_node_ids:
             raise ProjectionError(
                 "node_not_allowed",
@@ -70,14 +68,10 @@ def validate_placement(profile: ModelProfile, nodes: Sequence[NodeConfig]) -> No
                 f"{', '.join(sorted(missing_capabilities))}.",
                 "Choose a node matching the reviewed profile capabilities.",
             )
-        if (
-            not node.endpoint_ports.start
-            <= profile.endpoint.port
-            <= node.endpoint_ports.end
-        ):
+        if not node.endpoint_ports.start <= port <= node.endpoint_ports.end:
             raise ProjectionError(
                 "endpoint_not_allowed",
-                f"Profile endpoint port {profile.endpoint.port} is not allowed on node "
+                f"Profile endpoint port {port} is not allowed on node "
                 f"{node.node_id!r}.",
                 "Review the node port range and profile together before retrying.",
             )
@@ -89,13 +83,12 @@ def project_deployment(
     *,
     deployment_id: str,
 ) -> DeploymentSpec:
-    """Build a complete allowlisted deployment spec from reviewed input records."""
+    """Validate a placement and build its deployment spec."""
     validate_placement(profile, nodes)
-    primary_node = next(
+    serving_node = next(
         (node for node in nodes if node.node_id == profile.runner.control_node_id),
         nodes[0],
     )
-    endpoint = endpoint_url(profile, primary_node)
     minimum_before = profile.safety.minimum_free_memory_mib_before_start * MIB
     minimum_after = profile.safety.minimum_free_memory_mib_after_stop * MIB
     required_memory = (
@@ -106,7 +99,6 @@ def project_deployment(
         required_memory = (
             required_memory + profile.node_count - 1
         ) // profile.node_count
-    profile_mapping = _profile_mapping(profile, required_memory)
     return DeploymentSpec(
         deployment_id=deployment_id,
         profile_id=profile.profile_id,
@@ -114,14 +106,14 @@ def project_deployment(
         assignments=tuple(
             NodeAssignment(
                 node.node_id,
-                ("head" if node.node_id == primary_node.node_id else "worker")
+                ("head" if node.node_id == serving_node.node_id else "worker")
                 if shared
                 else "single",
             )
             for node in nodes
         ),
-        profile=profile_mapping,
-        endpoint=endpoint,
+        profile=_transport_facts(profile, required_memory),
+        endpoint=endpoint_url(profile, serving_node),
         startup_timeout_seconds=float(profile.readiness.startup_timeout_s),
         stop_timeout_seconds=float(profile.safety.recovery_timeout_s),
         minimum_free_memory_bytes=minimum_before,
@@ -136,8 +128,8 @@ def endpoint_url(profile: ModelProfile, node: NodeConfig) -> str:
     return f"{endpoint.scheme}://{node.management_address}:{endpoint.port}"
 
 
-def _profile_mapping(profile: ModelProfile, required_memory: int) -> Mapping[str, Any]:
-    """Return only serialisable, reviewed execution facts needed by transports."""
+def _transport_facts(profile: ModelProfile, required_memory: int) -> Mapping[str, Any]:
+    """The JSON-compatible facts of the profile that the transports read."""
     runner = asdict(profile.runner)
     runner["kind"] = profile.runner.kind.value
     runner["launch_mode"] = profile.runner.launch_mode.value
@@ -147,7 +139,6 @@ def _profile_mapping(profile: ModelProfile, required_memory: int) -> Mapping[str
     }
     artifact = asdict(profile.artifact)
     artifact["format"] = profile.artifact.format.value
-    runtime = asdict(profile.runtime)
     safety = asdict(profile.safety)
     safety["required_invariant_ids"] = sorted(profile.safety.required_invariant_ids)
     safety["maximum_swap_used_bytes"] = profile.safety.maximum_swap_used_mib * MIB
@@ -160,10 +151,8 @@ def _profile_mapping(profile: ModelProfile, required_memory: int) -> Mapping[str
         "deployment_mode": profile.deployment_mode.value,
         "runner": runner,
         "artifact": artifact,
-        "runtime": runtime,
+        "runtime": asdict(profile.runtime),
         "safety": safety,
-        # Reviewed request values only; canary evidence never records the prompt
-        # or the generated text.
         "completion_canary": {
             "enabled": canary.enabled,
             "timeout_s": canary.timeout_s,
