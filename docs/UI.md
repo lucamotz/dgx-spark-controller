@@ -57,7 +57,9 @@ The wizard follows [Setup](SETUP.md) in three cards:
    added by address or name.
 2. **Connect and identify**: per node, SSH user (prefilled with the
    controller host's login name from `default_ssh_user`, editable), port and
-   key. The host-key step lists one key per line (key type and `SHA256:`
+   key. Another port can lead to another SSH server, so a changed port clears
+   the host key and everything **Identify** found; a changed user or key
+   clears only the identification. The host-key step lists one key per line (key type and `SHA256:`
    fingerprint, wrapping monospace) with how it compares with the operator's
    `~/.ssh/known_hosts`: "matches your ~/.ssh/known_hosts", "differs from
    your ~/.ssh/known_hosts" (or revoked there), or "not in your

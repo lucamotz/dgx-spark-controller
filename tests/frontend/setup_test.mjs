@@ -8,12 +8,92 @@ import {
   hostKeyConflict,
   hostKeyConflictMarkup,
   knownHostsNote,
+  mountSetup,
+  refreshSetup,
 } from "../../controller/webui/ui-setup.js";
+import { answerWith, enter, openPage, settle } from "./dom.mjs";
 import { countMatches } from "./helpers.mjs";
+
+const overview = {
+  setup_required: true,
+  nodes_file_exists: false,
+  default_targets: ["192.0.2.0/24"],
+  default_ssh_user: "operator",
+  ssh_keys: [{ id: "key-1", display_path: "~/.ssh/id_ed25519", source: "user" }],
+};
+
+async function openSetup(routes) {
+  const page = openPage(`<section id="page-setup"></section>`);
+  const root = page.querySelector("#page-setup");
+  const toasts = [];
+  const requests = answerWith({ "GET /setup": overview, ...routes });
+  mountSetup(root, { toast: (message) => toasts.push(message), requestConfirmation: async () => true });
+  await refreshSetup();
+  return { page, root, toasts, requests, act: (action) => root.querySelector(`[data-setup-action="${action}"]`) };
+}
 
 const ed25519 = { key_type: "ssh-ed25519", fingerprint_sha256: "SHA256:ZkAslGjFiUHdGf/WUL8rQvkib4PTvQatUV0OUQSncCA", trusted: false, user_known_hosts: "match" };
 const ecdsa = { key_type: "ecdsa-sha2-nistp256", fingerprint_sha256: "SHA256:fcnX8bTy2fadY1720RFvPERxO/I/Edqh2SAA8+K0OBs", trusted: false, user_known_hosts: "absent" };
 const rsa = { key_type: "ssh-rsa", fingerprint_sha256: "SHA256:TabztiQrWJmAw5SZMv3Dd+xRME/F9Hx/4hq6EyUFdks", trusted: false, user_known_hosts: "mismatch" };
+
+const identity = {
+  ok: true, hostname: "spark-1a2b", product_name: "NVIDIA DGX Spark", sys_vendor: "NVIDIA", gpus: ["GB10"], memory_total_bytes: 1, docker_version: "29.0",
+  disk_free_bytes: 1, interfaces: [], hf_token_present: false, is_dgx_spark: true, spark_evidence: [], warnings: [],
+};
+
+// A server that is another machine on another port, and has a home directory per user.
+async function openIdentifiedNode(host) {
+  const setup = await openSetup({
+    "POST /setup/host-keys": { keys: [{ ...ed25519, trusted: true }] },
+    "POST /setup/identify": ({ port, user }) => ({
+      identity: { ...identity, suggested: { id: `spark-${port}`, display_name: `Spark ${port}`, model_roots: [`/home/${user}/models`] } },
+    }),
+  });
+  const { root, act } = setup;
+  enter(root.querySelector("#setup-manual-host"), host);
+  act("add-manual").click();
+  const field = (name) => root.querySelector(`[data-node-field="${name}"][data-host="${host}"]`);
+  const start = (action) => root.querySelector(`[data-setup-action="${action}"][data-host="${host}"]`).click();
+  const run = async (action) => { start(action); await settle(); };
+  const text = () => field("port").closest(".setup-node").textContent;
+  await run("host-keys");
+  await run("identify");
+  assert.match(text(), /trusted/);
+  assert.equal(field("nodeId").value, "spark-22");
+  return { ...setup, field, start, run, text };
+}
+
+test("another SSH port is another server: its host key and identity are asked for again", async () => {
+  const { page, requests, field, run, text } = await openIdentifiedNode("192.0.2.7");
+  enter(field("port"), "2222");
+  assert.doesNotMatch(text(), /trusted|SHA256:|DGX Spark identified/);
+  assert.ok(page.activeElement === field("port"), "the redraw does not interrupt typing");
+  assert.equal(field("port").value, "2222");
+  await run("host-keys");
+  assert.deepEqual(requests.at(-1), ["POST /setup/host-keys", { host: "192.0.2.7", port: 2222 }]);
+  await run("identify");
+  assert.equal(field("nodeId").value, "spark-2222");
+  assert.equal(field("displayName").value, "Spark 2222");
+});
+
+test("another SSH user keeps the host key but not the identity or the model root", async () => {
+  const { field, run, text } = await openIdentifiedNode("192.0.2.8");
+  enter(field("displayName"), "Rack 1");
+  enter(field("user"), "admin");
+  assert.match(text(), /trusted/);
+  assert.doesNotMatch(text(), /DGX Spark identified/);
+  await run("identify");
+  assert.equal(field("modelRoot").value, "/home/admin/models");
+  assert.equal(field("displayName").value, "Rack 1");
+});
+
+test("the connection of a node cannot change while a request for it runs", async () => {
+  const { field, start } = await openIdentifiedNode("192.0.2.9");
+  start("identify");
+  for (const name of ["user", "port", "keyId"]) assert.equal(field(name).disabled, true, name);
+  await settle();
+  assert.equal(field("port").disabled, false);
+});
 
 test("each known_hosts comparison has its own note", () => {
   assert.deepEqual(knownHostsNote("match"), { tone: "success", text: "matches your ~/.ssh/known_hosts" });
