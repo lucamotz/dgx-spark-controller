@@ -12,6 +12,7 @@ from dataclasses import replace
 from recipe_fakes import LOCAL_RUNTIME, expert_draft, make_draft, recipe_error
 
 from controller.recipes.spec import (
+    SETTING_KEYS,
     RecipeDraft,
     RecipeError,
     RecipePlacement,
@@ -32,6 +33,15 @@ class RecipeSpecTests(unittest.TestCase):
                 settings_from_mapping(settings)
         accepted = settings_from_mapping({"gpu_memory_utilization": 0.9})
         self.assertEqual(0.9, accepted.gpu_memory_utilization)
+
+    def test_every_setting_rejects_a_value_of_the_wrong_type(self) -> None:
+        for name in SETTING_KEYS:
+            for value in ([], {}, 10**400):
+                with (
+                    self.subTest(name, type=type(value).__name__),
+                    recipe_error(self, "invalid_setting"),
+                ):
+                    settings_from_mapping({name: value})
 
     def test_context_cannot_exceed_model_positions(self) -> None:
         with recipe_error(self, "context_exceeds_model"):
