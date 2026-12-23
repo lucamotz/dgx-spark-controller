@@ -366,7 +366,6 @@ class SetupService:
         if not isinstance(replace, bool):
             raise DiscoveryError("invalid_request", "'replace' must be true or false.")
         new_entries = [self._node_entry(item) for item in raw_nodes]
-        merged = _merge_nodes([] if replace else self._saved_nodes(), new_entries)
         addresses = {entry["management_address"] for entry in new_entries}
         if len(addresses) != len(new_entries):
             raise DiscoveryError(
@@ -375,6 +374,7 @@ class SetupService:
                 "Save one node per address. Model endpoints use the address without "
                 "the SSH port.",
             )
+        merged = _merge_nodes([] if replace else self._saved_nodes(), new_entries)
         document = {"schema_version": 1, "nodes": merged}
         try:
             parse_nodes_document(document)

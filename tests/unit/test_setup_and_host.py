@@ -222,8 +222,11 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
         ]
         for node in nodes:
             self.connect(self.setup, host, node["port"])
-        with assert_discovery_error(self, "invalid_node_config"):
-            self.setup.save_nodes({"nodes": nodes})
+        suggested_ids = [{**node, "node_id": None} for node in nodes]
+        for together in (nodes, suggested_ids):
+            with assert_discovery_error(self, "invalid_node_config") as caught:
+                self.setup.save_nodes({"nodes": together})
+            self.assertIn("same address", caught.exception.message)
         self.assertFalse(self.paths.nodes_file.exists())
         for node in nodes:
             self.setup.save_nodes({"nodes": [node]})

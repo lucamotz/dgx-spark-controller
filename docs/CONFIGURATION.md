@@ -77,7 +77,7 @@ two-node cluster:
     {
       "id": "spark-a",
       "display_name": "DGX Spark 1",
-      "ssh": {"address": "192.0.2.10", "user": "spark", "key_path": "~/.ssh/dgx_spark_ed25519", "connect_timeout_s": 10, "port": 22},
+      "ssh": {"address": "192.0.2.10", "user": "spark", "key_path": "~/.ssh/dgx_spark_ed25519", "connect_timeout_s": 10},
       "management_address": "192.0.2.10",
       "cluster_addresses": ["198.51.100.2"],
       "labels": ["spark", "gb10"],
@@ -112,7 +112,8 @@ writes `port` only when it is not 22, and derives labels and capabilities from
 the identity probe. IDs are 1–128 characters matching `[a-z0-9][a-z0-9._-]*`.
 
 The host key of a node with another SSH port is pinned as `[host]:port`. If you
-add `port` by hand, trust the key for that port in Setup first.
+add `port` by hand, trust the key for that port in Setup first. A `Port` for
+this host in `~/.ssh/config` still applies to a node with port 22.
 
 ## Profile document
 

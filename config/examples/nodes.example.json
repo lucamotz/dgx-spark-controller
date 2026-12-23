@@ -8,8 +8,7 @@
         "address": "192.0.2.10",
         "user": "spark",
         "key_path": "~/.ssh/dgx_spark_ed25519",
-        "connect_timeout_s": 10,
-        "port": 22
+        "connect_timeout_s": 10
       },
       "management_address": "192.0.2.10",
       "cluster_addresses": [],
