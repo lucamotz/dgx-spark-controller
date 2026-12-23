@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 import threading
 import unittest
 from typing import Any
@@ -151,6 +152,38 @@ class RecipePrepareTests(RecipeServiceTestCase):
         self.assertEqual([profile_id], self.generated)
         self.assertEqual([], self.ops.removals)
 
+    def test_prepared_recipe_succeeds_although_its_end_is_not_saved_at_once(
+        self,
+    ) -> None:
+        finish = self.journal.finish
+        failures: list[Exception] = []
+
+        def fail_first(*args: Any, **kwargs: Any) -> Any:
+            if failures:
+                raise failures.pop()
+            return finish(*args, **kwargs)
+
+        for restarted in (False, True):
+            with (
+                self.subTest(restarted=restarted),
+                patch.object(self.journal, "finish", fail_first),
+            ):
+                self.generated.clear()
+                # Two failures leave the end to the next start, which fails once more.
+                failures[:] = [sqlite3.OperationalError("disk I/O error")] * (
+                    3 if restarted else 1
+                )
+                draft_id, operation_id = self._submit_prepare()
+                wait_until(self, lambda: not self.service.live_operation_ids())
+                if restarted:
+                    self.service = self._service()
+                    self.service.recover_interrupted()
+                self.assertEqual(OperationState.SUCCEEDED, self._wait(operation_id))
+                wait_until(self, lambda: self.generated)
+                draft = self.service.get_draft(draft_id)
+                self.assertEqual("prepared", draft["status"])
+                self.assertEqual([draft["profile_id"]], self.generated)
+
     def test_cleanup_never_removes_a_registered_profile_directory(self) -> None:
         def explode(_profile_id: str) -> None:
             raise RuntimeError("reload failed")
@@ -162,6 +195,7 @@ class RecipePrepareTests(RecipeServiceTestCase):
         wait_until(self, lambda: not service.live_operation_ids())
         self.assertIn(("spark-a", self._working_directory(profile_id)), self.ops.files)
         self.assertEqual([], self.ops.removals)
+        self.assertEqual(1, self._codes(operation_id).count("prepare_succeeded"))
 
     def test_prepare_never_reuses_a_registered_profile_id(self) -> None:
         self.profiles_dir.mkdir(parents=True, exist_ok=True)

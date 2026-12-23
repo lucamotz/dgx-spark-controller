@@ -517,6 +517,13 @@ class PrepareRunner:
             # Shutting down: leave nodes and journal alone; the next start
             # reattaches to or settles this operation.
             return
+        started = prepare_started(self.journal, operation_id)
+        if started is not None and self.generated.exists(started[0]):
+            # The recipe is prepared, so only writing its end or the reload failed.
+            record = self.journal.get_operation(operation_id)
+            if record is not None and not record.state.terminal:
+                self._finish_registered(operation_id, draft_id, started[0])
+            return
         if run is not None:
             self._stop_and_clean_up(run)
         failure = operation_error(
