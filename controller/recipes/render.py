@@ -32,6 +32,7 @@ CACHE_VOLUME = "dgx-spark-controller-cache"
 MASTER_PORT = "29501"
 REMOTE_RECIPES_SUBDIR = ".local/share/dgx-spark-controller/recipes"
 SAFE_VALUE_RE = re.compile(r"[A-Za-z0-9._:/@+-]+\Z")
+PREPARE_ID_RE = re.compile(r"[0-9a-f]{10}\Z")
 # Shapes produced by profile_id_for and model_dir_for. Remote deletion accepts
 # only names of exactly these shapes, never a path a profile or request names.
 GENERATED_PROFILE_ID_RE = re.compile(r"g-[a-z0-9]+(?:-[a-z0-9]+)*-[0-9a-f]{6}\Z")
@@ -77,6 +78,12 @@ def is_generated_profile_id(value: object) -> bool:
         and GENERATED_PROFILE_ID_RE.fullmatch(value) is not None
         and len(value) <= 2 + 40 + 7
     )
+
+
+def prepare_unit_name(prepare_id: str) -> str:
+    if not PREPARE_ID_RE.fullmatch(prepare_id):
+        raise ValueError("invalid prepare id")
+    return f"dgx-prepare-{prepare_id}.service"
 
 
 def container_name_for(profile_id: str) -> str:

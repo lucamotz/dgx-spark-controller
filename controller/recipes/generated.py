@@ -3,10 +3,9 @@
 
 """Generated profile files that successful prepares register.
 
-Each prepare registers one ``<profile-id>.json`` in the controller's data
-directory. Only a file whose name has the exact generated-profile shape, that
-parses as a profile with that id, and whose origin is ``generated`` counts;
-anything else in the directory is ignored.
+Only a file whose name has the exact generated-profile shape, that parses as a
+profile with that id and whose origin is ``generated`` counts; anything else in
+the data directory is ignored.
 """
 
 from __future__ import annotations
@@ -19,8 +18,7 @@ from typing import Any
 from controller.config import ConfigError, load_profile
 from controller.domain import ModelProfile
 from controller.paths import write_private_json
-from controller.recipes.nodeops import PREPARE_ID_RE
-from controller.recipes.render import is_generated_profile_id
+from controller.recipes.render import PREPARE_ID_RE, is_generated_profile_id
 from controller.recipes.spec import RecipeDraft
 
 
@@ -63,7 +61,6 @@ class GeneratedProfileStore:
         return self.directory / f"{profile_id}.json"
 
     def exists(self, profile_id: str) -> bool:
-        """Whether a profile file with this id is registered."""
         return self.path(profile_id).exists()
 
     def file_ids(self) -> set[str]:
@@ -94,8 +91,5 @@ class GeneratedProfileStore:
             if item.belongs_to(draft)
         }
 
-    def write(self, profile_id: str, document: Mapping[str, Any]) -> Path:
-        """Register a profile document; the file is private to this user."""
-        target = self.path(profile_id)
-        write_private_json(target, document)
-        return target
+    def write(self, profile_id: str, document: Mapping[str, Any]) -> None:
+        write_private_json(self.path(profile_id), document)

@@ -425,7 +425,7 @@ class RecipeService:
                     cancel = self._cancel[record.id] = threading.Event()
                     self._queue_run(record.id, self._prepare.resume, draft_id, cancel)
             else:
-                self._delete.interrupted(record)
+                self._delete.finish_interrupted(record)
         self._settle_busy_drafts()
 
     def close(self, *, wait: bool = False) -> None:
