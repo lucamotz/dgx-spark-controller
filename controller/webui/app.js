@@ -1,5 +1,7 @@
 import {
   apiFetch,
+  apiPost,
+  bindClicks,
   controllerStatus,
   copyText,
   countLabel,
@@ -22,7 +24,7 @@ import {
 } from "./ui-core.js";
 import { monitorStatus, renderDashboard, renderTelemetry } from "./ui-dashboard.js";
 import { compatibleTargetNodes, deployFormMarkup, profileNodeCount, renderModelCatalog } from "./ui-models.js";
-import { getOperationLogs, renderOperations } from "./ui-operations.js";
+import { operationLogs, renderOperations } from "./ui-operations.js";
 import { mountRecipes, refreshRecipes } from "./ui-recipes.js";
 import { mountSetup, refreshSetup } from "./ui-setup.js";
 import { mountUpdates, refreshUpdates } from "./ui-updates.js";
@@ -107,16 +109,31 @@ const elements = {
 
 // In Escape priority order: Escape closes only the first open dialog.
 const MODALS = [
-  { backdrop: elements.deployBackdrop, dialog: elements.deployModal, close: closeDeployModal },
-  { backdrop: elements.logBackdrop, dialog: elements.logModal, close: closeLogs },
-  { backdrop: elements.confirmBackdrop, dialog: elements.confirmModal, close: () => closeConfirmation(false) },
+  {
+    backdrop: elements.deployBackdrop,
+    dialog: elements.deployModal,
+    closeButtons: [elements.deployClose, elements.deployCancel],
+    close: () => hideModal(elements.deployBackdrop),
+  },
+  {
+    backdrop: elements.logBackdrop,
+    dialog: elements.logModal,
+    closeButtons: [elements.logClose],
+    close: () => hideModal(elements.logBackdrop),
+  },
+  {
+    backdrop: elements.confirmBackdrop,
+    dialog: elements.confirmModal,
+    closeButtons: [elements.confirmClose, elements.confirmCancel],
+    close: () => closeConfirmation(false),
+  },
 ];
 
+const deployContext = { profileId: null, targetNodeIds: [], conflictConfirmed: false };
 let stopOperationPoller = null;
 let telemetryPending = false;
 let modalReturnFocus = null;
 let activeLogText = "";
-let deployContext = { profileId: null, targetNodeIds: [], conflictConfirmed: false };
 let toastTimer = null;
 let pendingConfirmation = null;
 
@@ -157,11 +174,11 @@ function showModal(backdrop, dialog) {
 
 function hideModal(backdrop) {
   backdrop.hidden = true;
-  if (modalReturnFocus?.focus) modalReturnFocus.focus();
+  modalReturnFocus?.focus();
 }
 
 // `details` is markup built by a module helper that escapes every value.
-function requestConfirmation({ title, message, details = "", confirmLabel = "Continue" }) {
+function requestConfirmation({ title, message, details = "", confirmLabel }) {
   if (pendingConfirmation) pendingConfirmation(false);
   elements.confirmTitle.textContent = title;
   elements.confirmMessage.textContent = message;
@@ -172,7 +189,7 @@ function requestConfirmation({ title, message, details = "", confirmLabel = "Con
   return new Promise((resolve) => { pendingConfirmation = resolve; });
 }
 
-function closeConfirmation(confirmed = false) {
+function closeConfirmation(confirmed) {
   if (elements.confirmBackdrop.hidden) return;
   const resolve = pendingConfirmation;
   pendingConfirmation = null;
@@ -310,11 +327,20 @@ async function refreshTelemetry() {
   }
 }
 
+function setBadge(badge, label, tone) {
+  badge.textContent = label;
+  badge.dataset.tone = tone;
+}
+
+function warningItems(lines, emptyText) {
+  return lines.map((line) => `<div class="warning-item">${escapeHTML(line)}</div>`).join("")
+    || `<div class="warning-item" data-tone="success">${escapeHTML(emptyText)}</div>`;
+}
+
 function renderDiagnostics() {
-  const health = state.health;
-  const healthy = health.status === "ok";
-  elements.healthBadge.textContent = healthy ? "Available" : "Unknown";
-  elements.healthBadge.dataset.tone = healthy ? "success" : "neutral";
+  const { health } = state;
+  if (health.status === "ok") setBadge(elements.healthBadge, "Available", "success");
+  else setBadge(elements.healthBadge, "Unknown", "neutral");
   elements.healthFacts.innerHTML = factPairs([
     ["API status", health.status || "not checked"],
     ["Controller version", health.version || "not reported"],
@@ -323,17 +349,12 @@ function renderDiagnostics() {
   ]);
   const warnings = [...state.warnings, ...state.nodes.flatMap((node) => node.warnings.map((warning) => `${node.name}: ${warning}`))];
   elements.warningCount.textContent = countLabel(warnings.length, "item");
-  elements.warningList.innerHTML = warnings.length
-    ? warnings.map((warning) => `<div class="warning-item">${escapeHTML(warning)}</div>`).join("")
-    : `<div class="warning-item" data-tone="success">No warnings reported by the latest observation.</div>`;
+  elements.warningList.innerHTML = warningItems(warnings, "No warnings reported by the latest observation.");
   const { paused } = state.watchdog;
-  elements.watchdogBadge.textContent = paused ? "Paused" : "On";
-  elements.watchdogBadge.dataset.tone = paused ? "warning" : "success";
+  if (paused) setBadge(elements.watchdogBadge, "Paused", "warning");
+  else setBadge(elements.watchdogBadge, "On", "success");
   elements.watchdogToggle.textContent = paused ? "Resume automatic recovery" : "Pause automatic recovery";
-  const watchdog = watchdogLines(state.watchdog);
-  elements.watchdogList.innerHTML = watchdog.length
-    ? watchdog.map((line) => `<div class="warning-item">${escapeHTML(line)}</div>`).join("")
-    : `<div class="warning-item" data-tone="success">No deployment is serving.</div>`;
+  elements.watchdogList.innerHTML = warningItems(watchdogLines(state.watchdog), "No deployment is serving.");
   elements.supportPreview.textContent = JSON.stringify(buildSupportContext(), null, 2);
 }
 
@@ -360,7 +381,7 @@ function buildSupportContext() {
       phase: operation.phase,
       progress: operation.progress,
       requested_at: operation.requestedAt,
-      profile_id: operation.profileId || null,
+      profile_id: operation.profileId,
     })),
     warnings: state.warnings,
   };
@@ -385,7 +406,6 @@ async function runHealthCheck() {
 }
 
 function selectOperation(operationId) {
-  if (!operationId) return;
   state.selectedOperationId = operationId;
   showPage("operations");
   renderAll();
@@ -394,7 +414,6 @@ function selectOperation(operationId) {
 }
 
 function mergeOperation(operation) {
-  if (!operation) return;
   const index = state.operations.findIndex((item) => item.id === operation.id);
   if (index < 0) state.operations.unshift(operation);
   else state.operations[index] = { ...state.operations[index], ...operation };
@@ -408,7 +427,7 @@ async function refreshOperation(operationId) {
     renderAll();
     return operation;
   } catch (error) {
-    toast(error.message || "Operation update failed.", "danger");
+    toast(error.message, "danger");
     return null;
   }
 }
@@ -423,16 +442,15 @@ async function loadSnapshotAfter(operation) {
 }
 
 function startOperationPolling(operationId) {
-  if (!operationId) return;
-  if (stopOperationPoller) stopOperationPoller();
+  stopOperationPoller?.();
   stopOperationPoller = startPoller(async () => {
     const operation = await refreshOperation(operationId);
-    if (operation && isTerminalOperation(operation)) {
-      if (stopOperationPoller) stopOperationPoller();
-      stopOperationPoller = null;
-      await loadSnapshotAfter(operation);
-      toast(operation.state === "succeeded" ? "Operation completed." : "Operation needs attention.", operation.state === "succeeded" ? "success" : "danger");
-    }
+    if (!operation || !isTerminalOperation(operation)) return;
+    stopOperationPoller?.();
+    stopOperationPoller = null;
+    await loadSnapshotAfter(operation);
+    if (operation.state === "succeeded") toast("Operation completed.", "success");
+    else toast("Operation needs attention.", "danger");
   }, 1800);
 }
 
@@ -441,10 +459,10 @@ function watchActiveOperation() {
   if (active && (!stopOperationPoller || state.selectedOperationId !== active.id)) startOperationPolling(active.id);
 }
 
+// Sends a mutation, then follows the operation it queued or reloads the snapshot.
 async function runMutation(label, request) {
   try {
-    const payload = await request();
-    const operation = operationFromPayload(payload);
+    const operation = operationFromPayload(await request());
     if (operation) {
       mergeOperation(operation);
       renderAll();
@@ -454,63 +472,51 @@ async function runMutation(label, request) {
       toast(`${label} accepted. Refreshing observations.`, "success");
       await loadSnapshot({ quiet: true });
     }
-    return operation;
   } catch (error) {
-    setNotice(errorText(error) || `${label} failed.`);
+    setNotice(errorText(error));
     toast(`${label} failed.`, "danger");
-    return null;
   }
 }
 
-async function handleNodeAction(action, nodeId) {
-  const node = state.nodes.find((item) => item.id === nodeId);
-  if (!node) return;
-  if (action === "load") {
-    openDeployModal(null, nodeId);
-    return;
-  }
-  if (action === "unload") {
-    const { deployment } = node;
-    if (!deployment) return toast("No managed deployment is attached to this node.");
-    const affectedNodes = deployment.nodeIds.map((id) => state.nodes.find((item) => item.id === id)?.name || id);
-    const confirmed = await requestConfirmation({
-      title: "Unload active model?",
-      message: `Unload the active model from ${affectedNodes.join(", ") || node.name}? This stops the remote deployment; closing the app does not.`,
-      confirmLabel: "Unload model",
-    });
-    if (!confirmed) return;
-    await unloadDeployment(deployment);
-    return;
-  }
-  if (action === "refresh") {
-    await runMutation("Observation refresh", () => apiFetch(`/nodes/${encodeURIComponent(nodeId)}/refresh`, { method: "POST", body: {} }));
-  }
+function handleNodeAction(action, nodeId) {
+  if (action === "load") openDeployModal(null, nodeId);
+  else if (action === "unload") unloadNode(state.nodes.find((node) => node.id === nodeId));
+  else if (action === "refresh") runMutation("Observation refresh", () => apiPost(`/nodes/${encodeURIComponent(nodeId)}/refresh`));
 }
 
-async function unloadDeployment(deployment) {
+async function unloadNode({ deployment }) {
+  if (!deployment) return toast("No managed deployment is attached to this node.");
+  const affectedNodes = deployment.nodeIds.map((id) => state.nodes.find((node) => node.id === id)?.name || id);
+  const confirmed = await requestConfirmation({
+    title: "Unload active model?",
+    message: `Unload the active model from ${affectedNodes.join(", ")}? This stops the remote deployment; closing the app does not.`,
+    confirmLabel: "Unload model",
+  });
+  if (!confirmed) return;
   await runMutation("Unload", () => apiFetch(`/deployments/${encodeURIComponent(deployment.id)}`, { method: "DELETE" }));
 }
 
-async function recoverBaseline() {
+// The shared profile of the active deployment, else of the observed alias, else the first one.
+function recoverableProfile() {
+  const shared = state.profiles.filter((profile) => profile.mode === "shared-vllm");
   const activeDeployment = state.deployments.find((deployment) =>
-    !["stopped", "failed"].includes(deployment.state)
-    && state.profiles.some((profile) => profile.id === deployment.profileId && profile.mode === "shared-vllm")
-  );
+    !["stopped", "failed"].includes(deployment.state) && shared.some((profile) => profile.id === deployment.profileId));
   const activeAlias = state.nodes.find((node) => node.modelAlias)?.modelAlias;
-  const profile = state.profiles.find((item) => item.id === activeDeployment?.profileId)
-    || state.profiles.find((item) => item.mode === "shared-vllm" && item.alias === activeAlias)
-    || state.profiles.find((item) => item.mode === "shared-vllm");
+  return shared.find((profile) => profile.id === activeDeployment?.profileId)
+    || shared.find((profile) => profile.alias === activeAlias)
+    || shared[0];
+}
+
+async function recoverBaseline() {
+  const profile = recoverableProfile();
   if (!profile) return toast("No reviewed recoverable cluster profile is registered.", "danger");
   const confirmed = await requestConfirmation({
     title: "Recover DGX Spark baseline?",
-    message: `Stop only containers matching ${profile.name || profile.id}, then verify processes, endpoints, aliases, memory, and swap are clear on every assigned node. Unknown processes will not be stopped.`,
+    message: `Stop only containers matching ${profile.name}, then verify processes, endpoints, aliases, memory, and swap are clear on every assigned node. Unknown processes will not be stopped.`,
     confirmLabel: "Recover baseline",
   });
   if (!confirmed) return;
-  await runMutation("Baseline recovery", () => apiFetch("/recover", {
-    method: "POST",
-    body: { profile_id: profile.id, confirmation: true },
-  }));
+  await runMutation("Baseline recovery", () => apiPost("/recover", { profile_id: profile.id, confirmation: true }));
 }
 
 async function toggleWatchdog() {
@@ -524,7 +530,7 @@ async function toggleWatchdog() {
     if (!confirmed) return;
   }
   try {
-    state.watchdog = await apiFetch("/watchdog", { method: "POST", body: { paused } });
+    state.watchdog = await apiPost("/watchdog", { paused });
     renderDiagnostics();
   } catch (error) {
     toast(errorText(error), "danger");
@@ -532,93 +538,85 @@ async function toggleWatchdog() {
 }
 
 async function cancelOperation(operation) {
-  if (!operation || isTerminalOperation(operation)) return;
   const confirmed = await requestConfirmation({
     title: "Cancel operation?",
     message: "Ask the controller to cancel this operation if the current phase is safe to stop?",
     confirmLabel: "Cancel operation",
   });
   if (!confirmed) return;
-  await runMutation("Cancellation", () => apiFetch(`/operations/${encodeURIComponent(operation.id)}/cancel`, { method: "POST", body: {} }));
+  await runMutation("Cancellation", () => apiPost(`/operations/${encodeURIComponent(operation.id)}/cancel`));
 }
 
-function conflictsForTargets(targetIds) {
-  return switchStopEntries(targetIds, state.nodes);
+function requiredNodeCount(profileId) {
+  return profileNodeCount(state.profiles.find((profile) => profile.id === profileId));
+}
+
+function defaultTargetIds(profileId, preferredNodeId = null) {
+  const ids = compatibleTargetNodes(state, profileId).map((node) => node.id);
+  const ordered = ids.includes(preferredNodeId) ? [preferredNodeId, ...ids.filter((id) => id !== preferredNodeId)] : ids;
+  return ordered.slice(0, requiredNodeCount(profileId));
 }
 
 function openDeployModal(profileId = null, preferredNodeId = null) {
-  const fallbackProfile = profileId || state.profiles[0]?.id || null;
-  const targets = compatibleTargetNodes(state, fallbackProfile);
-  const requiredCount = profileNodeCount(state.profiles.find((item) => item.id === fallbackProfile));
-  const preferred = preferredNodeId && targets.some((node) => node.id === preferredNodeId)
-    ? [targets.find((node) => node.id === preferredNodeId), ...targets.filter((node) => node.id !== preferredNodeId)]
-    : targets;
-  deployContext = {
-    profileId: fallbackProfile,
-    targetNodeIds: preferred.slice(0, requiredCount).map((node) => node.id),
-    conflictConfirmed: false,
-  };
+  deployContext.profileId = profileId || state.profiles[0]?.id || null;
+  deployContext.targetNodeIds = defaultTargetIds(deployContext.profileId, preferredNodeId);
+  deployContext.conflictConfirmed = false;
   renderDeployForm();
   showModal(elements.deployBackdrop, elements.deployModal);
 }
 
 function renderDeployForm() {
-  const profiles = state.profiles;
-  const profile = profiles.find((item) => item.id === deployContext.profileId) || null;
-  const requiredCount = profileNodeCount(profile);
-  const targets = compatibleTargetNodes(state, deployContext.profileId);
+  const { profiles } = state;
+  const { profileId } = deployContext;
+  const profile = profiles.find((item) => item.id === profileId);
+  const requiredCount = requiredNodeCount(profileId);
+  const targets = compatibleTargetNodes(state, profileId);
   deployContext.targetNodeIds = deployContext.targetNodeIds.filter((id) => targets.some((node) => node.id === id));
   if (deployContext.targetNodeIds.length !== requiredCount && targets.length >= requiredCount) {
-    deployContext.targetNodeIds = targets.slice(0, requiredCount).map((node) => node.id);
+    deployContext.targetNodeIds = defaultTargetIds(profileId);
   }
-  const conflicts = conflictsForTargets(deployContext.targetNodeIds);
-  const content = elements.deployFormContent;
-  content.innerHTML = deployFormMarkup({ ...deployContext, profiles, profile, requiredCount, targets, conflicts });
+  const conflicts = switchStopEntries(deployContext.targetNodeIds, state.nodes);
+  elements.deployFormContent.innerHTML = deployFormMarkup({ ...deployContext, profiles, profile, requiredCount, targets, conflicts });
   elements.deploySubmit.disabled = !profile || deployContext.targetNodeIds.length !== requiredCount;
   elements.deploySubmit.textContent = conflicts.length ? "Confirm & load" : "Load profile";
   elements.deploySubmit.classList.toggle("button-danger", conflicts.length);
   elements.deploySubmit.classList.toggle("button-primary", !conflicts.length);
-  content.querySelector("#deploy-profile-select")?.addEventListener("change", (event) => {
-    deployContext.profileId = event.target.value;
-    const nextCount = profileNodeCount(profiles.find((item) => item.id === deployContext.profileId));
-    deployContext.targetNodeIds = compatibleTargetNodes(state, deployContext.profileId).slice(0, nextCount).map((node) => node.id);
-    deployContext.conflictConfirmed = false;
-    renderDeployForm();
-  });
-  content.querySelectorAll("input[name=target-node]").forEach((input) => input.addEventListener("change", () => {
-    deployContext.targetNodeIds = [...content.querySelectorAll("input[name=target-node]:checked")].map((item) => item.value);
-    deployContext.conflictConfirmed = false;
-    renderDeployForm();
-  }));
-  content.querySelector("#confirm-conflict")?.addEventListener("change", (event) => { deployContext.conflictConfirmed = event.target.checked; });
 }
 
-function closeDeployModal() {
-  hideModal(elements.deployBackdrop);
+// Any change but the confirmation itself needs a new confirmation.
+function onDeployFormChange({ target }) {
+  if (target.id === "confirm-conflict") {
+    deployContext.conflictConfirmed = target.checked;
+    return;
+  }
+  deployContext.conflictConfirmed = false;
+  if (target.id === "deploy-profile-select") {
+    deployContext.profileId = target.value;
+    deployContext.targetNodeIds = defaultTargetIds(target.value);
+  } else {
+    const checked = elements.deployFormContent.querySelectorAll("input[name=target-node]:checked");
+    deployContext.targetNodeIds = [...checked].map((input) => input.value);
+  }
+  renderDeployForm();
 }
 
 async function submitDeployment(event) {
   event.preventDefault();
-  const conflicts = conflictsForTargets(deployContext.targetNodeIds);
-  if (conflicts.length && !deployContext.conflictConfirmed) {
+  const { profileId, targetNodeIds, conflictConfirmed } = deployContext;
+  if (switchStopEntries(targetNodeIds, state.nodes).length && !conflictConfirmed) {
     setNotice("Review the active deployment warning and confirm the affected nodes before continuing.");
     elements.deployFormContent.querySelector("#confirm-conflict")?.focus();
     return;
   }
-  const profileId = deployContext.profileId;
-  const nodeIds = [...deployContext.targetNodeIds];
-  closeDeployModal();
-  await runMutation("Load", () => apiFetch("/deployments", {
-    method: "POST",
-    body: { profile_id: profileId, node_ids: nodeIds },
-  }));
+  hideModal(elements.deployBackdrop);
+  await runMutation("Load", () => apiPost("/deployments", { profile_id: profileId, node_ids: targetNodeIds }));
 }
 
 async function openLogs(operation) {
   elements.logMeta.textContent = `${operation.id} · loading redacted tail`;
   elements.logView.textContent = "Loading logs…";
   showModal(elements.logBackdrop, elements.logModal);
-  let text = getOperationLogs(operation);
+  let text = operationLogs(operation).join("\n");
   try {
     const { logs } = await apiFetch(`/operations/${encodeURIComponent(operation.id)}/logs`);
     if (logs.length) text = logs.map((line) => line.message).join("\n");
@@ -630,20 +628,16 @@ async function openLogs(operation) {
   elements.logView.textContent = activeLogText;
 }
 
-function closeLogs() {
-  hideModal(elements.logBackdrop);
-}
-
 function bindEvents() {
   document.querySelectorAll("[data-page-link]").forEach((link) => link.addEventListener("click", (event) => {
     event.preventDefault();
     showPage(link.dataset.pageLink);
   }));
-  document.querySelectorAll("[data-model-filter]").forEach((button) => button.addEventListener("click", () => {
+  bindClicks(document, "[data-model-filter]", (button) => {
     state.modelFilter = button.dataset.modelFilter;
     document.querySelectorAll("[data-model-filter]").forEach((item) => item.classList.toggle("is-selected", item === button));
     renderModelsPage();
-  }));
+  });
   elements.monitorToggle.addEventListener("click", () => {
     state.monitoringPaused = !state.monitoringPaused;
     updateTelemetry();
@@ -654,7 +648,7 @@ function bindEvents() {
     refreshTelemetry();
   });
   elements.refreshButton.addEventListener("click", () => loadSnapshot());
-  elements.reconcileButton.addEventListener("click", () => runMutation("Observation refresh", () => apiFetch("/reconcile", { method: "POST", body: {} })));
+  elements.reconcileButton.addEventListener("click", () => runMutation("Observation refresh", () => apiPost("/reconcile")));
   elements.recoverButton.addEventListener("click", recoverBaseline);
   elements.watchdogToggle.addEventListener("click", toggleWatchdog);
   elements.dashboardLoadButton.addEventListener("click", () => openDeployModal());
@@ -663,17 +657,14 @@ function bindEvents() {
     state.operationQuery = event.target.value;
     renderOperationsPage();
   });
+  elements.deployFormContent.addEventListener("change", onDeployFormChange);
   elements.deployForm.addEventListener("submit", submitDeployment);
-  elements.deployClose.addEventListener("click", closeDeployModal);
-  elements.deployCancel.addEventListener("click", closeDeployModal);
-  elements.logClose.addEventListener("click", closeLogs);
-  elements.confirmClose.addEventListener("click", () => closeConfirmation(false));
-  elements.confirmCancel.addEventListener("click", () => closeConfirmation(false));
   elements.confirmAccept.addEventListener("click", () => closeConfirmation(true));
   elements.logCopy.addEventListener("click", () => copyWithToast(activeLogText, "Logs copied."));
   elements.copySupport.addEventListener("click", () => copyWithToast(elements.supportPreview.textContent, "Redacted support context copied."));
   elements.openUIDocs.addEventListener("click", () => window.open("https://github.com/lucamotz/dgx-spark-controller/blob/main/docs/UI.md", "_blank", "noopener"));
-  for (const { backdrop, close } of MODALS) {
+  for (const { backdrop, closeButtons, close } of MODALS) {
+    closeButtons.forEach((button) => button.addEventListener("click", close));
     backdrop.addEventListener("click", (event) => { if (event.target === backdrop) close(); });
   }
   document.addEventListener("keydown", (event) => {
@@ -682,9 +673,10 @@ function bindEvents() {
   });
 }
 
-function serviceContext() {
-  return {
-    apiFetch,
+function boot() {
+  bindEvents();
+  const services = {
+    state,
     toast,
     requestConfirmation,
     copy: (text) => copyWithToast(text, "Copied."),
@@ -693,13 +685,7 @@ function serviceContext() {
     selectOperation,
     runMutation,
     openDeployModal,
-    state: () => state,
   };
-}
-
-function boot() {
-  bindEvents();
-  const services = serviceContext();
   mountSetup(document.querySelector("#page-setup"), services);
   mountRecipes(document.querySelector("#page-recipes"), services);
   mountUpdates(document.querySelector("#page-updates"), services);

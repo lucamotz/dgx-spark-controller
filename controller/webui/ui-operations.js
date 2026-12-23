@@ -1,6 +1,7 @@
 import {
   ACTIONS,
   actionMark,
+  bindClicks,
   countLabel,
   emptyState,
   escapeHTML,
@@ -10,6 +11,7 @@ import {
   formatRelativeTime,
   isTerminalOperation,
   newestFirst,
+  operationProgress,
   stateBadge,
   statusLabel,
   statusTone,
@@ -29,12 +31,8 @@ function reachedPhases(operation, phases) {
   return first < 0 ? [] : phases.filter((phase, index) => index < first || seen.has(phase));
 }
 
-function operationLogs(operation) {
+export function operationLogs(operation) {
   return operation.events.map((event) => `${formatDate(event.timestamp)} ${event.message}`);
-}
-
-export function getOperationLogs(operation) {
-  return operationLogs(operation).join("\n");
 }
 
 function renderList(root, operations, selectedId, onSelect) {
@@ -51,7 +49,7 @@ function renderList(root, operations, selectedId, onSelect) {
       </span>
       ${stateBadge(operation.state)}
     </button>`).join("");
-  root.querySelectorAll("[data-operation-id]").forEach((button) => button.addEventListener("click", () => onSelect(button.dataset.operationId)));
+  bindClicks(root, "[data-operation-id]", ({ dataset }) => onSelect(dataset.operationId));
 }
 
 function renderPhases(operation) {
@@ -77,8 +75,6 @@ function renderDetail(root, operation, actions) {
     root.innerHTML = `<div class="empty-detail"><span class="empty-detail-mark" aria-hidden="true">⌁</span><h2>Select an operation</h2><p>Progress, phase notes, and redacted log tails will appear here.</p></div>`;
     return;
   }
-  const progress = escapeHTML(operation.progress);
-  const tone = statusTone(operation.state);
   const logs = operationLogs(operation);
   const error = operation.error;
   root.innerHTML = `
@@ -94,8 +90,7 @@ function renderDetail(root, operation, actions) {
       ${!isTerminalOperation(operation) ? `<button class="button button-secondary" type="button" data-operation-cancel="${escapeHTML(operation.id)}">Cancel if safe</button>` : ""}
       <button class="button button-secondary" type="button" data-operation-logs="${escapeHTML(operation.id)}">Open logs</button>
     </div>
-    <div class="progress-summary"><p class="progress-label">${escapeHTML(operation.message)}</p><strong class="progress-percent">${progress}%</strong></div>
-    <progress class="progress-track" data-tone="${tone}" max="100" value="${progress}" aria-label="Operation ${progress}% complete">${progress}%</progress>
+    ${operationProgress(operation, "Operation", statusTone(operation.state))}
     ${renderPhases(operation)}
     ${error ? `<div class="detail-error"><strong>${escapeHTML(error.code)}</strong>${escapeHTML(error.message)}<br /><span>${escapeHTML(error.remediation)}</span></div>` : ""}
     <div class="detail-section-heading"><h3>Run details</h3><span class="section-meta">${escapeHTML(formatDuration(operation.startedAt || operation.requestedAt, isTerminalOperation(operation) ? operation.updated_at : null))}</span></div>
@@ -107,8 +102,8 @@ function renderDetail(root, operation, actions) {
     ])}</dl>
     <div class="detail-section-heading"><h3>Latest redacted events</h3><button class="text-button" type="button" data-operation-logs="${escapeHTML(operation.id)}">View full tail</button></div>
     <pre class="log-tail">${escapeHTML(logs.slice(-8).join("\n") || "No events reported yet.")}</pre>`;
-  root.querySelectorAll("[data-operation-logs]").forEach((button) => button.addEventListener("click", () => actions.onLogs(operation)));
-  root.querySelectorAll("[data-operation-cancel]").forEach((button) => button.addEventListener("click", () => actions.onCancel(operation)));
+  bindClicks(root, "[data-operation-logs]", () => actions.onLogs(operation));
+  bindClicks(root, "[data-operation-cancel]", () => actions.onCancel(operation));
 }
 
 function matchesQuery(operation, query) {
@@ -117,7 +112,7 @@ function matchesQuery(operation, query) {
 }
 
 export function renderOperations(elements, state, options) {
-  const query = String(options.query || "").trim().toLowerCase();
+  const query = options.query.trim().toLowerCase();
   const operations = newestFirst(state.operations.filter((operation) => matchesQuery(operation, query)));
   elements.count.textContent = countLabel(operations.length, "run");
   renderList(elements.list, operations, state.selectedOperationId, options.onSelect);

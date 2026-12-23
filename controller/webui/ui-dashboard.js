@@ -1,6 +1,7 @@
 import {
   ACTIONS,
   actionMark,
+  bindClicks,
   countLabel,
   emptyState,
   escapeHTML,
@@ -15,17 +16,17 @@ import {
   statusTone,
 } from "./ui-core.js";
 
-export function renderSummary(root, state) {
+function renderSummary(root, state) {
   const { nodes, deployments } = state;
-  const activeOperations = state.operations.filter((operation) => !isTerminalOperation(operation));
-  const readyNodes = nodes.filter(isNodeOnline).length;
+  const activeOperations = state.operations.filter((operation) => !isTerminalOperation(operation)).length;
+  const onlineNodes = nodes.filter(isNodeOnline).length;
   const readyDeployments = deployments.filter((deployment) => deployment.state === "ready").length;
   const warningCount = state.warnings.length + nodes.reduce((count, node) => count + node.warnings.length, 0);
   const cards = [
-    { label: "Nodes online", value: `${readyNodes}/${nodes.length}`, detail: nodes.length ? "from last observation" : "no nodes registered", tone: readyNodes < nodes.length ? "warning" : "success" },
-    { label: "Deployments ready", value: String(readyDeployments), detail: readyDeployments ? "endpoint and alias verified" : "no verified deployment", tone: readyDeployments ? "success" : "neutral" },
-    { label: "Active operations", value: String(activeOperations.length), detail: activeOperations.length ? "progress is being watched" : "no operations in progress", tone: activeOperations.length ? "warning" : "success" },
-    { label: "Attention needed", value: String(warningCount), detail: warningCount ? "review Diagnostics" : "no warnings reported", tone: warningCount ? "danger" : "success" },
+    { label: "Nodes online", value: `${onlineNodes}/${nodes.length}`, detail: nodes.length ? "from last observation" : "no nodes registered", tone: onlineNodes < nodes.length ? "warning" : "success" },
+    { label: "Deployments ready", value: readyDeployments, detail: readyDeployments ? "endpoint and alias verified" : "no verified deployment", tone: readyDeployments ? "success" : "neutral" },
+    { label: "Active operations", value: activeOperations, detail: activeOperations ? "progress is being watched" : "no operations in progress", tone: activeOperations ? "warning" : "success" },
+    { label: "Attention needed", value: warningCount, detail: warningCount ? "review Diagnostics" : "no warnings reported", tone: warningCount ? "danger" : "success" },
   ];
   root.innerHTML = cards.map((card) => `
     <article class="summary-card" data-tone="${card.tone}">
@@ -93,7 +94,47 @@ export function renderTelemetry(root, samples, options = {}) {
   });
 }
 
-export function renderNodes(root, state, onAction) {
+function nodeCard(node, open) {
+  const model = node.modelAlias || node.deployment?.alias;
+  const [action, label, variant] = node.deployment
+    ? ["unload", "Unload model", "button-danger"]
+    : ["load", "Load model", "button-secondary"];
+  return `
+    <article class="node-card" data-node-card="${escapeHTML(node.id)}" data-state="${escapeHTML(node.state)}">
+      <div class="node-card-header">
+        <div>
+          <h3 class="node-name" title="${escapeHTML(node.name)}">${escapeHTML(node.name)}</h3>
+          <p class="node-address">${escapeHTML(node.address)}</p>
+        </div>
+        ${stateBadge(node.state)}
+      </div>
+      <div class="node-model">
+        <span class="node-model-label">Observed model</span>
+        ${model ? `<strong class="node-model-name">${escapeHTML(model)}</strong>` : '<span class="node-model-empty">No model observed</span>'}
+        ${node.state === "unmanaged" ? '<span class="node-model-note">Not started by this controller; it will not be stopped or replaced.</span>' : ""}
+      </div>
+      <div class="node-telemetry" data-telemetry-node="${escapeHTML(node.id)}">
+        <div class="node-metrics">${telemetryMarkup(null)}</div>
+        <p class="telemetry-stamp">Waiting for sample</p>
+      </div>
+      <details class="node-details" ${open ? "open" : ""}>
+        <summary>Node details &amp; actions</summary>
+        <dl class="facts-list">${factPairs([
+          ["Endpoint", node.endpoint || "Not observed"],
+          ["Runtime", node.runtime],
+          ["Hardware", node.gpu.name || "GPU state unavailable"],
+          ["Model observation", formatRelativeTime(node.lastRefresh)],
+        ])}</dl>
+        <div class="node-actions">
+          <button class="button button-secondary" type="button" data-node-action="refresh" data-node-id="${escapeHTML(node.id)}">Refresh observation</button>
+          <button class="button ${variant}" type="button" data-node-action="${action}" data-node-id="${escapeHTML(node.id)}" ${isNodeOnline(node) ? "" : "disabled"}>${label}</button>
+        </div>
+      </details>
+    </article>`;
+}
+
+// Re-renders only when the data changed, and then keeps expanded details and focus.
+function renderNodes(root, state, onAction) {
   const { nodes } = state;
   const signature = JSON.stringify([nodes, state.deployments]);
   if (root.nodeSignature === signature) return;
@@ -102,56 +143,20 @@ export function renderNodes(root, state, onAction) {
   const focus = root.contains(document.activeElement) ? document.activeElement : null;
   const focusNode = focus?.closest("[data-node-card]")?.dataset.nodeCard;
   const focusAction = focus?.dataset.nodeAction;
-  root.closest("section")?.querySelector("#node-count")?.replaceChildren(document.createTextNode(countLabel(nodes.length, "node")));
+  document.querySelector("#node-count").textContent = countLabel(nodes.length, "node");
   if (!nodes.length) {
     root.innerHTML = emptyState("No Sparks registered", "Add nodes to the controller configuration to see their capacity and workloads here.");
     return;
   }
-  root.innerHTML = nodes.map((node) => {
-    const { deployment } = node;
-    const action = deployment ? "unload" : "load";
-    return `
-      <article class="node-card" data-node-card="${escapeHTML(node.id)}" data-state="${escapeHTML(node.state)}">
-        <div class="node-card-header">
-          <div>
-            <h3 class="node-name" title="${escapeHTML(node.name)}">${escapeHTML(node.name)}</h3>
-            <p class="node-address">${escapeHTML(node.address)}</p>
-          </div>
-          ${stateBadge(node.state)}
-        </div>
-        <div class="node-model">
-          <span class="node-model-label">Observed model</span>
-          ${node.modelAlias || deployment?.alias ? `<strong class="node-model-name">${escapeHTML(node.modelAlias || deployment.alias)}</strong>` : '<span class="node-model-empty">No model observed</span>'}
-          ${node.state === "unmanaged" ? '<span class="node-model-note">Not started by this controller; it will not be stopped or replaced.</span>' : ""}
-        </div>
-        <div class="node-telemetry" data-telemetry-node="${escapeHTML(node.id)}">
-          <div class="node-metrics">${telemetryMarkup(null)}</div>
-          <p class="telemetry-stamp">Waiting for sample</p>
-        </div>
-        <details class="node-details" ${expanded.has(node.id) ? "open" : ""}>
-          <summary>Node details &amp; actions</summary>
-          <dl class="facts-list">${factPairs([
-            ["Endpoint", node.endpoint || "Not observed"],
-            ["Runtime", node.runtime],
-            ["Hardware", node.gpu.name || "GPU state unavailable"],
-            ["Model observation", formatRelativeTime(node.lastRefresh)],
-          ])}</dl>
-          <div class="node-actions">
-            <button class="button button-secondary" type="button" data-node-action="refresh" data-node-id="${escapeHTML(node.id)}">Refresh observation</button>
-            <button class="button ${action === "unload" ? "button-danger" : "button-secondary"}" type="button" data-node-action="${action}" data-node-id="${escapeHTML(node.id)}" ${isNodeOnline(node) ? "" : "disabled"}>${action === "unload" ? "Unload model" : "Load model"}</button>
-          </div>
-        </details>
-      </article>`;
-  }).join("");
-  root.querySelectorAll("[data-node-action]").forEach((button) => button.addEventListener("click", () => onAction(button.dataset.nodeAction, button.dataset.nodeId)));
+  root.innerHTML = nodes.map((node) => nodeCard(node, expanded.has(node.id))).join("");
+  bindClicks(root, "[data-node-action]", ({ dataset }) => onAction(dataset.nodeAction, dataset.nodeId));
   if (focusNode) {
-    const card = [...root.querySelectorAll("[data-node-card]")].find((item) => item.dataset.nodeCard === focusNode);
-    const target = focusAction ? [...(card?.querySelectorAll("[data-node-action]") || [])].find((item) => item.dataset.nodeAction === focusAction) : card?.querySelector("summary");
-    target?.focus({ preventScroll: true });
+    const card = root.querySelector(`[data-node-card="${CSS.escape(focusNode)}"]`);
+    card?.querySelector(focusAction ? `[data-node-action="${focusAction}"]` : "summary")?.focus({ preventScroll: true });
   }
 }
 
-export function renderRecentOperations(root, state, onSelect) {
+function renderRecentOperations(root, state, onSelect) {
   const operations = newestFirst(state.operations).slice(0, 5);
   if (!operations.length) {
     root.innerHTML = emptyState("", "No operations recorded yet. A load, unload, or refresh will leave a durable trail here.");
@@ -166,7 +171,7 @@ export function renderRecentOperations(root, state, onSelect) {
       </span>
       <span class="recent-operation-status" data-tone="${statusTone(operation.state)}">${escapeHTML(statusLabel(operation.state))}</span>
     </button>`).join("");
-  root.querySelectorAll("[data-operation-id]").forEach((button) => button.addEventListener("click", () => onSelect(button.dataset.operationId)));
+  bindClicks(root, "[data-operation-id]", ({ dataset }) => onSelect(dataset.operationId));
 }
 
 export function renderDashboard(state, elements, actions) {

@@ -1,9 +1,9 @@
 /* Shared, dependency-free UI helpers. The normalizers read exactly the fields
  * controller/resources.py emits; the UI and the API ship together. */
 
-export const API_ROOT = "/api/v1";
+const API_ROOT = "/api/v1";
 
-export class ApiError extends Error {
+class ApiError extends Error {
   constructor(message, details = {}) {
     super(message);
     this.name = "ApiError";
@@ -21,20 +21,8 @@ export function escapeHTML(value) {
     .replaceAll("'", "&#039;");
 }
 
-export function firstDefined(...values) {
-  return values.find((value) => value !== undefined && value !== null && value !== "");
-}
-
-export function numberValue(...values) {
-  const value = firstDefined(...values);
-  if (typeof value === "number" && Number.isFinite(value)) return value;
-  if (typeof value === "string" && value.trim() !== "" && Number.isFinite(Number(value))) return Number(value);
-  return null;
-}
-
-export function formatBytes(value) {
-  const bytes = numberValue(value);
-  if (bytes === null || bytes < 0) return "—";
+export function formatBytes(bytes) {
+  if (!Number.isFinite(bytes) || bytes < 0) return "—";
   if (bytes < 1024) return `${Math.round(bytes)} B`;
   const units = ["KB", "MB", "GB", "TB"];
   let amount = bytes;
@@ -46,9 +34,8 @@ export function formatBytes(value) {
   return `${amount >= 10 || unit === 0 ? amount.toFixed(0) : amount.toFixed(1)} ${units[unit]}`;
 }
 
-export function formatPercent(value) {
-  const percent = numberValue(value);
-  if (percent === null) return "—";
+export function formatPercent(percent) {
+  if (!Number.isFinite(percent)) return "—";
   return `${Math.round(Math.max(0, Math.min(100, percent)))}%`;
 }
 
@@ -61,9 +48,7 @@ export function formatDate(value, fallback = "Not recorded") {
 
 export function formatRelativeTime(value) {
   if (!value) return "not recorded";
-  const date = new Date(value);
-  if (Number.isNaN(date.getTime())) return String(value);
-  const seconds = Math.round((Date.now() - date.getTime()) / 1000);
+  const seconds = Math.round((Date.now() - Date.parse(value)) / 1000);
   if (seconds < 10) return "just now";
   if (seconds < 60) return `${seconds}s ago`;
   const minutes = Math.round(seconds / 60);
@@ -73,18 +58,13 @@ export function formatRelativeTime(value) {
   return formatDate(value);
 }
 
-export function formatDuration(start, end = null) {
-  if (!start) return "—";
-  const startDate = new Date(start);
-  const endDate = end ? new Date(end) : new Date();
-  if (Number.isNaN(startDate.getTime()) || Number.isNaN(endDate.getTime())) return "—";
-  let seconds = Math.max(0, Math.round((endDate - startDate) / 1000));
+export function formatDuration(start, end) {
+  const elapsed = (end ? Date.parse(end) : Date.now()) - Date.parse(start);
+  const seconds = Math.max(0, Math.round(elapsed / 1000));
   const hours = Math.floor(seconds / 3600);
-  seconds -= hours * 3600;
-  const minutes = Math.floor(seconds / 60);
-  seconds -= minutes * 60;
+  const minutes = Math.floor((seconds % 3600) / 60);
   if (hours) return `${hours}h ${minutes}m`;
-  if (minutes) return `${minutes}m ${seconds}s`;
+  if (minutes) return `${minutes}m ${seconds % 60}s`;
   return `${seconds}s`;
 }
 
@@ -93,19 +73,18 @@ function createIdempotencyKey(prefix) {
   return `${prefix}-${Date.now()}-${Math.random().toString(16).slice(2)}`;
 }
 
-export async function apiFetch(path, options = {}) {
-  const method = (options.method || "GET").toUpperCase();
-  const headers = new Headers(options.headers || {});
-  headers.set("Accept", "application/json");
-  let body = options.body;
-  if (body && typeof body === "object" && !(body instanceof Blob) && !(body instanceof FormData)) {
-    body = JSON.stringify(body);
-    headers.set("Content-Type", "application/json");
-  }
-  if (method !== "GET" && method !== "HEAD") headers.set("Idempotency-Key", createIdempotencyKey(method.toLowerCase()));
+export async function apiFetch(path, { method = "GET", body, signal } = {}) {
+  const headers = new Headers({ Accept: "application/json" });
+  if (body) headers.set("Content-Type", "application/json");
+  if (method !== "GET") headers.set("Idempotency-Key", createIdempotencyKey(method.toLowerCase()));
   let response;
   try {
-    response = await fetch(path === "/api/health" ? path : `${API_ROOT}${path}`, { ...options, method, headers, body });
+    response = await fetch(path === "/api/health" ? path : `${API_ROOT}${path}`, {
+      method,
+      headers,
+      body: body && JSON.stringify(body),
+      signal,
+    });
   } catch {
     throw new ApiError("The local controller could not be reached.", {
       code: "controller_unreachable",
@@ -113,16 +92,18 @@ export async function apiFetch(path, options = {}) {
     });
   }
 
-  const raw = await response.text();
-  let payload = null;
-  if (raw) {
-    try { payload = JSON.parse(raw); } catch { payload = { raw }; }
-  }
+  const text = await response.text();
+  let payload = {};
+  try { payload = JSON.parse(text); } catch { /* An empty or non-JSON body has no error envelope. */ }
   if (!response.ok) {
-    const error = payload?.error || {};
+    const error = payload.error || {};
     throw new ApiError(error.message || `The controller returned HTTP ${response.status}.`, error);
   }
-  return payload ?? {};
+  return payload;
+}
+
+export function apiPost(path, body = {}) {
+  return apiFetch(path, { method: "POST", body });
 }
 
 // Node actions act on the observed deployment unless it is stopped or failed.
@@ -174,17 +155,16 @@ export function operationFromPayload(payload) {
   return payload.operation?.action ? normalizeOperation(payload.operation) : null;
 }
 
+function copyProbeText(probe) {
+  if (!probe) return "";
+  if (probe.failures) return ` Copy probe failed ${probe.failures} of ${probe.consecutive_failures} times in a row.`;
+  return probe.last === "pass" ? " Copy probe passed." : "";
+}
+
 // The quality watch's last counted window and copy probe, if the profile enables them.
 function draftAcceptance(watch) {
   if (!watch) return "";
-  const probe = watch.copy_probe;
-  const copies = !probe
-    ? ""
-    : probe.failures
-      ? ` Copy probe failed ${probe.failures} of ${probe.consecutive_failures} times in a row.`
-      : probe.last === "pass"
-        ? " Copy probe passed."
-        : "";
+  const copies = copyProbeText(watch.copy_probe);
   if (watch.acceptance_percent === null) return ` Draft acceptance not measured yet.${copies}`;
   const low = watch.low_windows
     ? `, below the ${watch.min_acceptance_percent} % floor in ${watch.low_windows} of ${watch.consecutive_windows} windows`
@@ -192,31 +172,33 @@ function draftAcceptance(watch) {
   return ` Draft acceptance ${watch.acceptance_percent} %${low}.${copies}`;
 }
 
+function watchdogLine(item) {
+  const name = item.deployment_id;
+  const cause = item.degraded ? "output degraded" : "crashed";
+  const attempt = item.attempt ? `attempt ${item.attempt} of ${item.max_attempts}` : "a recovery";
+  switch (item.state) {
+    case "watching":
+      return `${name}: serving. Automatic recovery is ${item.auto_recover ? "on" : "off for this profile"}.${draftAcceptance(item.quality_watch)}`;
+    case "failing":
+      return `${name}: ${countLabel(item.failed_probes, "failed probe")}, confirming a crash.`;
+    case "busy":
+      return `${name}: an operation for it is queued or running.`;
+    case "recovery-scheduled":
+      return `${name}: ${cause}, ${attempt} starts ${formatDate(item.next_attempt_at)}.`;
+    case "report-due":
+      return item.degraded
+        ? `${name}: output degraded, a new quality report decides again.`
+        : `${name}: the last recovery did not serve, a crash report follows.`;
+    case "superseded":
+      return `${name}: ${cause}, left to the operator after a later operation.`;
+    default:
+      return `${name}: needs attention. ${item.message || "Read its latest crash report."}`;
+  }
+}
+
 // One sentence per deployment the watchdog watches or is recovering.
 export function watchdogLines(watchdog) {
-  return watchdog.deployments.map((item) => {
-    const name = item.deployment_id;
-    const attempt = item.attempt ? `attempt ${item.attempt} of ${item.max_attempts}` : "a recovery";
-    const cause = item.degraded ? "output degraded" : "crashed";
-    switch (item.state) {
-      case "watching":
-        return `${name}: serving. Automatic recovery is ${item.auto_recover ? "on" : "off for this profile"}.${draftAcceptance(item.quality_watch)}`;
-      case "failing":
-        return `${name}: ${countLabel(item.failed_probes, "failed probe")}, confirming a crash.`;
-      case "busy":
-        return `${name}: an operation for it is queued or running.`;
-      case "recovery-scheduled":
-        return `${name}: ${cause}, ${attempt} starts ${formatDate(item.next_attempt_at)}.`;
-      case "report-due":
-        return item.degraded
-          ? `${name}: output degraded, a new quality report decides again.`
-          : `${name}: the last recovery did not serve, a crash report follows.`;
-      case "superseded":
-        return `${name}: ${cause}, left to the operator after a later operation.`;
-      default:
-        return `${name}: needs attention. ${item.message || "Read its latest crash report."}`;
-    }
-  });
+  return watchdog.deployments.map(watchdogLine);
 }
 
 export function isTerminalOperation(operation) {
@@ -288,7 +270,7 @@ export function countLabel(count, singular, plural = `${singular}s`) {
 }
 
 export function newestFirst(operations) {
-  return [...operations].sort((a, b) => new Date(b.requestedAt || 0) - new Date(a.requestedAt || 0));
+  return [...operations].sort((a, b) => new Date(b.requestedAt) - new Date(a.requestedAt));
 }
 
 export function isNodeOnline(node) {
@@ -315,11 +297,48 @@ export function emptyState(title, copy) {
 }
 
 export function warningNotes(warnings) {
-  return (warnings || []).map((warning) => `<p class="setup-warning">${escapeHTML(warning)}</p>`).join("");
+  return warnings.map((warning) => `<p class="setup-warning">${escapeHTML(warning)}</p>`).join("");
+}
+
+export function errorNote(message) {
+  return message ? `<p class="setup-error">${escapeHTML(message)}</p>` : "";
 }
 
 export function actionMark(action) {
   return `<span class="operation-action-mark" data-action="${escapeHTML(action)}" aria-hidden="true">${escapeHTML(ACTIONS[action].glyph)}</span>`;
+}
+
+export function operationProgress(operation, name, tone) {
+  const percent = `${escapeHTML(operation.progress_percent)}%`;
+  return `
+    <div class="progress-summary"><p class="progress-label">${escapeHTML(operation.message)}</p><strong class="progress-percent">${percent}</strong></div>
+    <progress class="progress-track" data-tone="${escapeHTML(tone)}" max="100" value="${escapeHTML(operation.progress_percent)}" aria-label="${escapeHTML(name)} ${percent} complete">${percent}</progress>`;
+}
+
+/* The next three take one argument (`aside`, `control`, `input`) that is markup:
+ * the caller escapes what it puts there. */
+
+export function cardHeading(eyebrow, title, aside = "") {
+  return `<div class="card-heading-row"><div><p class="eyebrow">${escapeHTML(eyebrow)}</p><h2>${escapeHTML(title)}</h2></div>${aside}</div>`;
+}
+
+export function labelledField(label, control, help = "") {
+  return `<label class="field-group"><span class="field-label">${escapeHTML(label)}</span>
+    ${control}${help && `<span class="field-help">${escapeHTML(help)}</span>`}</label>`;
+}
+
+export function targetOption(input, name, detail = "") {
+  return `<label class="target-option">${input}
+    <span class="target-copy"><span class="target-name">${escapeHTML(name)}</span>${detail && `<span class="target-detail">${escapeHTML(detail)}</span>`}</span></label>`;
+}
+
+export function selectOption(value, label, selected) {
+  return `<option value="${escapeHTML(value)}" ${selected ? "selected" : ""}>${escapeHTML(label)}</option>`;
+}
+
+// Calls onClick(element) for a click on any element that matches selector.
+export function bindClicks(container, selector, onClick) {
+  container.querySelectorAll(selector).forEach((element) => element.addEventListener("click", () => onClick(element)));
 }
 
 /* Nodes a load on targetIds will stop. A deployment observed on a selected node
@@ -329,11 +348,9 @@ export function switchStopEntries(targetIds, nodes) {
   const selected = new Set(targetIds);
   const nodesById = new Map(nodes.map((node) => [node.id, node]));
   const entries = new Map();
-  for (const node of nodes) {
-    if (!selected.has(node.id)) continue;
-    const { deployment } = node;
-    if (!deployment) continue;
-    for (const nodeId of [node.id, ...deployment.nodeIds]) {
+  for (const { id, deployment } of nodes) {
+    if (!deployment || !selected.has(id)) continue;
+    for (const nodeId of [id, ...deployment.nodeIds]) {
       if (entries.has(nodeId)) continue;
       entries.set(nodeId, {
         node: nodesById.get(nodeId) || { id: nodeId, name: nodeId },
@@ -392,7 +409,7 @@ export function busyRunner(busy, render, onError) {
   };
 }
 
-export function startPoller(callback, interval = 2000) {
+export function startPoller(callback, interval) {
   let timer = null;
   let stopped = false;
   const run = async () => {

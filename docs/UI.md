@@ -184,8 +184,8 @@ values.
   cursor.
 - `GET /api/v1/setup`, `GET /api/v1/setup/scans/{id}`,
   `GET /api/v1/setup/ssh-keys`, `GET /api/v1/recipes`,
-  `GET /api/v1/catalog/vllm-releases` and `GET /api/v1/updates` for the
-  Setup, Recipes and Updates pages.
+  `GET /api/v1/catalog/vllm-releases`, `GET /api/v1/catalog/local-images` and
+  `GET /api/v1/updates` for the Setup, Recipes and Updates pages.
 
 ## Mutations the UI sends
 
