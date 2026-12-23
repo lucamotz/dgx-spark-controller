@@ -92,6 +92,22 @@ class SSHTransportTests(unittest.TestCase):
             executor.reverse_tunnel_command("spark-1", 18877, 45678),
         )
 
+    def test_every_command_uses_a_port_other_than_22(self) -> None:
+        def executor(port: int) -> SSHExecutor:
+            node = SSHNode("spark-1", "192.0.2.10", "operator", "/key", port=port)
+            return SSHExecutor({"spark-1": node})
+
+        for command in (
+            lambda ssh: ssh.command_for("spark-1"),
+            lambda ssh: ssh.reverse_tunnel_command("spark-1", 18877, 45678),
+        ):
+            default, custom = command(executor(22)), command(executor(2222))
+            self.assertNotIn("-p", default)
+            before_key = default.index("-i")
+            self.assertEqual(
+                (*default[:before_key], "-p", "2222", *default[before_key:]), custom
+            )
+
     def test_reverse_tunnel_rejects_out_of_range_ports(self) -> None:
         executor = self.executor()
         for remote, local in (

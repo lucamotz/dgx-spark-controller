@@ -10,6 +10,7 @@ import math
 import tempfile
 import unittest
 from pathlib import Path
+from subprocess import CompletedProcess
 from unittest.mock import patch
 
 from catalog_fakes import QWEN_LINK, fixture_catalog
@@ -24,7 +25,7 @@ from controller.discovery.setup import (
     SetupService,
 )
 from controller.discovery.sshkeys import KeyCandidate
-from controller.host import ServiceHost
+from controller.host import ServiceHost, build_live_transport
 from controller.operations import OperationAction, OperationPhase
 from controller.paths import AppPaths
 
@@ -59,17 +60,17 @@ def fake_keys(*_args, **_kwargs) -> list[KeyCandidate]:
 class SetupFlowMixin:
     paths: AppPaths
 
-    def connect(self, setup: SetupService, host: str) -> dict:
-        keys = setup.host_keys({"host": host, "port": 22})["keys"]
+    def connect(self, setup: SetupService, host: str, port: int = 22) -> dict:
+        keys = setup.host_keys({"host": host, "port": port})["keys"]
         setup.trust_host_key(
             {
                 "host": host,
-                "port": 22,
+                "port": port,
                 "fingerprints": [key["fingerprint_sha256"] for key in keys],
             }
         )
         return setup.identify(
-            {"host": host, "port": 22, "user": "spark", "key_id": KEY_ID}
+            {"host": host, "port": port, "user": "spark", "key_id": KEY_ID}
         )
 
     def onboard(self, setup: SetupService) -> list[dict]:
@@ -180,6 +181,57 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
         self.assertEqual(("10.10.10.1",), nodes[0].cluster_addresses)
         self.assertEqual("~/.ssh/id_ed25519", nodes[0].ssh.key_path)
         self.assertEqual([True], self.saved)
+
+    def test_saved_ssh_port_reaches_ssh_with_the_pinned_host_key(self) -> None:
+        host = FAKE_HOSTS[0]
+        for port, token, port_words in (
+            (22, host, []),
+            (2222, f"[{host}]:2222", ["-p", "2222"]),
+        ):
+            with self.subTest(port=port):
+                self.connect(self.setup, host, port)
+                self.setup.save_nodes(
+                    {"nodes": [{"host": host, "port": port, "key_id": KEY_ID}]}
+                )
+                saved = self.paths.nodes_file.read_text()
+                self.assertEqual(port != 22, '"port"' in saved)
+                pinned = self.paths.known_hosts_file.read_text().splitlines()[-1]
+                self.assertEqual(token, pinned.split()[0])
+                [node] = load_nodes(self.paths.nodes_file)
+                transport, _recipes, _updates = build_live_transport(
+                    [node], (), self.paths
+                )
+                with (
+                    patch("controller.transport.ssh.os.path.isfile", return_value=True),
+                    patch(
+                        "controller.transport.ssh.subprocess.run",
+                        return_value=CompletedProcess([], 255, "", ""),
+                    ) as run,
+                ):
+                    transport.observe(node.node_id)
+                argv = run.call_args.args[0]
+                options = [*self.setup.known_hosts_options(), *port_words, "-i"]
+                start = argv.index("-i") - len(options) + 1
+                self.assertEqual(options, argv[start : argv.index("-i") + 1])
+
+    def test_one_address_is_one_node_whatever_its_ssh_port(self) -> None:
+        host = FAKE_HOSTS[0]
+        nodes = [
+            {"host": host, "port": port, "key_id": KEY_ID, "node_id": f"node-{port}"}
+            for port in (22, 2222)
+        ]
+        for node in nodes:
+            self.connect(self.setup, host, node["port"])
+        suggested_ids = [{**node, "node_id": None} for node in nodes]
+        for together in (nodes, suggested_ids):
+            with assert_discovery_error(self, "invalid_node_config") as caught:
+                self.setup.save_nodes({"nodes": together})
+            self.assertIn("same address", caught.exception.message)
+        self.assertFalse(self.paths.nodes_file.exists())
+        for node in nodes:
+            self.setup.save_nodes({"nodes": [node]})
+        [saved] = load_nodes(self.paths.nodes_file)
+        self.assertEqual(("node-2222", 2222), (saved.node_id, saved.ssh.port))
 
     def test_cluster_addresses_must_be_reported_by_the_node(self) -> None:
         self.connect(self.setup, FAKE_HOSTS[0])

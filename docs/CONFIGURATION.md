@@ -99,6 +99,7 @@ two-node cluster:
 | `nodes[].ssh.user` | string | required | remote account |
 | `nodes[].ssh.key_path` | string | required | path to the private key; a reference, never key contents |
 | `nodes[].ssh.connect_timeout_s` | integer | `10` | positive seconds |
+| `nodes[].ssh.port` | integer | `22` | 1–65535; passed to `ssh -p` unless it is 22 |
 | `nodes[].management_address` | string | required | host for endpoint URLs |
 | `nodes[].cluster_addresses` | string array | `[]` | addresses on the direct node-to-node link |
 | `nodes[].labels` | string array | `[]` | matched by profile `node_selector.required_labels` |
@@ -107,8 +108,12 @@ two-node cluster:
 | `nodes[].endpoint_ports` | `{start, end}` | `11434`–`11434` | inclusive range a profile port must fall into |
 
 The wizard sets `connect_timeout_s` to 10 and `endpoint_ports` to 8000–8999,
-and derives labels and capabilities from the identity probe. IDs are 1–128
-characters matching `[a-z0-9][a-z0-9._-]*`.
+writes `port` only when it is not 22, and derives labels and capabilities from
+the identity probe. IDs are 1–128 characters matching `[a-z0-9][a-z0-9._-]*`.
+
+The host key of a node with another SSH port is pinned as `[host]:port`. If you
+add `port` by hand, trust the key for that port in Setup first. A `Port` for
+this host in `~/.ssh/config` still applies to a node with port 22.
 
 ## Profile document
 

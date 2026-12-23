@@ -33,7 +33,7 @@ from controller.discovery.identify import (
     probe_identity,
 )
 from controller.discovery.network import DiscoveryError
-from controller.domain import ID_RE
+from controller.domain import DEFAULT_SSH_PORT, ID_RE
 from controller.paths import AppPaths, write_private_json
 
 MODEL_ROOT_RE = re.compile(r"/[A-Za-z0-9._/-]{1,200}\Z")
@@ -366,6 +366,14 @@ class SetupService:
         if not isinstance(replace, bool):
             raise DiscoveryError("invalid_request", "'replace' must be true or false.")
         new_entries = [self._node_entry(item) for item in raw_nodes]
+        addresses = {entry["management_address"] for entry in new_entries}
+        if len(addresses) != len(new_entries):
+            raise DiscoveryError(
+                "invalid_node_config",
+                "Two nodes in this save have the same address.",
+                "Save one node per address. Model endpoints use the address without "
+                "the SSH port.",
+            )
         merged = _merge_nodes([] if replace else self._saved_nodes(), new_entries)
         document = {"schema_version": 1, "nodes": merged}
         try:
@@ -508,15 +516,18 @@ def _suggested_node(
     if identity.rdma_devices:
         capabilities.append("roce")
     home = identity.home_dir if identity.home_dir.startswith("/") else "/home"
+    ssh = {
+        "address": target.host,
+        "user": target.user,
+        "key_path": key.display_path,
+        "connect_timeout_s": 10,
+    }
+    if target.port != DEFAULT_SSH_PORT:
+        ssh["port"] = target.port
     return {
         "id": node_id[:63],
         "display_name": hostname[:80],
-        "ssh": {
-            "address": target.host,
-            "user": target.user,
-            "key_path": key.display_path,
-            "connect_timeout_s": 10,
-        },
+        "ssh": ssh,
         "management_address": target.host,
         "cluster_addresses": list(identity.cluster_addresses),
         "labels": ["spark", "gb10"] if identity.is_dgx_spark else ["linux-gpu"],
@@ -681,4 +692,4 @@ def _request_host(body: Mapping[str, Any]) -> str:
 
 
 def _request_port(body: Mapping[str, Any]) -> int:
-    return hostkeys.validate_port(body.get("port", hostkeys.DEFAULT_SSH_PORT))
+    return hostkeys.validate_port(body.get("port", DEFAULT_SSH_PORT))

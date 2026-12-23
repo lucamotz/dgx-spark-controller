@@ -477,7 +477,9 @@ All setup routes work in setup mode. None of them changes anything on a node.
   `nodes.json` from nodes identified in the last 30 minutes (`409
   node_not_identified` otherwise). Each entry needs `host`, `port` and
   `key_id`, and may override `node_id`, `display_name`, `model_root` and
-  `cluster_addresses` (only addresses the node reported). The response is the
+  `cluster_addresses` (only addresses the node reported). A `port` other than
+  22 is saved as `ssh.port`. Two entries with the same host are refused with
+  `invalid_node_config`, also when their ports differ. The response is the
   merged node list and the file path. The controller then reloads.
 
 ## Catalog routes

@@ -29,6 +29,7 @@ from pathlib import Path
 
 from controller.discovery.commands import Runner, run_captured
 from controller.discovery.network import DiscoveryError
+from controller.domain import DEFAULT_SSH_PORT
 from controller.paths import write_private_file
 
 SUPPORTED_HOST_KEY_TYPES: tuple[str, ...] = (
@@ -39,7 +40,6 @@ SUPPORTED_HOST_KEY_TYPES: tuple[str, ...] = (
     "ssh-rsa",
 )
 KEYSCAN_KEY_TYPES = "ed25519,ecdsa,rsa"
-DEFAULT_SSH_PORT = 22
 MAX_KEY_BLOB_BYTES = 16 * 1024
 MAX_KNOWN_HOSTS_BYTES = 1024 * 1024
 MAX_KEYSCAN_TIMEOUT_SECONDS = 60
