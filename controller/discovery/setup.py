@@ -483,7 +483,8 @@ def _parse_targets(requested: Any) -> list[ipaddress.IPv4Network]:
             "invalid_scan_target",
             f"One scan takes at most {MAX_REQUESTED_TARGETS} targets, "
             f"but {len(requested)} were requested.",
-            "Remove the networks your Sparks are not on, or run more than one scan.",
+            "Clear the list to scan all local networks, or remove some networks and "
+            "scan them separately.",
         )
     return [network.validate_scan_target(item) for item in requested]
 

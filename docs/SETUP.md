@@ -58,8 +58,9 @@ On every node (DGX OS, or another GB10 system such as the ASUS Ascent GX10):
 
 The wizard proposes scan targets from your local private networks. A network
 larger than a /22 is narrowed to the /24 that contains your own address. You
-can edit the list (comma- or space-separated, up to eight targets) or add a
-host by address or name and skip the scan.
+can edit the list (comma- or space-separated, up to eight targets), clear it to
+scan all local private networks, or add a host by address or name and skip the
+scan.
 
 The scan is bounded and read-only:
 

@@ -18,6 +18,7 @@ from harness import wait_until
 
 from controller.config import load_nodes
 from controller.discovery.hostkeys import KnownHostEntry
+from controller.discovery.network import LocalNetwork
 from controller.discovery.setup import (
     FakeDiscoveryBackend,
     RealDiscoveryBackend,
@@ -109,6 +110,14 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
         self.assertEqual(
             targets, self.setup.start_scan({"targets": targets})["targets"]
         )
+
+    def test_scan_without_targets_covers_more_than_eight_local_networks(self) -> None:
+        networks = [
+            LocalNetwork(f"en{i}", f"10.0.{i}.5", f"10.0.{i}.0/24") for i in range(9)
+        ]
+        with patch.object(self.setup.backend, "local_networks", return_value=networks):
+            scan = self.setup.start_scan({})
+        self.assertEqual([item.network for item in networks], scan["targets"])
 
     def test_scan_finds_the_fake_sparks(self) -> None:
         scan_id = self.setup.start_scan({})["id"]
