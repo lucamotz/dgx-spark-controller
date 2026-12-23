@@ -145,9 +145,16 @@ class LifecycleTestCase(unittest.TestCase):
     def use_transport(self, transport: FakeNodeTransport, **options: Any) -> None:
         """Run a new engine over ``transport``, polling without a pause by default."""
         self.transport = transport
+        self.addCleanup(self.assert_no_model_started_beside_another, transport)
         self.engine = OperationOrchestrator(
             self.journal, transport, **{"poll_interval_seconds": 0, **options}
         )
+
+    def assert_no_model_started_beside_another(
+        self, transport: FakeNodeTransport
+    ) -> None:
+        for node in transport.nodes.values():
+            self.assertEqual([], node.started_beside, node.node_id)
 
     def load(self, deployment: DeploymentSpec) -> OperationRecord:
         queued, _ = self.engine.submit_load(

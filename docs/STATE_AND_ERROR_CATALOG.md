@@ -117,9 +117,8 @@ container exited after its launcher succeeded; the load then fails promptly
 and rolls back instead of waiting for the startup timeout. The unit of an
 `independent` profile uses `unit_start_failed`, `unit_stop_failed`,
 `unit_stop_timeout` and `ssh_execution_failed`. A transport failure without a
-code is `transport_failed`. In fake mode, simulated failures use
-`start_failed`, `stop_failed`, `conflicting_deployment` and
-`insufficient_memory`. `unsupported_action`, `illegal_phase_transition` and
+code is `transport_failed`. In fake mode, simulated failures use `start_failed`
+and `stop_failed`. `unsupported_action`, `illegal_phase_transition` and
 `illegal_state_transition` mean a defect in the controller.
 
 `internal_error` is an error that no step expects, for example a failed journal

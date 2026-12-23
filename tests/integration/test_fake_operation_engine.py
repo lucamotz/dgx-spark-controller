@@ -23,7 +23,12 @@ from lifecycle_fakes import (
     spec,
 )
 
-from controller.operations import NodeAssignment, OperationAction, OperationState
+from controller.operations import (
+    NodeAssignment,
+    OperationAction,
+    OperationRecord,
+    OperationState,
+)
 from controller.resources import operation_resource
 from controller.transport.base import CommandResult, NodeObservation, UnitState
 from controller.transport.fake import FakeNodeTransport
@@ -572,11 +577,28 @@ class LostStopAnswer(FakeNodeTransport):
         self.pending_stop = (node_id, deployment_id)
         return CommandResult(False, "SSH timed out", "ssh_execution_failed")
 
+
+class OutageAfterStart(FakeNodeTransport):
+    """Starts deployment ``single``, then loses the answer and the node for a while."""
+
+    def __init__(self, nodes, *, lost_observations: float) -> None:
+        super().__init__(nodes)
+        self.lost_observations = lost_observations
+        self.fail_stop = False
+
     def start(self, node_id, spec, assignment):
-        if self.node(node_id).active_deployment_id:
-            # The start scripts never replace or adopt an existing container.
-            return CommandResult(False, "container already exists", "boom")
-        return super().start(node_id, spec, assignment)
+        result = super().start(node_id, spec, assignment)
+        if spec.deployment_id != "single":
+            return result
+        self.node(node_id).reachable = False
+        self.node(node_id).fail_stop = self.fail_stop
+        return CommandResult(False, "SSH timed out", "ssh_execution_failed")
+
+    def observe(self, node_id):
+        if not self.node(node_id).reachable:
+            self.lost_observations -= 1
+            self.node(node_id).reachable = self.lost_observations < 0
+        return super().observe(node_id)
 
 
 class CrossPlacementSwitchTests(LifecycleTestCase):
@@ -693,6 +715,76 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
                 )
                 self.unload("tp")
 
+    def switch_with_outage(
+        self, lost_observations: float, *, fail_stop: bool = False
+    ) -> OperationRecord:
+        """Switch from ``tp`` to ``single``, whose node is lost after its start."""
+        self.use_transport(
+            OutageAfterStart(
+                fake_nodes("node-a", "node-b"), lost_observations=lost_observations
+            ),
+            monotonic=itertools.count().__next__,
+        )
+        self.load_ready(self.cluster)
+        self.transport.fail_stop = fail_stop
+        return self.load(replace(self.single, stop_timeout_seconds=20))
+
+    def test_node_that_answers_again_gets_the_replaced_deployment_back(self) -> None:
+        for lost_observations in (0, 5):
+            with self.subTest(lost_observations=lost_observations):
+                operation = self.switch_with_outage(lost_observations)
+
+                self.assertEqual(OperationState.FAILED, operation.state)
+                self.assertEqual("ssh_execution_failed", operation.error_code)
+                self.assertEqual("restored", operation.result["rollback"])
+                self.assertEqual("tp", self.transport.observe("node-a").deployment_id)
+                self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+                self.assertEqual(("stopped", "failed"), self.journaled_states("single"))
+                self.unload("tp")
+
+    def test_rollback_repeats_a_stop_whose_answer_was_lost(self) -> None:
+        stop = self.transport.stop
+        answers = iter([False, False])
+
+        def lose_two_answers(node_id, deployment_id, **options):
+            result = stop(node_id, deployment_id, **options)
+            if deployment_id == "single" and not next(answers, True):
+                return CommandResult(False, "SSH timed out", "ssh_execution_failed")
+            return result
+
+        self.transport.node("node-a").canary_completion_tokens = 0
+        with patch.object(self.transport, "stop", lose_two_answers):
+            operation = self.load(spec("single", post_stop_free=32, canary=CANARY))
+
+        self.assertEqual(OperationState.FAILED, operation.state)
+        self.assertEqual("restored", operation.result["rollback"])
+        self.assertEqual(("stopped", "failed"), self.journaled_states("single"))
+
+    def test_no_restore_beside_a_deployment_that_may_still_run(self) -> None:
+        for lost_observations, fail_stop in ((float("inf"), False), (5, True)):
+            with self.subTest(lost_observations=lost_observations):
+                operation = self.switch_with_outage(
+                    lost_observations, fail_stop=fail_stop
+                )
+
+                self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+                self.assertEqual("rollback_incomplete", operation.error_code)
+                self.assertIn(
+                    "could not stop single on node-a", operation.error_message
+                )
+                self.assertIn(
+                    "tp was not started again, because node-a may still run a model.",
+                    operation.error_message,
+                )
+                self.assertEqual([], self.transport.node("node-a").started_beside)
+                self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+                self.assertEqual(
+                    ("stopped", "unknown"), self.journaled_states("single")
+                )
+                self.transport.node("node-a").reachable = True
+                self.transport.node("node-a").fail_stop = False
+                self.unload("single")
+
     def test_unproven_stop_leaves_the_replaced_deployment_unknown(self) -> None:
         def lose_the_node(node_id, *_args, **_options):
             self.transport.node(node_id).reachable = False
@@ -716,6 +808,29 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
 
         self.assertEqual("rollback_incomplete", operation.error_code)
         self.assertIsNone(self.transport.observe("node-a").deployment_id)
+        self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+
+    def test_leftover_rank_is_not_restarted_beside_another_model(self) -> None:
+        # Only the worker of tp is left, and another model uses the head's node.
+        self.transport.stop("node-a", "tp", timeout_seconds=0)
+        self.load_ready(self.single)
+
+        # node-b comes first, so tp is stopped first, which node-a refuses.
+        operation = self.load(
+            spec(
+                "new",
+                NodeAssignment("node-b", "head"),
+                NodeAssignment("node-a", "worker"),
+            )
+        )
+
+        self.assertEqual("rollback_incomplete", operation.error_code)
+        self.assertIn(
+            "tp was not started again, because node-a may still run a model.",
+            operation.error_message,
+        )
+        self.assertEqual("single", self.transport.observe("node-a").deployment_id)
+        self.assertEqual(("ready", "ready"), self.journaled_states("single"))
         self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
 
     def test_unreleased_memory_restores_the_replaced_deployment(self) -> None:

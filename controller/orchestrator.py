@@ -687,15 +687,17 @@ class OperationOrchestrator:
                 code="rollback_started",
                 message="Cleaning up partial deployment and restoring prior placement.",
             )
-            self._stop_started_ranks(
-                operation_id, progress.started, problems, label="partial deployment"
-            )
+            self._stop_started_ranks(operation_id, progress.started, problems)
             stopped = not problems
             if progress.failed_stop is not None:
                 self._await_failed_stop(operation_id, progress.failed_stop)
             for previous in progress.replaced:
-                self._restore_previous(operation_id, previous, progress.unstopped)
-                unrestored.remove(previous)
+                try:
+                    self._restore_previous(operation_id, previous, progress.unstopped)
+                except OperationError as error:
+                    problems.append(error.message)
+                else:
+                    unrestored.remove(previous)
         except Exception as error:
             # Rollback must report any uncertainty, never hide it.
             problems.append(_as_operation_error(error).message)
@@ -761,6 +763,7 @@ class OperationOrchestrator:
                 # A start refuses a container that still exists. Readiness, not
                 # this answer, decides whether the restart worked.
                 self._stop_gracefully(spec, rank.assignment.node_id)
+            self._verifier.wait_idle(operation_id, spec)
             for assignment in sorted(
                 spec.assignments, key=lambda item: (not item.is_worker, item.node_id)
             ):
@@ -1001,22 +1004,28 @@ class OperationOrchestrator:
         operation_id: str,
         started: Sequence[_Rank],
         problems: list[str],
-        *,
-        label: str = "",
     ) -> None:
         """Stop ranks in reverse start order; add each failure to ``problems``."""
-        for spec, assignment in reversed(started):
-            result = self._stop_escalating(spec, assignment.node_id)
-            if not result.ok:
-                problems.append(
-                    f"could not stop {label or spec.deployment_id} on "
-                    f"{assignment.node_id}: {result.message}"
-                )
-        for spec, assignment in started:
-            try:
-                self._verifier.wait_released(operation_id, spec, [assignment.node_id])
-            except OperationError as error:
-                problems.append(error.message)
+        # A node that was lost can answer again by the second attempt.
+        for _attempt in range(2):
+            failures: list[str] = []
+            for spec, assignment in reversed(started):
+                result = self._stop_escalating(spec, assignment.node_id)
+                if not result.ok:
+                    failures.append(
+                        f"could not stop {spec.deployment_id} on "
+                        f"{assignment.node_id}: {result.message}"
+                    )
+            for spec, assignment in started:
+                try:
+                    self._verifier.wait_released(
+                        operation_id, spec, [assignment.node_id]
+                    )
+                except OperationError as error:
+                    failures.append(error.message)
+            if not failures:
+                break
+        problems.extend(failures)
 
     def _stop_gracefully(self, spec: DeploymentSpec, node_id: str) -> CommandResult:
         return self.transport.stop(
