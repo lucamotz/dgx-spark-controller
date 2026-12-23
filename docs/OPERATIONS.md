@@ -207,7 +207,8 @@ sequenceDiagram
    the controller does not manage with `unmanaged_conflict`, and a managed
    deployment that is not ready on all its nodes with `deployment_not_ready`.
    The ready managed deployments are the ones to restore.
-3. Probe every node's helper; any state but `ready` fails with
+3. Probe every node's helper. A probe that fails or lacks a value the update
+   needs fails with `node_unreachable`, any helper state but `ready` with
    `update_helper_not_ready`. Run each serving deployment's read-only
    preflight (`preflight_failed`).
 4. Start the relay and the tunnels and run the helper's `check` on every node.

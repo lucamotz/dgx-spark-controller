@@ -360,7 +360,7 @@ shared lifecycle code (`operation_locked`, `node_unreachable`,
 | --- | --- |
 | `update_blocked` | a recipe prepare or delete is running |
 | `deployment_not_ready` | a managed deployment is not ready on all of its nodes |
-| `update_helper_not_ready` | a node's helper is not `ready` |
+| `update_helper_not_ready` | a node's helper is `missing`, `outdated` or `no-sudo` |
 | `update_check_failed` | a node could not check through the relay, or its answer lacks a readable count; a cause the helper reports replaces it: `relay_unreachable`, `apt_update_failed`, `firmware_refresh_failed`, `update_running`, `helper_mismatch` |
 | `relay_tunnel_failed` | a node's tunnel did not reach this relay session, for example because another program holds port 18877 there |
 | `relay_failed` | the relay failed on the controller host, for example it could not create its cache directory |

@@ -16,6 +16,7 @@ from controller.operations import OperationAction, OperationRecord, OperationSta
 from controller.resources import safe_text
 from controller.transport.fake import FakeNodeTransport
 from controller.updates.engine import ClusterUpdateEngine
+from controller.updates.node_reports import NodeFacts
 from controller.updates.nodeops import FakeUpdateNodeOps, UpdateNodeError
 from controller.updates.relay import UpdateRelay
 from controller.updates.settings import UpdateSettings
@@ -149,25 +150,73 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertTrue(self.serving())
         self.assertReadable(operation)
 
-    def test_an_install_without_a_readable_result_is_not_a_success(self) -> None:
+    def hide_install_result(self, hidden: str) -> None:
+        """Let one node report an install without readable counts."""
         run_status = self.updates.run_status
 
-        def hide_result_of_b(node_id):
+        def hide(node_id):
             status = run_status(node_id)
-            if (node_id, status.mode) != ("node-b", "apply"):
+            if (node_id, status.mode) != (hidden, "apply"):
                 return status
             return replace(status, packages=None, firmware=None, reboot_required=None)
 
-        self.updates.run_status = hide_result_of_b
+        self.updates.run_status = hide
+
+    def test_an_install_without_a_readable_result_is_not_a_success(self) -> None:
+        self.hide_install_result("node-b")
 
         operation = self.update()
 
         self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
         self.assertEqual("update_install_failed", operation.error_code)
         self.assertIn("node-b", operation.error_message)
+        self.assertIn("in a maintenance window", operation.remediation)
         self.assertIn(("node-a", "reboot"), self.updates.calls)
         self.assertNotIn(("node-b", "reboot"), self.updates.calls)
         self.assertTrue(self.serving())
+        self.assertReadable(operation)
+
+    def test_a_failed_and_an_unreadable_install_are_both_named(self) -> None:
+        self.updates.nodes["node-a"].fail_step["apply"] = "apt-upgrade"
+        self.hide_install_result("node-b")
+
+        operation = self.update()
+
+        self.assertEqual("update_install_failed", operation.error_code)
+        self.assertIn("failed on node-a.", operation.error_message)
+        self.assertIn("without a readable result on node-b.", operation.error_message)
+        self.assertIn("fix the node's package state", operation.remediation)
+        self.assertIn("in a maintenance window", operation.remediation)
+        self.assertReadable(operation)
+
+    def test_a_node_whose_probe_fails_is_named_with_the_reason(self) -> None:
+        facts = self.updates.facts
+        reason = "the node answered without a readable LINKS_EXPECTED"
+        self.updates.facts = lambda node_id: (
+            NodeFacts(node_id, reachable=False, message=reason)
+            if node_id == "node-b"
+            else facts(node_id)
+        )
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.FAILED, operation.state)
+        self.assertEqual("node_unreachable", operation.error_code)
+        self.assertIn(f"node-b could not be read: {reason}", operation.error_message)
+        self.assertNotIn("Install the update helper", operation.remediation)
+        self.assertTrue(self.serving())
+        self.assertReadable(operation)
+
+    def test_a_connection_lost_during_the_check_is_not_the_sources_fault(self) -> None:
+        def lose_connection(node_id):
+            raise UpdateNodeError("node_unreachable", "The SSH connection failed.")
+
+        self.updates.check = lose_connection
+
+        operation = self.update()
+
+        self.assertEqual("node_unreachable", operation.error_code)
+        self.assertIn("connection to the node", operation.remediation)
         self.assertReadable(operation)
 
     def test_install_that_cannot_start_still_restores(self) -> None:

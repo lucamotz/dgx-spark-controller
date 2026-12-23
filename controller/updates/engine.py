@@ -234,6 +234,18 @@ class ClusterUpdateEngine:
         update.before = {
             node_id: self.node_ops.facts(node_id) for node_id in update.node_ids
         }
+        unreadable = [
+            f"The state of {node_id} could not be read: {safe_text(facts.message)}."
+            for node_id, facts in update.before.items()
+            if not facts.reachable
+        ]
+        if unreadable:
+            raise OperationError(
+                "node_unreachable",
+                " ".join(unreadable),
+                "Check that an SSH login to the node works without errors, then "
+                "update again.",
+            )
         not_ready = [
             f"{node_id} ({facts.helper})"
             for node_id, facts in update.before.items()
@@ -332,7 +344,9 @@ class ClusterUpdateEngine:
                 raise OperationError(
                     error.code,
                     f"Checking for updates failed on {node_id}: {error.message}",
-                    "Check the update source on the Updates page.",
+                    "Check the connection to the node, then update again."
+                    if error.code == "node_unreachable"
+                    else "Check the update source on the Updates page.",
                 ) from None
         found = ", ".join(
             f"{node_id} {check.packages} packages and {check.firmware} firmware"
@@ -594,26 +608,31 @@ def _require_updated(
         if update.stopped
         else "No deployment was serving."
     )
-    if failed:
-        raise OperationError(
-            "update_install_failed",
-            f"Installing updates failed on {', '.join(failed)}. Those nodes "
-            f"were not rebooted. {restored}",
-            "Read the helper log tail in the operation events and fix the "
-            "node's package state before the next update.",
-        )
     unreported = [
         node_id
         for node_id, status in update.installed.items()
         if status.state == "succeeded" and status.installed is None
     ]
+    problems: list[str] = []
+    advice: list[str] = []
+    if failed:
+        problems.append(f"Installing updates failed on {', '.join(failed)}.")
+        advice.append(
+            "Read the helper log tail in the operation events and fix the "
+            "node's package state before the next update."
+        )
     if unreported:
+        nodes = ", ".join(unreported)
+        problems.append(f"The install ended without a readable result on {nodes}.")
+        advice.append(
+            f"Read the update helper's log on {nodes}. If it installed something, "
+            "reboot by hand in a maintenance window before the next update."
+        )
+    if problems:
         raise OperationError(
             "update_install_failed",
-            f"The install ended without a readable result on {', '.join(unreported)}. "
-            f"Those nodes were not rebooted. {restored}",
-            "Read the update helper's log on the node. Reboot the node by hand if "
-            "it installed something, then update again.",
+            f"{' '.join(problems)} Those nodes were not rebooted. {restored}",
+            " ".join(advice),
         )
     if refused:
         raise OperationError(

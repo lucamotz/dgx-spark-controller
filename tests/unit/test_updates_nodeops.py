@@ -195,7 +195,7 @@ class ParserTests(unittest.TestCase):
 
     def test_hostile_run_status_values_are_dropped(self) -> None:
         text = (
-            "STATE=pwned\nMODE=install\nSTEP=apt;reboot\nPACKAGES=$(id)\n"
+            "STATE=pwned\nMODE=install\nSTEP=apt;reboot\nPACKAGES=1e9\n"
             "FIRMWARE=-1\nFAILED_STEP=../../etc/shadow\nLOG_TAIL=%%%\n"
         )
         self.assertEqual(RunStatus(state="unknown"), parse_run_status(text))
@@ -231,7 +231,7 @@ class ParserTests(unittest.TestCase):
         text = "PACKAGES=0\nFIRMWARE=0\nREBOOT_REQUIRED=0\n"
         self.assertEqual(UpdateCheck(0, 0, False), parse_check(text))
         for key in ("PACKAGES", "FIRMWARE", "REBOOT_REQUIRED"):
-            for damaged in ("", f"{key}=\n", f"{key}=x\n"):
+            for damaged in ("", f"{key}=\n", f"{key}=x\n", f"{key}=1e3\n"):
                 with self.subTest(key, damaged=damaged):
                     with self.assertRaises(UpdateNodeError) as caught:
                         parse_check(text.replace(f"{key}=0\n", damaged))
@@ -251,13 +251,25 @@ class ParserTests(unittest.TestCase):
 class HelperCallTests(unittest.TestCase):
     def test_a_node_without_readable_links_is_not_observable(self) -> None:
         for key in ("LINKS_EXPECTED", "LINKS_PRESENT"):
-            for damaged in ("", f"{key}=x\n"):
+            for damaged in ("", f"{key}=x\n", f"{key}=2.0\n"):
                 text = probe().replace(f"{key}=0\n", damaged)
                 executor = RecordingExecutor(SSHExecution(0, text, ""))
                 with self.subTest(key, damaged=damaged):
                     facts = SSHUpdateNodeOps(executor, {}).facts("spark-a")
                     self.assertFalse(facts.reachable)
                     self.assertIn(key, facts.message)
+
+    def test_a_lost_connection_is_not_an_unreadable_answer(self) -> None:
+        lost = SSHExecution(255, f"BOOT_ID={BOOT_ID}\nPACKAGES=3\n", "")
+        ops = SSHUpdateNodeOps(RecordingExecutor(lost, lost), {})
+        with self.assertRaises(UpdateNodeError) as caught:
+            ops.check("spark-a")
+        self.assertEqual("node_unreachable", caught.exception.code)
+        self.assertIn("SSH connection to spark-a failed", caught.exception.message)
+
+        facts = ops.facts("spark-a")
+        self.assertFalse(facts.reachable)
+        self.assertEqual("the SSH connection was lost", facts.message)
 
     def test_every_helper_call_checks_the_hash_before_sudo(self) -> None:
         calls = {

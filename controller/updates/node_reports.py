@@ -20,9 +20,7 @@ from controller.transport.script_output import (
     UnreadableOutput,
     decode_b64,
     parse_fields,
-    parse_int,
     required_flag,
-    required_int,
 )
 from controller.updates.relay import HOST_RE
 
@@ -135,8 +133,8 @@ def parse_run_status(text: str) -> RunStatus:
         state=state if state in RUN_STATES else "unknown",
         mode=fields.get("MODE", "") if fields.get("MODE") in RUN_MODES else "",
         step=_word(fields.get("STEP", "")),
-        packages=parse_int(fields.get("PACKAGES")),
-        firmware=parse_int(fields.get("FIRMWARE")),
+        packages=_optional_int(fields.get("PACKAGES")),
+        firmware=_optional_int(fields.get("FIRMWARE")),
         # A download leaves it empty.
         reboot_required={"1": True, "0": False}.get(fields.get("REBOOT_REQUIRED", "")),
         failed_step=_word(fields.get("FAILED_STEP", "")),
@@ -153,8 +151,8 @@ def parse_check(text: str) -> UpdateCheck:
         )
     try:
         return UpdateCheck(
-            packages=required_int(fields, "PACKAGES"),
-            firmware=required_int(fields, "FIRMWARE"),
+            packages=_required_int(fields, "PACKAGES"),
+            firmware=_required_int(fields, "FIRMWARE"),
             reboot_required=required_flag(fields, "REBOOT_REQUIRED"),
         )
     except UnreadableOutput as error:
@@ -182,12 +180,12 @@ def parse_facts(node_id: str, text: str, expected_sha256: str) -> NodeFacts:
         helper=helper,
         boot_id=parse_boot_id(fields),
         system_state=_word(fields.get("SYSTEM_STATE", "")),
-        boot_jobs=parse_int(fields.get("BOOT_JOBS")),
+        boot_jobs=_optional_int(fields.get("BOOT_JOBS")),
         user_manager=_word(fields.get("USER_MANAGER", "")),
         docker_ready=fields.get("DOCKER_READY") == "1",
         gpu_ready=fields.get("GPU_READY") == "1",
-        links_expected=required_int(fields, "LINKS_EXPECTED"),
-        links_present=required_int(fields, "LINKS_PRESENT"),
+        links_expected=_required_int(fields, "LINKS_EXPECTED"),
+        links_present=_required_int(fields, "LINKS_PRESENT"),
         kernel=_version_text(fields.get("KERNEL", "")),
         driver=_version_text(fields.get("DRIVER", "")),
         os_version=_version_text(fields.get("OS_VERSION", "")),
@@ -242,6 +240,19 @@ def _source_hosts(sources: str) -> dict[str, str]:
         ):
             hosts[host] = scheme
     return dict(sorted(hosts.items()))
+
+
+def _optional_int(value: str | None) -> int | None:
+    """Read plain digits, the only form the helper and the probe print."""
+    value = (value or "").strip()
+    return int(value) if value.isdecimal() and len(value) <= 18 else None
+
+
+def _required_int(fields: Mapping[str, str], key: str) -> int:
+    value = _optional_int(fields.get(key))
+    if value is None:
+        raise UnreadableOutput(key)
+    return value
 
 
 def _word(value: str) -> str:

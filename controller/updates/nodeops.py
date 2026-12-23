@@ -233,7 +233,12 @@ class SSHUpdateNodeOps:
         try:
             return parse_facts(node_id, result.stdout, self._sha256)
         except UnreadableOutput as error:
-            return NodeFacts(node_id=node_id, reachable=False, message=str(error))
+            lost = result.returncode == 255  # ssh's own status, see _call_helper
+            return NodeFacts(
+                node_id=node_id,
+                reachable=False,
+                message="the SSH connection was lost" if lost else str(error),
+            )
 
     def check(self, node_id: str) -> UpdateCheck:
         return parse_check(
@@ -391,11 +396,18 @@ fi
 exec sudo -n "$helper" {shlex.quote(subcommand)}
 """
         try:
-            return self._executor.run_script(
+            result = self._executor.run_script(
                 node_id, script, timeout_seconds=timeout_seconds
             )
         except SSHExecutionError as error:
             raise UpdateNodeError("node_unreachable", str(error)) from None
+        if result.returncode == 255:  # ssh's own status when the connection fails
+            raise UpdateNodeError(
+                "node_unreachable",
+                f"The SSH connection to {node_id} failed before the update helper "
+                "answered.",
+            )
+        return result
 
 
 def _require_installed(
