@@ -226,6 +226,17 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         self.assertEqual((200, 2), (status, len(listed["items"])))
         self.assertFalse(self.host.status()["reload_pending"])
 
+    def test_a_refused_cancel_request_cancels_nothing(self) -> None:
+        path = "/api/v1/operations/some-operation/cancel"
+        with patch.object(self.host.recipes, "cancel_operation") as cancel:
+            status, body = self.request("POST", path, {"now": True})
+            self.assertEqual((400, "invalid_request"), (status, body["error"]["code"]))
+            cancel.assert_not_called()
+            status, body = self.request("POST", path, {})
+            self.assertEqual(
+                (202, True), (status, body["operation"]["cancel_requested"])
+            )
+
     def test_service_errors_map_to_a_status_and_the_stable_envelope(self) -> None:
         for method, path, body, expected in (
             (

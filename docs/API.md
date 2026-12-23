@@ -121,6 +121,11 @@ These routes also answer `409 setup_required` while no node is configured.
   a loopback address, on any port (`403 invalid_host_header` otherwise). This
   blocks DNS-rebinding pages and still allows an SSH tunnel to another local
   port.
+- A browser may send a POST or DELETE only from the controller's own page: an
+  `Origin` header must be `http://` plus the `Host` header, and
+  `Sec-Fetch-Site` must be `same-origin` or `none` (`403 cross_origin_request`
+  otherwise). Other clients send neither header. A local proxy that adds HTTPS
+  or rewrites `Host` breaks this rule, so its users can only read.
 - A newly created operation that the worker cannot accept because the
   controller is shutting down is cancelled (event
   `queued_operation_interrupted`) and the request answers `503
@@ -782,7 +787,7 @@ Status codes:
 | Status | Codes |
 | --- | --- |
 | `400` | `invalid_json`, `invalid_request`, `invalid_idempotency_key`, `invalid_limit`, `invalid_query`, `content_length_required`, and every setup, catalog, recipe or update validation code not listed below |
-| `403` | `invalid_host_header` (a non-loopback `Host` header) |
+| `403` | `invalid_host_header` (a non-loopback `Host` header), `cross_origin_request` (a change sent by another page) |
 | `404` | `route_not_found`, `node_not_found`, `profile_not_found`, `deployment_not_found`, `operation_not_found`, `scan_not_found`, `recipe_not_found`, `model_not_found`, `not_found` |
 | `405` | `method_not_allowed` |
 | `409` | `setup_required`, `idempotency_conflict`, `operation_not_cancellable`, `recovery_not_supported`, `scan_in_progress`, `host_key_mismatch`, `node_not_identified`, `recipe_busy`, `recipe_prepared`, `profile_in_use`, `update_in_progress`, `update_check_running`, `helper_install_running`, `updates_unavailable` |

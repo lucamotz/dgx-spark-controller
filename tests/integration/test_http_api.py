@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import socket
 import tempfile
 import threading
@@ -32,7 +33,9 @@ from controller.updates.settings import (
     slot_key,
 )
 
-EXAMPLES = Path(__file__).resolve().parents[2] / "config" / "examples"
+ROOT = Path(__file__).resolve().parents[2]
+API_DOCS = ROOT / "docs" / "API.md"
+EXAMPLES = ROOT / "config" / "examples"
 NODE_IDS = [
     node.node_id for node in load_nodes(EXAMPLES / "nodes.cluster.example.json")
 ]
@@ -394,6 +397,50 @@ class HTTPAPITests(HTTPTestCase):
         status, _body = self.request(
             "GET", "/api/v1/nodes", headers={"Host": "localhost:9000"}
         )
+        self.assertEqual(200, status)
+
+    def test_only_the_own_page_may_send_changes(self) -> None:
+        own = f"http://127.0.0.1:{self.port}"
+        foreign = (
+            {"Origin": "https://example.org"},
+            {"Origin": "null"},
+            {"Origin": ""},
+            {"Origin": f"http://127.0.0.1:{self.port + 1}"},
+            {"Origin": f"http://localhost:{self.port}"},
+            {"Origin": own.replace("http:", "https:")},
+            {"Sec-Fetch-Site": "cross-site"},
+            {"Sec-Fetch-Site": "same-site"},
+            {"Origin": own, "Sec-Fetch-Site": "cross-site"},
+        )
+        accepted = (
+            {},
+            {"Origin": own},
+            {"Origin": own, "Sec-Fetch-Site": "same-origin"},
+            {"Sec-Fetch-Site": "none"},
+            # An SSH tunnel to another local port.
+            {"Origin": "http://localhost:9000", "Host": "localhost:9000"},
+        )
+        routes = re.findall(
+            r"^\| (POST|DELETE) \| `(/api/v1/[^`]+)`", API_DOCS.read_text(), re.M
+        )
+        self.assertIn(("POST", "/api/v1/setup/ssh-keys"), routes)
+        for method, template in routes:
+            path = re.sub(r"\{[^}]+\}", "unknown", template)
+            for headers in foreign:
+                with self.subTest(route=(method, path), headers=headers):
+                    self.assert_refused(
+                        (403, "cross_origin_request"),
+                        self.request(method, path, headers=headers),
+                    )
+        self.assertFalse(self.paths.ssh_dir.exists())
+        for method, template in routes:
+            path = re.sub(r"\{[^}]+\}", "unknown", template)
+            for headers in accepted:
+                with self.subTest(route=(method, path), headers=headers):
+                    status, _body = self.request(method, path, headers=headers)
+                    self.assertNotEqual(403, status)
+        self.assertTrue(self.paths.ssh_dir.exists())
+        status, _body = self.request("GET", "/api/v1/nodes", headers=foreign[0])
         self.assertEqual(200, status)
 
     def test_api_refuses_an_unparsable_host_or_target(self) -> None:
