@@ -298,6 +298,9 @@ class RemovalScriptContractTests(unittest.TestCase):
             with self.subTest(needed_path.relative_to(self.root)):
                 self.assertEqual(("removed", ""), remove(self.models, needed_path))
                 (self.models / name).mkdir()
+        with self.subTest("a path without a leading slash ends the search too"):
+            needed_path = Path("models") / name / "config.json"
+            self.assertEqual(("removed", ""), remove(self.models, needed_path))
 
     def test_too_many_needed_paths_give_their_own_reason(self) -> None:
         name = "Qwen--Qwen3-8B-b968826d"

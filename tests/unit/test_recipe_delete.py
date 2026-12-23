@@ -332,6 +332,24 @@ class RecipeDeleteTests(RecipeServiceTestCase):
                     )
                     self._assert_artifacts_kept(deleted, "in-use")
 
+    def test_a_deployment_keeps_weights_only_on_its_own_nodes(self) -> None:
+        draft_id, profile_id = self._prepared()
+        self._load_reviewed(profile_id, node_ids=("spark-b",))
+        (self.reviewed_dir / "reviewed.json").unlink()
+        deleted = self._delete(
+            draft_id, OperationState.SUCCEEDED, remove_artifacts=True
+        )
+        self.assertEqual({"spark-b"}, {node_id for node_id, _ in self.ops.model_dirs})
+        self.assertEqual({"spark-b"}, {node_id for node_id, _ in self.ops.images})
+        self.assertEqual(
+            {("spark-a", "removed"), ("spark-b", "in-use")},
+            {
+                (item["node_id"], item["state"])
+                for item in deleted.result["artifacts"]
+                if item["kind"] != "cache-volume"
+            },
+        )
+
     def test_a_stopped_deployment_without_its_profile_keeps_nothing(self) -> None:
         draft_id, profile_id = self._prepared()
         self._load_reviewed(profile_id, observed_state="stopped")
