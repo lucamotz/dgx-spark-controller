@@ -1,5 +1,6 @@
 ### call 1: node=spark-2 timeout=15 check=True
 set -u
+export LC_ALL=C
 no_answer=
 units=$(timeout 6 systemctl --user list-units 'dgx-model-*' \
   --type=service --all --no-legend --plain 2>/dev/null) || no_answer=systemd

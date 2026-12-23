@@ -1,5 +1,6 @@
 ### call 1: node=spark-1 timeout=30 check=True
 set +e
+export LC_ALL=C
 runtime_version=$(/opt/llama-server --version 2>&1 | head -3)
 if test -r '/home/operator/load example.sh'; then
   printf '%s\n' CHECK_script_readable=ok
@@ -60,6 +61,7 @@ printf '%s\n' "RUNTIME_VERSION_B64=$(printf '%s' "$runtime_version" | base64 -w0
 awk '/^SwapTotal:/ {total=$2} /^SwapFree:/ {print "SWAP_USED=" (total-$2) * 1024}' /proc/meminfo
 ### call 2: node=spark-1 timeout=15 check=True
 set -u
+export LC_ALL=C
 no_answer=
 units=$(timeout 6 systemctl --user list-units 'dgx-model-*' \
   --type=service --all --no-legend --plain 2>/dev/null) || no_answer=systemd

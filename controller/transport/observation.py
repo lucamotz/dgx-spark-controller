@@ -90,6 +90,7 @@ def unit_observe_script(
     )
     probe_low, probe_high = node.probe_port_range or (0, 0)
     return f"""set -u
+export LC_ALL=C
 no_answer=
 units=$(timeout {TOOL_TIMEOUT_SECONDS} systemctl --user list-units 'dgx-model-*' \\
   --type=service --all --no-legend --plain 2>/dev/null) || no_answer=systemd
@@ -329,6 +330,7 @@ def cluster_observe_script(
     health_url = f"http://127.0.0.1:{recipe.endpoint_port}{recipe.health_path}"
     models_url = f"http://127.0.0.1:{recipe.endpoint_port}{recipe.models_path}"
     return f"""set -u
+export LC_ALL=C
 container={shlex.quote(recipe.container_name)}
 marker_root={MARKER_ROOT}
 owner=$(cat "$marker_root/{recipe.marker_name}" 2>/dev/null || true)

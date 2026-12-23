@@ -66,6 +66,7 @@ def unit_preflight(
         node_id,
         [
             "set +e",
+            "export LC_ALL=C",
             f"runtime_version=$({executable} --version 2>&1 | head -3)",
             *_check_lines(checks),
             "printf '%s\\n' "
@@ -136,6 +137,7 @@ def cluster_preflight(
         node_id,
         [
             "set +e",
+            "export LC_ALL=C",
             *_check_lines(checks),
             *_check_lines([("port_free", port_is_free)] if port else []),
             "printf 'RECIPE_COMMIT_B64=%s\\n' "

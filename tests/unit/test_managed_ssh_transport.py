@@ -351,7 +351,11 @@ def _observe_stubbed_node(
         socket.touch(mode=socket_mode)
         tools = {
             "awk": f"""for arg in "$@"; do last=$arg; done
-if [ "$last" = /proc/meminfo ]; then set -- "$1" {meminfo}; fi
+if [ "$last" = /proc/meminfo ]; then
+  # Another locale could print a decimal comma.
+  if [ "${{LC_ALL:-}}" != C ]; then echo 1,28e+11; exit; fi
+  set -- "$1" {meminfo}
+fi
 exec /usr/bin/awk "$@\"""",
             "curl": "for arg; do case $arg in *http_code*) printf 000 ;; esac; done",
             "docker": "",
@@ -1399,10 +1403,16 @@ esac"""
             with self.subTest(name), tempfile.TemporaryDirectory() as directory:
                 output = _run_with_stubs(
                     Path(directory),
-                    {"ss": stub, "docker": "exit 1", "systemctl": "exit 1"},
+                    {
+                        "ss": stub,
+                        "docker": "exit 1",
+                        "systemctl": "exit 1",
+                        "awk": 'echo "SWAP_USED=0 in locale ${LC_ALL:-}"',
+                    },
                     executor.scripts[0],
                 )
                 self.assertIn(f"CHECK_port_free={expected}\n", output)
+                self.assertIn("SWAP_USED=0 in locale C\n", output)
 
     def test_cluster_observation_surfaces_failed_durable_launcher(self) -> None:
         observed = _observe_cluster(

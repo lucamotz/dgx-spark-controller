@@ -1,5 +1,6 @@
 ### call 1: node=spark-2 timeout=45 check=True
 set +e
+export LC_ALL=C
 if revision=$(git -C /recipes rev-parse HEAD 2>/dev/null || true); if [ -z "$revision" ] && [ -r /recipes/.dgx-controller-recipe-commit ]; then revision=$(cat /recipes/.dgx-controller-recipe-commit); fi; test "$revision" = abc123; then
   printf '%s\n' CHECK_recipe_commit=ok
 else
@@ -74,6 +75,7 @@ printf 'RECIPE_COMMIT_B64=%s\n' "$(printf '%s' "${revision:-}" | base64 | tr -d 
 awk '/^SwapTotal:/ {total=$2} /^SwapFree:/ {print "SWAP_USED=" (total-$2) * 1024}' /proc/meminfo
 ### call 2: node=spark-2 timeout=15 check=True
 set -u
+export LC_ALL=C
 no_answer=
 units=$(timeout 6 systemctl --user list-units 'dgx-model-*' \
   --type=service --all --no-legend --plain 2>/dev/null) || no_answer=systemd
@@ -175,6 +177,7 @@ printf '%s\n' \
   "UPTIME_SECONDS=$(cut -d. -f1 /proc/uptime)" "NO_ANSWER=$no_answer"
 ### call 3: node=spark-2 timeout=15 check=True
 set -u
+export LC_ALL=C
 container=cluster-vllm-1
 marker_root=${XDG_STATE_HOME:-$HOME/.local/state}/dgx-controller
 owner=$(cat "$marker_root/dep-cluster-profile.owner" 2>/dev/null || true)
