@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import errno
+import fcntl
 import json
 import os
 import signal
@@ -16,11 +18,15 @@ import threading
 import unittest
 import urllib.error
 import urllib.request
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path
 from unittest.mock import patch
 
 from controller.host import ServiceHost
 from controller.launcher_service import check_health
-from controller.main import main
+from controller.main import lock_data_folder, main
+from controller.paths import resolve_app_paths
 from controller.server import create_server
 
 
@@ -126,6 +132,41 @@ subprocess.Popen(command, stdout=subprocess.PIPE).stdout.readline()
             self.assertEqual(0, main(["--mode", "fake", "--port", "0"]))
         self.assertEqual([True], healthy_during_the_start)
         self.assertEqual([200], requests)
+
+    def test_a_data_folder_in_use_ends_the_start_before_the_service_exists(
+        self,
+    ) -> None:
+        with (
+            self.data_folder_in_use() as folder,
+            patch("controller.main.LOCK_WAIT_SECONDS", 0),
+            patch("controller.main.ServiceHost", side_effect=AssertionError),
+            self.assertRaises(SystemExit) as end,
+        ):
+            main(["--mode", "fake", "--port", "0"])
+        self.assertIn(str(folder), str(end.exception))
+
+    def test_a_start_waits_for_a_controller_that_is_ending(self) -> None:
+        with self.data_folder_in_use() as folder:
+            threading.Timer(0.3, self.lock.close).start()
+            lock_data_folder(folder)
+
+    def test_a_file_system_without_locks_does_not_stop_the_start(self) -> None:
+        unsupported = OSError(errno.ENOTSUP, "Operation not supported")
+        with (
+            tempfile.TemporaryDirectory() as folder,
+            patch("fcntl.flock", side_effect=unsupported),
+            self.assertLogs("controller.main", "WARNING") as logs,
+        ):
+            lock_data_folder(Path(folder))
+        self.assertIn("Operation not supported", logs.output[0])
+
+    @contextmanager
+    def data_folder_in_use(self) -> Iterator[Path]:
+        """Lock the folder like another controller, until ``self.lock`` is closed."""
+        folder = resolve_app_paths().ensure().data_dir
+        with open(folder / "controller.lock", "w") as self.lock:
+            fcntl.flock(self.lock, fcntl.LOCK_EX)
+            yield folder
 
 
 if __name__ == "__main__":
