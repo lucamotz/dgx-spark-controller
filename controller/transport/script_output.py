@@ -26,6 +26,7 @@ class ToolDidNotAnswer(UnreadableOutput):
     """The output lacks what a tool of the node, such as docker, should have said."""
 
     def __init__(self, tools: str) -> None:
+        # Skips the parent's constructor on purpose: its text names a key.
         ValueError.__init__(self, f"{tools} did not answer on the node")
 
 

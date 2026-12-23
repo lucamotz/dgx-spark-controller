@@ -333,7 +333,8 @@ def _observe_stubbed_node(
     """Observe a node by running the real probe scripts locally.
 
     ``stubs`` replace the tools of an idle node, ``prelude`` runs before each
-    script, and ``calls`` receives every docker and systemd call.
+    script, and ``calls`` receives every docker and systemd call. The stubs are
+    shell functions, because a program for each call would take ten times as long.
     """
     recipes = (_identity_recipe(),) if recipes is None else recipes
     nodes = {"spark-1": ManagedSSHNode("spark-1", "192.0.2.10")}
@@ -361,12 +362,17 @@ printf '%s\\n' ActiveState=inactive SubState=dead MainPID=0 Result=success""",
             "nvidia-smi": "",
             "pgrep": "exit 1",
             "base64": _BASE64_STUB,
+            # A stub that exits with 124 stands for a call that ran out of time.
+            "timeout": 'shift\n"$@"',
             **stubs,
         }
         for name in ("docker", "systemctl"):
             tools[name] = f'echo "{name} $*" >> {log}\n{tools[name]}'
+        functions = "".join(
+            f"{name}() (\n{body or ':'}\n)\n" for name, body in tools.items()
+        )
         outputs = [
-            _run_with_stubs(root, tools, prelude + script)
+            _run_with_stubs(root, {}, functions + prelude + script)
             for script in executor.scripts
         ]
         if calls is not None:
@@ -1406,6 +1412,16 @@ esac"""
                     [check.passed for check in ports],
                 )
                 self.assertEqual(expected is not None, "8888" in executor.scripts[0])
+
+    def test_the_port_check_blames_nobody_on_a_node_it_cannot_observe(self) -> None:
+        preflight = _preflight_output(CHECK_port_free="failed", SWAP_USED="0")
+        executor = StubExecutor(preflight, SSHExecutionError("connection lost"))
+
+        checks = _cluster_transport(executor).preflight("spark-1", cluster_spec(), HEAD)
+
+        failed = {check.name: check.message for check in checks if not check.passed}
+        self.assertNotIn("port_free", failed)
+        self.assertEqual("connection lost", failed["memory"])
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_the_port_check_asks_for_listeners_only(self) -> None:

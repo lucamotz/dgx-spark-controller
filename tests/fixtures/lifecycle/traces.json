@@ -5098,7 +5098,7 @@
       {
         "action": "load",
         "error_code": "node_unreachable",
-        "error_message": "Nodes are unreachable: node-a.",
+        "error_message": "The state of node-a could not be read: simulated SSH loss.",
         "events": [
           [
             "queued",
@@ -5129,13 +5129,13 @@
           [
             "complete",
             "operation_failed",
-            "Nodes are unreachable: node-a.",
+            "The state of node-a could not be read: simulated SSH loss.",
             {}
           ]
         ],
         "phase": "complete",
         "previous_placement": null,
-        "remediation": "Restore transport connectivity and refresh observations before retrying.",
+        "remediation": "Restore what the message names, such as the connection, and refresh observations before retrying.",
         "result": null,
         "state": "failed"
       }

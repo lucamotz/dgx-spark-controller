@@ -370,18 +370,22 @@ def _port_check(
     This is an early warning, not a gate: vLLM cannot start on a port in use.
     """
     # A resident deployment on this port stops first, and the conflict check
-    # names a workload that is not managed.
-    deferred = observation.is_process_running and (
-        not observation.deployment_id
-        or endpoint_root(observation.node_id, observation.deployment_id).endswith(
-            f":{port}"
+    # names a workload that is not managed. Without an observation it could be
+    # either, and the memory check already says why there is none.
+    deferred = not observation.reachable or (
+        observation.is_process_running
+        and (
+            not observation.deployment_id
+            or endpoint_root(observation.node_id, observation.deployment_id).endswith(
+                f":{port}"
+            )
         )
     )
     free = fields.get("CHECK_port_free") == "ok"
     return PreflightCheck(
         "port_free",
         deferred or free,
-        "port check deferred until the resident workload stops"
+        "port check deferred while another workload may hold the port"
         if deferred
         else f"port {port} is {'free' if free else 'in use by another server'}",
         f"Stop the server that listens on port {port} of the node, then retry.",

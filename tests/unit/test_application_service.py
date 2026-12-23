@@ -34,7 +34,7 @@ from controller.operations import (
 from controller.paths import AppPaths
 from controller.persistence import OperationJournal
 from controller.projection import project_deployment
-from controller.resources import safe_result, safe_text
+from controller.resources import safe_result, safe_text, unread_node_message
 from controller.transport.base import NodeObservation, UnitState
 from controller.transport.fake import FakeNode, FakeNodeTransport
 from controller.transport.managed_ssh import ManagedSSHTransport
@@ -546,6 +546,11 @@ class ControllerApplicationTests(unittest.TestCase):
         )
         self.assertNotIn("/private/key", safe_text("failed at /private/key"))
         self.assertIn("[redacted]", safe_text("token=top-secret"))
+        unread = unread_node_message("node-a", "reset by peer; ssh exited")
+        self.assertEqual(
+            "The state of node-a could not be read: Remote command detail redacted.",
+            safe_text(unread),
+        )
 
     def test_a_refused_stop_stays_readable_but_not_the_command_around_it(self) -> None:
         script = EXAMPLES.parents[1] / "controller/recipes/templates/vllm-release"
