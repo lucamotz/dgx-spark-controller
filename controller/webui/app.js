@@ -133,7 +133,7 @@ const deployContext = { profileId: null, targetNodeIds: [], conflictConfirmed: f
 let followed = null; // The operation being polled, as { id, stop }.
 let telemetryPending = false;
 let modalReturnFocus = null;
-let activeLogText = "";
+let logOperationId = null; // The operation that the log window was opened for last.
 let toastTimer = null;
 let pendingConfirmation = null;
 
@@ -624,8 +624,10 @@ async function submitDeployment(event) {
 }
 
 async function openLogs(operation) {
+  logOperationId = operation.id;
   elements.logMeta.textContent = `${operation.id} · loading redacted tail`;
   elements.logView.textContent = "Loading logs…";
+  elements.logCopy.disabled = true;
   showModal(elements.logBackdrop, elements.logModal);
   let text = operationLogs(operation).join("\n");
   try {
@@ -634,9 +636,11 @@ async function openLogs(operation) {
   } catch (error) {
     if (!text) text = `Unable to load the remote log tail. ${error.message}`;
   }
-  activeLogText = text || "No redacted logs were recorded for this operation.";
-  elements.logMeta.textContent = `${operation.id} · ${activeLogText.split("\n").filter(Boolean).length} lines`;
-  elements.logView.textContent = activeLogText;
+  if (logOperationId !== operation.id) return;
+  text ||= "No redacted logs were recorded for this operation.";
+  elements.logMeta.textContent = `${operation.id} · ${text.split("\n").filter(Boolean).length} lines`;
+  elements.logView.textContent = text;
+  elements.logCopy.disabled = false;
 }
 
 function bindEvents() {
@@ -671,7 +675,7 @@ function bindEvents() {
   elements.deployFormContent.addEventListener("change", onDeployFormChange);
   elements.deployForm.addEventListener("submit", submitDeployment);
   elements.confirmAccept.addEventListener("click", () => closeConfirmation(true));
-  elements.logCopy.addEventListener("click", () => copyWithToast(activeLogText, "Logs copied."));
+  elements.logCopy.addEventListener("click", () => copyWithToast(elements.logView.textContent, "Logs copied."));
   elements.copySupport.addEventListener("click", () => copyWithToast(elements.supportPreview.textContent, "Redacted support context copied."));
   elements.openUIDocs.addEventListener("click", () => window.open("https://github.com/lucamotz/dgx-spark-controller/blob/main/docs/UI.md", "_blank", "noopener"));
   for (const { backdrop, closeButtons, close } of MODALS) {
