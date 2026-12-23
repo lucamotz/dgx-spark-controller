@@ -28,7 +28,12 @@ from controller.discovery.setup import (
 )
 from controller.discovery.sshkeys import KeyCandidate
 from controller.host import ServiceHost, build_live_transport
-from controller.operations import OperationAction, OperationPhase, OperationState
+from controller.operations import (
+    OperationAction,
+    OperationPhase,
+    OperationRecord,
+    OperationState,
+)
 from controller.paths import AppPaths
 from controller.recipes.spec import RecipeError
 
@@ -477,6 +482,32 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
         reviewed.unlink()
         outcomes = self._delete_recipe(draft_id, remove_artifacts=True)
         self.assertNotIn("in-use", outcomes)
+
+    def test_a_delete_that_starts_during_a_shutdown_removes_nothing(self) -> None:
+        self.onboard(self.host.setup)
+        draft_id, _document = self._prepared_recipe()
+        recipes, journal = self.host.recipes, self.host.journal
+        claim_operation = journal.claim_operation
+
+        def claim_then_shut_down(operation_id: str) -> tuple[OperationRecord, bool]:
+            claimed = claim_operation(operation_id)
+            self.host.close()
+            return claimed
+
+        # The host closes the journal last, seconds after it lost its nodes.
+        with (
+            patch.object(journal, "close"),
+            patch.object(journal, "claim_operation", claim_then_shut_down),
+        ):
+            operation = recipes.submit_delete(draft_id, {}, idempotency_key="delete")
+            self._wait(lambda: not recipes.live_operation_ids())
+        journal.close()
+
+        self.assertEqual(1, len(list(self.paths.generated_profiles_dir.iterdir())))
+        self.host = self.start_host()
+        record = self.host.journal.get_operation(operation.id)
+        self.assertEqual("delete_interrupted", record.error_code)
+        self.assertEqual("prepared", self.host.recipes.get_draft(draft_id)["status"])
 
     def test_invalid_nodes_file_is_reported_not_fatal(self) -> None:
         self.paths.nodes_file.write_text(
