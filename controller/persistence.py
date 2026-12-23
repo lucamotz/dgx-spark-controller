@@ -1,11 +1,9 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Durable SQLite operation journal, deployment view, and cross-worker leases.
+"""The SQLite journal: operations, append-only events, deployments and leases.
 
-This module is the only writer for operation history.  The operation-events table
-has database triggers that reject UPDATE and DELETE statements so an audit trail
-cannot accidentally be rewritten by a future UI feature.
+This module is the only writer of the operation history.
 """
 
 from __future__ import annotations
@@ -39,6 +37,70 @@ _SENSITIVE_KEYS = frozenset(
     {"token", "secret", "password", "authorization", "ssh_key", "private_key"}
 )
 
+# The triggers keep any later feature from rewriting the audit trail.
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS schema_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS operations (
+    id TEXT PRIMARY KEY,
+    idempotency_key TEXT NOT NULL UNIQUE,
+    action TEXT NOT NULL,
+    state TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    request_json TEXT NOT NULL,
+    requester TEXT,
+    node_ids_json TEXT NOT NULL,
+    previous_placement_json TEXT,
+    result_json TEXT,
+    error_code TEXT,
+    error_message TEXT,
+    remediation TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS operation_events (
+    operation_id TEXT NOT NULL REFERENCES operations(id),
+    sequence INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    code TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    message TEXT NOT NULL,
+    details_json TEXT NOT NULL,
+    PRIMARY KEY (operation_id, sequence)
+);
+CREATE TRIGGER IF NOT EXISTS operation_events_append_only_update
+BEFORE UPDATE ON operation_events
+BEGIN SELECT RAISE(ABORT, 'operation events are append-only'); END;
+CREATE TRIGGER IF NOT EXISTS operation_events_append_only_delete
+BEFORE DELETE ON operation_events
+BEGIN SELECT RAISE(ABORT, 'operation events are append-only'); END;
+CREATE TABLE IF NOT EXISTS operation_locks (
+    resource TEXT PRIMARY KEY,
+    operation_id TEXT NOT NULL REFERENCES operations(id),
+    expires_at_epoch REAL NOT NULL,
+    acquired_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS operation_locks_expiry
+    ON operation_locks(expires_at_epoch);
+CREATE TABLE IF NOT EXISTS deployments (
+    id TEXT PRIMARY KEY,
+    profile_id TEXT NOT NULL,
+    expected_alias TEXT NOT NULL,
+    node_ids_json TEXT NOT NULL,
+    desired_state TEXT NOT NULL,
+    observed_state TEXT NOT NULL,
+    spec_json TEXT NOT NULL,
+    endpoint TEXT,
+    owning_operation_id TEXT REFERENCES operations(id),
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS deployments_active_nodes
+    ON deployments(observed_state, desired_state);
+"""
+
 
 def _json(value: Any) -> str:
     return json.dumps(
@@ -47,13 +109,11 @@ def _json(value: Any) -> str:
 
 
 def _decode(value: str | None, default: Any) -> Any:
-    if value is None:
-        return default
-    return json.loads(value)
+    return default if value is None else json.loads(value)
 
 
 def _redact(value: Any) -> Any:
-    """Recursively redact conventional secret-bearing fields before persistence."""
+    """Replace the values of secret-bearing keys, at any depth."""
     if isinstance(value, Mapping):
         return {
             str(key): "[redacted]"
@@ -67,20 +127,15 @@ def _redact(value: Any) -> Any:
 
 
 class OperationJournal:
-    """SQLite-backed journal safe for multiple local worker threads/processes.
+    """A journal safe for several local threads and processes.
 
-    SQLite's ``BEGIN IMMEDIATE`` serialises lease acquisition and event sequencing.
-    The connection is created with ``check_same_thread=False`` because a local API
-    commonly journals work in a worker thread; an in-process re-entrant lock still
-    protects the connection object itself.
+    ``BEGIN IMMEDIATE`` serialises lease acquisition and event sequences between
+    processes; a re-entrant lock protects the one connection the threads share.
     """
 
     def __init__(self, path: str = ":memory:") -> None:
         if path != ":memory:":
-            directory = os.path.dirname(os.path.abspath(path))
-            if directory:
-                os.makedirs(directory, exist_ok=True)
-        self.path = path
+            os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
         self._connection = sqlite3.connect(
             path, check_same_thread=False, isolation_level=None
         )
@@ -90,10 +145,9 @@ class OperationJournal:
         self._connection.execute("PRAGMA busy_timeout = 5000")
         if path != ":memory:":
             self._connection.execute("PRAGMA journal_mode = WAL")
-        self._migrate()
+        self._ensure_schema()
 
     def close(self) -> None:
-        """Close the underlying SQLite connection."""
         with self._mutex:
             self._connection.close()
 
@@ -109,72 +163,9 @@ class OperationJournal:
             else:
                 self._connection.commit()
 
-    def _migrate(self) -> None:
+    def _ensure_schema(self) -> None:
         with self._mutex:
-            self._connection.executescript(
-                """
-                CREATE TABLE IF NOT EXISTS schema_meta (
-                    key TEXT PRIMARY KEY,
-                    value TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS operations (
-                    id TEXT PRIMARY KEY,
-                    idempotency_key TEXT NOT NULL UNIQUE,
-                    action TEXT NOT NULL,
-                    state TEXT NOT NULL,
-                    phase TEXT NOT NULL,
-                    request_json TEXT NOT NULL,
-                    requester TEXT,
-                    node_ids_json TEXT NOT NULL,
-                    previous_placement_json TEXT,
-                    result_json TEXT,
-                    error_code TEXT,
-                    error_message TEXT,
-                    remediation TEXT,
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE TABLE IF NOT EXISTS operation_events (
-                    operation_id TEXT NOT NULL REFERENCES operations(id),
-                    sequence INTEGER NOT NULL,
-                    created_at TEXT NOT NULL,
-                    code TEXT NOT NULL,
-                    phase TEXT NOT NULL,
-                    message TEXT NOT NULL,
-                    details_json TEXT NOT NULL,
-                    PRIMARY KEY (operation_id, sequence)
-                );
-                CREATE TRIGGER IF NOT EXISTS operation_events_append_only_update
-                BEFORE UPDATE ON operation_events
-                BEGIN SELECT RAISE(ABORT, 'operation events are append-only'); END;
-                CREATE TRIGGER IF NOT EXISTS operation_events_append_only_delete
-                BEFORE DELETE ON operation_events
-                BEGIN SELECT RAISE(ABORT, 'operation events are append-only'); END;
-                CREATE TABLE IF NOT EXISTS operation_locks (
-                    resource TEXT PRIMARY KEY,
-                    operation_id TEXT NOT NULL REFERENCES operations(id),
-                    expires_at_epoch REAL NOT NULL,
-                    acquired_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS operation_locks_expiry
-                    ON operation_locks(expires_at_epoch);
-                CREATE TABLE IF NOT EXISTS deployments (
-                    id TEXT PRIMARY KEY,
-                    profile_id TEXT NOT NULL,
-                    expected_alias TEXT NOT NULL,
-                    node_ids_json TEXT NOT NULL,
-                    desired_state TEXT NOT NULL,
-                    observed_state TEXT NOT NULL,
-                    spec_json TEXT NOT NULL,
-                    endpoint TEXT,
-                    owning_operation_id TEXT REFERENCES operations(id),
-                    created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS deployments_active_nodes
-                    ON deployments(observed_state, desired_state);
-                """
-            )
+            self._connection.executescript(_SCHEMA)
             row = self._connection.execute(
                 "SELECT value FROM schema_meta WHERE key = 'schema_version'"
             ).fetchone()
@@ -195,11 +186,10 @@ class OperationJournal:
         node_ids: Sequence[str],
         requester: str | None = None,
     ) -> tuple[OperationRecord, bool]:
-        """Atomically create an operation or return the one for the same key.
+        """Create an operation, or return the one with the same idempotency key.
 
-        Idempotency keys are global across mutation types.  Reusing a key for a
-        different action is rejected, preventing a retry of an old HTTP request
-        from becoming a different destructive action.
+        Reusing a key for another action is rejected, so a retried request never
+        becomes a different destructive action.
         """
         if not idempotency_key.strip():
             raise ValueError("idempotency_key is required")
@@ -237,7 +227,7 @@ class OperationJournal:
                     now,
                 ),
             )
-            self._append_event_in_transaction(
+            self._append_event(
                 connection,
                 operation_id,
                 code="operation_queued",
@@ -245,14 +235,9 @@ class OperationJournal:
                 message="Operation accepted and queued.",
                 details={"action": action.value},
             )
-            row = connection.execute(
-                "SELECT * FROM operations WHERE id = ?", (operation_id,)
-            ).fetchone()
-            assert row is not None
-            return self._operation_from_row(row), True
+            return self._require_operation(connection, operation_id), True
 
     def get_operation(self, operation_id: str) -> OperationRecord | None:
-        """Return the materialised operation record, if it exists."""
         with self._mutex:
             row = self._connection.execute(
                 "SELECT * FROM operations WHERE id = ?", (operation_id,)
@@ -260,59 +245,42 @@ class OperationJournal:
         return self._operation_from_row(row) if row is not None else None
 
     def claim_operation(self, operation_id: str) -> tuple[OperationRecord, bool]:
-        """Atomically move a queued operation into ``running`` exactly once.
+        """Move a queued operation to ``running`` exactly once.
 
-        A second local worker observing an already-running record receives
-        ``claimed=False`` and must leave execution to the first worker or restart
-        reconciliation.  This is the execution half of idempotency.
+        A caller that gets ``False`` must not execute it: another worker or the
+        restart reconciliation owns it.
         """
         with self._write() as connection:
             current = self._require_operation(connection, operation_id)
             if current.state != OperationState.QUEUED:
                 return current, False
-            ensure_state_transition(current.state, OperationState.RUNNING)
-            ensure_phase_transition(current.phase, OperationPhase.VALIDATING)
-            now = utc_now()
-            connection.execute(
-                "UPDATE operations SET state = ?, phase = ?, updated_at = ? "
-                "WHERE id = ?",
-                (
-                    OperationState.RUNNING.value,
-                    OperationPhase.VALIDATING.value,
-                    now,
-                    operation_id,
-                ),
-            )
-            self._append_event_in_transaction(
+            claimed = self._transition(
                 connection,
-                operation_id,
-                code="operation_started",
+                current,
                 phase=OperationPhase.VALIDATING,
+                state=OperationState.RUNNING,
+                code="operation_started",
                 message="Operation worker claimed queued work.",
                 details={},
             )
-            return self._require_operation(connection, operation_id), True
+            return claimed, True
 
     def list_operations(
         self, states: Sequence[OperationState] | None = None
     ) -> list[OperationRecord]:
-        """List newest operations first, optionally filtered by their current state."""
+        """The operations, newest first, optionally only those in ``states``."""
+        condition = ""
+        if states:
+            condition = f"WHERE state IN ({','.join('?' for _ in states)})"
         with self._mutex:
-            if states:
-                marks = ",".join("?" for _ in states)
-                rows = self._connection.execute(
-                    f"SELECT * FROM operations WHERE state IN ({marks}) "
-                    "ORDER BY created_at DESC",
-                    tuple(state.value for state in states),
-                ).fetchall()
-            else:
-                rows = self._connection.execute(
-                    "SELECT * FROM operations ORDER BY created_at DESC"
-                ).fetchall()
+            rows = self._connection.execute(
+                f"SELECT * FROM operations {condition} ORDER BY created_at DESC",
+                tuple(state.value for state in states or ()),
+            ).fetchall()
         return [self._operation_from_row(row) for row in rows]
 
     def events(self, operation_id: str) -> list[OperationEvent]:
-        """Read ordered immutable events for one operation."""
+        """The events of one operation in order."""
         with self._mutex:
             rows = self._connection.execute(
                 "SELECT * FROM operation_events WHERE operation_id = ? "
@@ -342,44 +310,60 @@ class OperationJournal:
         message: str,
         details: Mapping[str, Any] | None = None,
     ) -> OperationRecord:
-        """Append an event and atomically materialise its phase/state change."""
+        """Append an event, moving the operation to ``phase`` and ``state`` if given."""
         with self._write() as connection:
             current = self._require_operation(connection, operation_id)
-            next_phase = phase or current.phase
-            next_state = state or current.state
-            ensure_phase_transition(current.phase, next_phase)
-            ensure_state_transition(current.state, next_state)
-            now = utc_now()
-            connection.execute(
-                "UPDATE operations SET phase = ?, state = ?, updated_at = ? "
-                "WHERE id = ?",
-                (next_phase.value, next_state.value, now, operation_id),
-            )
-            self._append_event_in_transaction(
+            return self._transition(
                 connection,
-                operation_id,
+                current,
+                phase=phase or current.phase,
+                state=state or current.state,
                 code=code,
-                phase=next_phase,
                 message=message,
                 details=details or {},
             )
-            return self._require_operation(connection, operation_id)
+
+    def _transition(
+        self,
+        connection: sqlite3.Connection,
+        current: OperationRecord,
+        *,
+        phase: OperationPhase,
+        state: OperationState,
+        code: str,
+        message: str,
+        details: Mapping[str, Any],
+    ) -> OperationRecord:
+        ensure_phase_transition(current.phase, phase)
+        ensure_state_transition(current.state, state)
+        connection.execute(
+            "UPDATE operations SET phase = ?, state = ?, updated_at = ? WHERE id = ?",
+            (phase.value, state.value, utc_now(), current.id),
+        )
+        self._append_event(
+            connection,
+            current.id,
+            code=code,
+            phase=phase,
+            message=message,
+            details=details,
+        )
+        return self._require_operation(connection, current.id)
 
     def record_previous_placement(
         self, operation_id: str, placement: Mapping[str, Any]
     ) -> OperationRecord:
-        """Store an immutable-in-events rollback snapshot before a destructive stop."""
+        """Store the rollback snapshot, once, before a destructive stop."""
         with self._write() as connection:
             current = self._require_operation(connection, operation_id)
             if current.previous_placement is not None:
                 raise RuntimeError("previous placement was already recorded")
-            now = utc_now()
             connection.execute(
                 "UPDATE operations SET previous_placement_json = ?, updated_at = ? "
                 "WHERE id = ?",
-                (_json(placement), now, operation_id),
+                (_json(placement), utc_now(), operation_id),
             )
-            self._append_event_in_transaction(
+            self._append_event(
                 connection,
                 operation_id,
                 code="previous_placement_recorded",
@@ -400,14 +384,13 @@ class OperationJournal:
         error_code: str | None = None,
         remediation: str | None = None,
     ) -> OperationRecord:
-        """Terminally complete an operation with a final append-only event."""
+        """End an operation in a terminal state with a final event."""
         if not state.terminal:
             raise ValueError("finish requires a terminal operation state")
         with self._write() as connection:
             current = self._require_operation(connection, operation_id)
             ensure_state_transition(current.state, state)
             ensure_phase_transition(current.phase, OperationPhase.COMPLETE)
-            now = utc_now()
             connection.execute(
                 """
                 UPDATE operations
@@ -422,11 +405,11 @@ class OperationJournal:
                     error_code,
                     message if error_code else None,
                     remediation,
-                    now,
+                    utc_now(),
                     operation_id,
                 ),
             )
-            self._append_event_in_transaction(
+            self._append_event(
                 connection,
                 operation_id,
                 code=code,
@@ -469,11 +452,10 @@ class OperationJournal:
         lease_seconds: float = 60.0,
         cluster: bool = True,
     ) -> None:
-        """Acquire/renew the cluster lease and per-node leases atomically.
+        """Acquire or renew the leases, all or nothing.
 
-        Lifecycle operations hold both; a recipe delete takes node leases only
-        (``cluster=False``). Expired leases are cleared in the same transaction
-        before conflict detection.
+        Lifecycle operations hold the cluster lease and node leases; a recipe
+        delete takes node leases only (``cluster=False``).
         """
         if lease_seconds <= 0:
             raise ValueError("lease_seconds must be positive")
@@ -511,14 +493,14 @@ class OperationJournal:
                 )
 
     def release_locks(self, operation_id: str) -> None:
-        """Release all leases held by an operation; terminal journal state remains."""
+        """Release every lease the operation holds."""
         with self._write() as connection:
             connection.execute(
                 "DELETE FROM operation_locks WHERE operation_id = ?", (operation_id,)
             )
 
     def active_locks(self) -> dict[str, str]:
-        """Return non-expired resource-to-operation lease ownership."""
+        """The operation that holds each live lease, by resource."""
         now_epoch = time.time()
         with self._write() as connection:
             connection.execute(
@@ -530,17 +512,8 @@ class OperationJournal:
         return {row["resource"]: row["operation_id"] for row in rows}
 
     def save_deployment(self, record: DeploymentRecord) -> DeploymentRecord:
-        """Upsert the current desired/observed view.
-
-        Historical operation events remain untouched.
-        """
+        """Insert or update a deployment; the first ``created_at`` stays."""
         with self._write() as connection:
-            existing = connection.execute(
-                "SELECT created_at FROM deployments WHERE id = ?", (record.id,)
-            ).fetchone()
-            created_at = (
-                existing["created_at"] if existing is not None else record.created_at
-            )
             connection.execute(
                 """
                 INSERT INTO deployments(
@@ -569,7 +542,7 @@ class OperationJournal:
                     _json(record.spec),
                     record.endpoint,
                     record.owning_operation_id,
-                    created_at,
+                    record.created_at,
                     record.updated_at,
                 ),
             )
@@ -580,7 +553,6 @@ class OperationJournal:
             return self._deployment_from_row(row)
 
     def get_deployment(self, deployment_id: str) -> DeploymentRecord | None:
-        """Return one known deployment, including its serialised rollback spec."""
         with self._mutex:
             row = self._connection.execute(
                 "SELECT * FROM deployments WHERE id = ?", (deployment_id,)
@@ -590,20 +562,15 @@ class OperationJournal:
     def list_deployments(
         self, *, include_stopped: bool = True
     ) -> list[DeploymentRecord]:
-        """Return deployments ordered by latest observation."""
+        """The deployments, the latest observed first."""
+        condition = "" if include_stopped else "WHERE observed_state != 'stopped'"
         with self._mutex:
-            if include_stopped:
-                rows = self._connection.execute(
-                    "SELECT * FROM deployments ORDER BY updated_at DESC"
-                ).fetchall()
-            else:
-                rows = self._connection.execute(
-                    "SELECT * FROM deployments WHERE observed_state != 'stopped' "
-                    "ORDER BY updated_at DESC"
-                ).fetchall()
+            rows = self._connection.execute(
+                f"SELECT * FROM deployments {condition} ORDER BY updated_at DESC"
+            ).fetchall()
         return [self._deployment_from_row(row) for row in rows]
 
-    def _append_event_in_transaction(
+    def _append_event(
         self,
         connection: sqlite3.Connection,
         operation_id: str,
