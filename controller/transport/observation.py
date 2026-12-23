@@ -434,12 +434,14 @@ def _unit_state(active: str, sub: str, legacy_pid: int) -> UnitState:
 
 
 def _model_aliases(payload: str) -> tuple[str, ...]:
-    """Return the model ids of a ``/v1/models`` body."""
+    """Return the model ids of a ``/v1/models`` body, which any server may send."""
     try:
         value = json.loads(payload)
-    except json.JSONDecodeError:
+    except (ValueError, RecursionError):
         return ()
-    rows = value.get("data", []) if isinstance(value, dict) else []
+    rows = value.get("data") if isinstance(value, dict) else None
+    if not isinstance(rows, list):
+        return ()
     return tuple(
         row["id"]
         for row in rows
