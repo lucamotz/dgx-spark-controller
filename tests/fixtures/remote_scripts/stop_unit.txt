@@ -1,6 +1,6 @@
 ### call 1: node=spark-1 timeout=35 check=False
 set -eu
-deadline=$((SECONDS + 30))
+deadline=$((SECONDS + 33))
 accepted=
 while :; do
   if [ -z "$accepted" ]; then
@@ -11,7 +11,7 @@ while :; do
   if [ "$SECONDS" -ge "$deadline" ]; then
     if [ -z "$state" ]; then
       printf '%s\n' 'systemd did not answer, so the unit may still run' >&2
-      exit 69
+      exit 1
     fi
     printf '%s\n' "$error" 'stop-timeout' >&2
     exit 75
@@ -21,7 +21,7 @@ done
 printf '%s\n' 'stopped'
 ### call 2: node=spark-1 timeout=12.5 check=False
 set -eu
-deadline=$((SECONDS + 7))
+deadline=$((SECONDS + 10))
 accepted=
 while :; do
   if [ -z "$accepted" ]; then
@@ -32,7 +32,7 @@ while :; do
   if [ "$SECONDS" -ge "$deadline" ]; then
     if [ -z "$state" ]; then
       printf '%s\n' 'systemd did not answer, so the unit may still run' >&2
-      exit 69
+      exit 1
     fi
     printf '%s\n' "$error" 'stop-timeout' >&2
     exit 75

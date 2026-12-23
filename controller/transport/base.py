@@ -134,7 +134,7 @@ class CommandResult:
     ok: bool
     message: str = ""
     code: str = "ok"
-    # The node or its systemd did not answer, so the command may have taken effect.
+    # The connection failed or timed out, so the command may have taken effect.
     answer_lost: bool = False
 
 

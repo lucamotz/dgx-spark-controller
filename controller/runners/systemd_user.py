@@ -18,8 +18,9 @@ from controller.transport.ssh import SSH_FAILED, SSHExecutionError, SSHExecutor
 UNIT_RE = re.compile(r"dgx-model-[a-z0-9][a-z0-9-]{0,62}\Z")
 RECIPE_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,95}\Z")
 
-# The exit status of a stop script that systemd did not answer.
-_NO_ANSWER = 69
+# systemd kills a unit that ignores a stop at the stop timeout. The script waits
+# longer, so that it sees the unit end.
+_STOP_GRACE_SECONDS = 3
 
 
 @dataclass(frozen=True)
@@ -109,7 +110,7 @@ systemd-run --user --unit={shlex.quote(unit_name)} --collect \\
         # `show` prints a state also for a missing unit, and nothing if systemd does
         # not answer. A request that systemd did not accept is sent again.
         script = f"""set -eu
-deadline=$((SECONDS + {max(1, int(timeout_seconds))}))
+deadline=$((SECONDS + {int(timeout_seconds) + _STOP_GRACE_SECONDS}))
 accepted=
 while :; do
   if [ -z "$accepted" ]; then
@@ -120,7 +121,7 @@ while :; do
   if [ "$SECONDS" -ge "$deadline" ]; then
     if [ -z "$state" ]; then
       printf '%s\\n' 'systemd did not answer, so the unit may still run' >&2
-      exit {_NO_ANSWER}
+      exit 1
     fi
     printf '%s\\n' "$error" 'stop-timeout' >&2
     exit 75
@@ -145,10 +146,7 @@ printf '%s\\n' 'stopped'
                 "unit_stop_timeout" if result.returncode == 75 else "unit_stop_failed"
             )
             return CommandResult(
-                False,
-                result.detail,
-                code,
-                answer_lost=result.returncode in {SSH_FAILED, _NO_ANSWER},
+                False, result.detail, code, answer_lost=result.returncode == SSH_FAILED
             )
         return CommandResult(True, result.stdout.strip() or "unit stopped")
 

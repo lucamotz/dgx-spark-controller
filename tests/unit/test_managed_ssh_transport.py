@@ -13,6 +13,7 @@ import unittest
 from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from harness import BashExecutor, install_stubs
 from transport_specs import (
@@ -1734,9 +1735,10 @@ esac"""
             executor = BashExecutor(
                 {"PATH": f"{root}:/usr/bin:/bin", "ROOT": str(root)}
             )
-            result = SystemdUserRunner(executor, {}).stop_unit(
-                "spark-1", "dgx-model-x", timeout_seconds=timeout, force=force
-            )
+            with patch("controller.runners.systemd_user._STOP_GRACE_SECONDS", 0):
+                result = SystemdUserRunner(executor, {}).stop_unit(
+                    "spark-1", "dgx-model-x", timeout_seconds=timeout, force=force
+                )
             return result, (root / "heard").read_text().split()
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
@@ -1767,8 +1769,7 @@ esac"""
                 result, _ = self._stop_unit(*states, force=force, timeout=1)
 
                 self.assertEqual(
-                    CommandResult(False, message, "unit_stop_failed", answer_lost=True),
-                    result,
+                    CommandResult(False, message, "unit_stop_failed"), result
                 )
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")

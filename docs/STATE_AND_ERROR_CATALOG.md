@@ -116,10 +116,11 @@ Operations and transport results use these snake_case codes:
 container exited after its launcher succeeded; the load then fails promptly
 and rolls back instead of waiting for the startup timeout. The unit of an
 `independent` profile uses `unit_start_failed`, `unit_stop_failed`,
-`unit_stop_timeout` and `ssh_execution_failed`. A stop is `unit_stop_failed` if
-the user's systemd does not answer until the stop timeout: the unit may still
-run. A transport failure without a code is `transport_failed`. In fake mode,
-simulated failures use `start_failed` and `stop_failed`. `unsupported_action`,
+`unit_stop_timeout` and `ssh_execution_failed`. If the user's systemd does not
+answer until the stop timeout, a stop is `unit_stop_failed`, or
+`ssh_execution_failed` if systemd hangs: the unit may still run. A transport
+failure without a code is `transport_failed`. In fake mode, simulated failures
+use `start_failed` and `stop_failed`. `unsupported_action`,
 `illegal_phase_transition` and `illegal_state_transition` mean a defect in the
 controller.
 
