@@ -386,9 +386,7 @@ class DeleteRunner:
                     f"Deployment {deployment.id} of profile {deployment.profile_id} "
                     f"is {deployment.observed_state}, not stopped."
                 )
-        for operation in self.journal.list_operations(
-            states=[OperationState.QUEUED, OperationState.RUNNING]
-        ):
+        for operation in self.journal.active_operations():
             if operation.action not in LIFECYCLE_ACTIONS:
                 continue
             profile_id = self._lifecycle_profile_id(operation)

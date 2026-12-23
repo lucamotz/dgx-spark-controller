@@ -243,7 +243,6 @@ class ServiceHost:
                 transport=transport,
                 start_reconciliation=start_reconciliation,
                 live_operations=self.recipes.live_operation_ids,
-                owns_journal=False,
                 update_ops=update_ops,
                 update_relay=self.update_relay,
                 update_settings=self.updates.settings,
@@ -373,8 +372,8 @@ def _script_unit_recipes(
     for profile in profiles:
         if profile.deployment_mode is not DeploymentMode.INDEPENDENT:
             continue
-        expected_hash = profile.runner.expected_sha256
-        if not expected_hash:
+        sha256 = profile.runner.expected_sha256
+        if not sha256:
             raise ValueError(
                 "live systemd runner requires a pinned script SHA-256 for "
                 f"{profile.profile_id!r}"
@@ -382,7 +381,7 @@ def _script_unit_recipes(
         recipe = ScriptUnitRecipe(
             id=profile.runner.script_id,
             script_path=profile.runner.script_path,
-            sha256=expected_hash.lower(),
+            sha256=sha256,
             timeout_stop_seconds=profile.safety.recovery_timeout_s,
         )
         existing = recipes.get(recipe.id)

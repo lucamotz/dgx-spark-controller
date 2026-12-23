@@ -142,7 +142,6 @@ class WatchdogTestCase(unittest.TestCase):
             journal=self.journal,
             transport=self.transport,
             start_reconciliation=False,
-            owns_journal=False,
             crash_reports_dir=self.home / "logs" / "crash-reports",
         )
         self.addCleanup(app.close)

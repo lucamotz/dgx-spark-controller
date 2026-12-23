@@ -78,7 +78,6 @@ class ControllerApplicationTests(unittest.TestCase):
             journal=self.journal,
             transport=self.transport,
             start_reconciliation=False,
-            owns_journal=False,
         )
         self.addCleanup(self.journal.close)
         self.addCleanup(self.app.close)
