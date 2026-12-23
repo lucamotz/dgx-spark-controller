@@ -97,7 +97,8 @@ class ClusterUpdateTests(LifecycleTestCase):
 
     def test_up_to_date_cluster_keeps_serving_untouched(self) -> None:
         for node in self.updates.nodes.values():
-            node.packages = node.firmware = node.reboot_packages = 0
+            node.packages = node.firmware = 0
+            node.reboot_required = False
         before = len(self.transport.calls)
 
         operation = self.update()
@@ -105,7 +106,9 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertEqual(OperationState.SUCCEEDED, operation.state)
         self.assertTrue(operation.result["up_to_date"])
         self.assertEqual([], self.changes_since(before))
-        self.assertNotIn(("node-a", "download"), self.updates.calls)
+        self.assertTrue(self.serving())
+        # Nothing was downloaded, installed or rebooted.
+        self.assertEqual([("node-a", "check"), ("node-b", "check")], self.updates.calls)
 
     def test_an_update_ends_after_its_relay_tunnels_closed(self) -> None:
         for node in self.updates.nodes.values():
