@@ -27,8 +27,9 @@ from datetime import time as wall_time
 from pathlib import Path
 from typing import Any
 
+from controller.errors import ControllerError
 from controller.operations import utc_now
-from controller.paths import write_private_file
+from controller.paths import write_private_json
 from controller.updates.relay import RelaySource
 
 SCHEMA_VERSION = 1
@@ -50,13 +51,8 @@ _KEYS = frozenset(
 _REQUEST_KEYS = frozenset({"enabled", "weekdays", "time", "source", "directory"})
 
 
-class SettingsError(ValueError):
-    """Invalid update settings, with a stable code for the API."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
+class SettingsError(ControllerError, ValueError):
+    """Invalid update settings."""
 
 
 @dataclass(frozen=True)
@@ -242,11 +238,7 @@ class SettingsStore:
         return UpdateSettings.from_dict(value)
 
     def save(self, settings: UpdateSettings) -> None:
-        write_private_file(
-            self.path,
-            json.dumps(settings.to_dict(), indent=2, sort_keys=True) + "\n",
-            prefix=".update-settings-",
-        )
+        write_private_json(self.path, settings.to_dict())
 
 
 def _parse_time(value: str) -> datetime | None:

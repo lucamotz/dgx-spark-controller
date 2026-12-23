@@ -24,6 +24,7 @@ from controller.operations import (
     DeploymentRecord,
     LockConflict,
     OperationAction,
+    OperationError,
     OperationEvent,
     OperationPhase,
     OperationRecord,
@@ -434,6 +435,31 @@ class OperationJournal:
                 details=result or {},
             )
             return self._require_operation(connection, operation_id)
+
+    def finish_with_error(
+        self,
+        operation_id: str,
+        error: OperationError,
+        *,
+        needs_attention: bool = False,
+        result: Mapping[str, Any] | None = None,
+    ) -> OperationRecord:
+        """End an operation with ``error``, unless it has already ended."""
+        current = self.get_operation(operation_id)
+        assert current is not None
+        if current.state.terminal:
+            return current
+        return self.finish(
+            operation_id,
+            state=OperationState.NEEDS_ATTENTION
+            if needs_attention
+            else OperationState.FAILED,
+            code="operation_needs_attention" if needs_attention else "operation_failed",
+            message=error.message,
+            result=result,
+            error_code=error.code,
+            remediation=error.remediation,
+        )
 
     def acquire_locks(
         self,

@@ -26,6 +26,8 @@ import sys
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 
+from controller.errors import ControllerError
+
 from .commands import Runner, run_captured
 
 MAX_SCAN_HOSTS = 1024  # one /22
@@ -60,30 +62,13 @@ SKIPPED_INTERFACE_PREFIXES: tuple[str, ...] = (
     "cali",
 )
 
-_CODE_RE = re.compile(r"[a-z][a-z0-9_]*")
 _LOOPBACK_INTERFACE_RE = re.compile(r"lo\d*")
 _FALLBACK_ROUTE_PROBE = ("192.0.2.1", 9)  # RFC 5737 TEST-NET-1, discard port
 _TARGET_HINT = "Enter an IPv4 address or CIDR such as 192.168.1.0/24."
 
 
-class DiscoveryError(ValueError):
-    """A safe, user-facing discovery failure with a stable snake_case code.
-
-    Attributes:
-        code: Stable machine-readable code such as ``scan_target_not_private``.
-        message: Human-readable explanation without untrusted remote text.
-        remediation: Optional next step for the operator.
-
-    """
-
-    def __init__(self, code: str, message: str, remediation: str = "") -> None:
-        """Create the error; ``code`` must be lowercase snake_case."""
-        if not _CODE_RE.fullmatch(code):
-            raise ValueError(f"discovery error codes must be snake_case: {code!r}")
-        self.code = code
-        self.message = message
-        self.remediation = remediation
-        super().__init__(f"{message} ({code})")
+class DiscoveryError(ControllerError, ValueError):
+    """A discovery failure."""
 
 
 @dataclass(frozen=True)

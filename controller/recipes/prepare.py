@@ -28,7 +28,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from controller.domain import NodeConfig
+from controller.domain import DIGEST_RE, SHA256_RE, NodeConfig
 from controller.operations import (
     OperationPhase,
     OperationState,
@@ -60,8 +60,6 @@ from controller.recipes.render import (
     working_directory_for,
 )
 from controller.recipes.spec import (
-    DIGEST_RE,
-    SHA256_RE,
     RecipeDraft,
     RecipeError,
     RecipeRuntime,

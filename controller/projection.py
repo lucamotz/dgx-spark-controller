@@ -17,19 +17,14 @@ from dataclasses import asdict
 from typing import Any
 
 from controller.domain import DeploymentMode, ModelProfile, NodeConfig
+from controller.errors import ControllerError
 from controller.operations import DeploymentSpec, NodeAssignment
 
 MIB = 1024 * 1024
 
 
-class ProjectionError(ValueError):
+class ProjectionError(ControllerError, ValueError):
     """A safe request/configuration mismatch found before an operation is queued."""
-
-    def __init__(self, code: str, message: str, remediation: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.remediation = remediation
 
 
 def validate_placement(profile: ModelProfile, nodes: Sequence[NodeConfig]) -> None:

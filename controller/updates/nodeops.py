@@ -37,6 +37,7 @@ from dataclasses import dataclass, field, replace
 from importlib import resources
 from typing import Protocol
 
+from controller.errors import ControllerError
 from controller.transport.script_output import decode_b64, parse_fields
 from controller.transport.ssh import SSHExecutionError, SSHExecutor
 from controller.updates.relay import HOST_RE, RelaySession
@@ -69,13 +70,8 @@ def helper_sha256() -> str:
     return hashlib.sha256(helper_bytes()).hexdigest()
 
 
-class UpdateNodeError(RuntimeError):
-    """A node-side update step failed with a stable code."""
-
-    def __init__(self, code: str, message: str) -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
+class UpdateNodeError(ControllerError, RuntimeError):
+    """A node-side update step failed."""
 
 
 @dataclass(frozen=True)

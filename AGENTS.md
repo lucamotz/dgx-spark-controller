@@ -2,9 +2,23 @@
 
 These instructions apply to all human and AI-assisted changes to this
 repository. The project controls model processes on real, shared GPU nodes, so
-correctness and safety come before convenience.
+correctness and safety come before convenience. The rules follow the
+[vLLM project's](https://github.com/vllm-project/vllm/blob/main/AGENTS.md).
 
-## 1. Start here
+## Contribution policy
+
+- Search the open issues and pull requests before you start. Do not open a
+  second pull request for the same change; explain a different approach in the
+  issue.
+- No busywork pull requests: bundle a typo, a rename or a style fix with
+  substantive work.
+- One concern per pull request. A refactor changes no behavior: no API field,
+  error code, journal event, remote script byte or test expectation.
+- A human submitter understands and defends every changed line, also when an
+  agent wrote it. The description says that AI assistance was used, what
+  changes and why, and which checks ran with their results.
+
+## Start here
 
 Read, in order:
 
@@ -18,7 +32,7 @@ Read, in order:
    `controller/recipes/`: setup mode, onboarding, and the recipe builder.
 7. `docs/SECURITY.md` and `docs/STATE_AND_ERROR_CATALOG.md`.
 
-## 2. Development workflow
+## Development workflow
 
 - Never use system `python3` or bare `pip`. Use `uv` and `.venv/bin/python`.
 
@@ -58,24 +72,43 @@ synchronize with a fixed sleep; poll a condition with a timeout.
 
 ### Coding style
 
-- Python lines are at most 88 characters (`ruff format`).
-- Every Python file starts with the two SPDX lines used throughout the tree.
-- Google-style docstrings (`Args:`/`Returns:`/`Raises:`) where a docstring
-  helps. Prefer self-explanatory code; keep comments brief and only where they
-  explain *why*.
 - Match the existing style: frozen dataclasses for records, explicit
-  validation with stable error codes, no new runtime dependencies in the
-  service (it uses only the standard library).
-- Shell scripts pass `shellcheck -s bash` with the repository `.shellcheckrc`.
-- Make the most surgical change. Reuse existing functions instead of adding
-  near-duplicates; inline a trivial helper that has one caller.
+  validation with stable error codes, absolute imports, at most 88 characters
+  per line, and the two SPDX lines at the top of every Python file.
+- Make the most surgical change. Do not touch unrelated code or formatting.
+- Name functions so that a call reads without its docstring: a verb plus the
+  object (`write_private_json`, `require_loopback_host`), no abbreviations.
+- Split a function that does several things into named steps. Inline a trivial
+  helper that has one caller.
+- Code that appears a third time becomes a helper in the module that owns the
+  concept. Search for an existing one first, above all these:
+
+  | Need | Use |
+  | --- | --- |
+  | an error the operator sees | a subclass of `errors.ControllerError` |
+  | a private local file | `paths.write_private_file`, `paths.write_private_json` |
+  | a timestamp or a cutoff | `operations.utc_now` |
+  | a hash, digest, commit or release tag check | the patterns in `domain` |
+  | end an operation with an error | `OperationJournal.finish_with_error` |
+  | `KEY=VALUE` output of a remote script | `transport.script_output` |
+  | text shown in the browser | `resources.safe_text` |
+
 - No speculative generality: no unused options, flags, parameters or
   single-implementation abstractions, and no defensive `try`/`except` or
   checks for states that cannot happen. Validation at trust boundaries and the
-  fail-closed checks in section 3 are required, not defensive.
-- Comments explain non-obvious *why* only: no restating the code, no history
-  of a fix. Do not touch unrelated code or formatting.
+  fail-closed checks in "Frozen contracts" are required, not defensive.
+- Comments and docstrings are brief and explain a non-obvious *why*: no
+  restating the code, no history of a fix. One line is the normal docstring;
+  add Google-style sections (`Args:`/`Returns:`/`Raises:`) only for what the
+  signature does not show.
+- Shell scripts pass `shellcheck -s bash` with the repository `.shellcheckrc`.
 - Give these rules to every coding subagent before it starts.
+
+### Dependencies
+
+The service uses only the Python standard library, and the UI has no packages
+and no build step. Keep both that way. A new development tool needs a reason
+that the present ones do not cover, and its version is pinned in one place.
 
 ### Commit messages
 
@@ -90,7 +123,7 @@ Signed-off-by: Your Name <you@example.com>
 
 The pre-commit `commit-msg` hook adds `Signed-off-by` automatically.
 
-## 3. Frozen contracts
+## Frozen contracts
 
 - JSON `schema_version` is required and equals `1` for nodes and profiles.
   Unknown JSON keys fail closed. Optional defaults live only in
@@ -124,7 +157,7 @@ The pre-commit `commit-msg` hook adds `Signed-off-by` automatically.
   that installed updates, and restores the stopped deployments through the
   normal readiness checks. Nodes download only through the controller's relay.
 
-## 4. Files that change together
+## Files that change together
 
 - Domain field, enum, or transition: `controller/domain.py`, its unit test, the
   JSON parser, `docs/STATE_AND_ERROR_CATALOG.md`, and schema docs.
@@ -140,7 +173,7 @@ The pre-commit `commit-msg` hook adds `Signed-off-by` automatically.
 - Linter version: its hook in `.pre-commit-config.yaml` and its pin in the `dev`
   extra in `pyproject.toml` (ruff, mypy).
 
-## 5. Known traps
+## Known traps
 
 - Do not add `pkill -f`, broad process names, or port-only checks to runtime
   code.

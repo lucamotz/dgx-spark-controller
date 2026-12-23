@@ -13,16 +13,18 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from enum import Enum
 from typing import Any
 
 from controller.domain import ID_RE
+from controller.errors import ControllerError
 
 
-def utc_now() -> str:
-    """Return a sortable, timezone-aware timestamp suitable for journal records."""
-    return datetime.now(UTC).isoformat(timespec="milliseconds")
+def utc_now(offset_s: float = 0) -> str:
+    """Return the time ``offset_s`` seconds from now as a sortable timestamp."""
+    moment = datetime.now(UTC) + timedelta(seconds=offset_s)
+    return moment.isoformat(timespec="milliseconds")
 
 
 class OperationAction(str, Enum):
@@ -347,14 +349,8 @@ def _progress_bytes(value: object) -> int | None:
     return value if 0 <= value < _MAX_PROGRESS_BYTES else None
 
 
-class OperationError(RuntimeError):
-    """Base error with a stable code and operator-oriented remediation text."""
-
-    def __init__(self, code: str, message: str, remediation: str = "") -> None:
-        super().__init__(message)
-        self.code = code
-        self.message = message
-        self.remediation = remediation
+class OperationError(ControllerError, RuntimeError):
+    """A failure that ends an operation."""
 
 
 class IllegalTransition(OperationError):
