@@ -63,6 +63,14 @@ class CompletionCanaryFailed(VerificationFailed):
         self.evidence = dict(evidence)
 
 
+def _runs_rank(observation: NodeObservation, spec: DeploymentSpec) -> bool:
+    return (
+        observation.managed
+        and observation.deployment_id == spec.deployment_id
+        and observation.is_process_running
+    )
+
+
 def require_canary_request(spec: DeploymentSpec) -> CanaryRequest | None:
     """The enabled canary of ``spec``; malformed settings fail its preflight."""
     try:
@@ -190,35 +198,44 @@ class PlacementVerifier:
                 lambda observation: observation.stopped_for(spec.deployment_id, 0),
             )
 
-    def runs_despite_lost_answer(
-        self, operation_id: str, spec: DeploymentSpec, node_id: str
-    ) -> bool:
-        """Whether a start on ``node_id`` took effect although its answer was lost.
+    def wait_startable(self, operation_id: str, spec: DeploymentSpec) -> None:
+        """Wait until every node of ``spec`` is idle or runs its own rank.
 
-        If not, it can be repeated. A head script can start every rank, so each
-        node must by then be idle or run a rank of ``spec``.
+        Only then can a start be repeated: a head script can start every rank.
         """
-
-        def runs_rank(observation: NodeObservation) -> bool:
-            return (
-                observation.managed
-                and observation.deployment_id == spec.deployment_id
-                and observation.is_process_running
-            )
-
-        observations = {
-            each: self._wait_startable(
+        for node_id in spec.node_ids:
+            self._wait_startable(
                 operation_id,
                 spec,
-                each,
+                node_id,
                 lambda observation: (
-                    runs_rank(observation)
+                    _runs_rank(observation, spec)
                     or observation.stopped_for(spec.deployment_id, 0)
                 ),
             )
-            for each in spec.node_ids
-        }
-        return runs_rank(observations[node_id])
+
+    def rank_appears(
+        self, operation_id: str, spec: DeploymentSpec, node_id: str
+    ) -> bool:
+        """Whether a start whose answer was lost takes effect on ``node_id``.
+
+        The command can still be on its way, so an idle node proves nothing before
+        the stop timeout is over.
+        """
+        try:
+            self._wait_until(
+                operation_id,
+                node_id,
+                lambda observation: _runs_rank(observation, spec),
+                timeout_seconds=spec.stop_timeout_seconds,
+                poll_seconds=self._poll_interval_seconds,
+                timeout_error=VerificationFailed(
+                    "start_not_observed", f"No rank appeared on {node_id}."
+                ),
+            )
+        except VerificationFailed:
+            return False
+        return True
 
     def _wait_startable(
         self,
@@ -226,8 +243,8 @@ class PlacementVerifier:
         spec: DeploymentSpec,
         node_id: str,
         is_startable: Callable[[NodeObservation], bool],
-    ) -> NodeObservation:
-        return self._wait_until(
+    ) -> None:
+        self._wait_until(
             operation_id,
             node_id,
             is_startable,
@@ -291,16 +308,13 @@ class PlacementVerifier:
         timeout_seconds: float,
         poll_seconds: float,
         timeout_error: VerificationFailed,
-    ) -> NodeObservation:
-        """Observe a node until ``is_proven`` returns true, raises or time is up.
-
-        Returns the observation that proves it.
-        """
+    ) -> None:
+        """Observe a node until ``is_proven`` returns true, raises or time is up."""
         deadline = self._monotonic() + timeout_seconds
         while True:
             observation = self._transport.observe(node_id)
             if is_proven(observation):
-                return observation
+                return
             if self._monotonic() >= deadline:
                 raise timeout_error
             self._leases.renew(operation_id)

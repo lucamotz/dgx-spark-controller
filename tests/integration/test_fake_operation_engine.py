@@ -16,6 +16,7 @@ from lifecycle_fakes import (
     HEAD_AND_WORKER,
     ExitedContainer,
     FailingNewStart,
+    LateStart,
     LifecycleTestCase,
     failing_call,
     fake_nodes,
@@ -850,6 +851,34 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
                 self.assertEqual("completion_canary_failed", operation.error_code)
                 self.assertEqual("restored", operation.result["rollback"])
                 self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+
+    def test_rollback_waits_for_a_start_that_takes_effect_late(self) -> None:
+        for effect_after in (0, 1, 3, 10):
+            for serving in (True, False):
+                with self.subTest(effect_after=effect_after, serving=serving):
+                    self.use_transport(
+                        LateStart(
+                            fake_nodes("node-a", "node-b"),
+                            "single",
+                            effect_after=effect_after,
+                        ),
+                        monotonic=itertools.count().__next__,
+                    )
+                    if serving:
+                        self.load_ready(self.cluster)
+
+                    operation = self.load(replace(self.single, stop_timeout_seconds=20))
+
+                    self.assertEqual(OperationState.FAILED, operation.state)
+                    self.assertIsNone(self.transport.pending_start)
+                    self.assertEqual(
+                        "tp" if serving else None,
+                        self.transport.observe("node-a").deployment_id,
+                    )
+                    self.assertEqual(
+                        ("stopped", "failed"), self.journaled_states("single")
+                    )
+                    self.unload("tp")
 
     def test_no_restore_beside_a_deployment_that_may_still_run(self) -> None:
         for lost_observations, fail_stop in ((float("inf"), False), (5, True)):

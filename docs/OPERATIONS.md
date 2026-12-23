@@ -68,7 +68,9 @@ sequenceDiagram
    an unload of the replaced deployment would apply.
 7. Record the replaced deployment `stopped`. Start worker roles, then the
    head, using only the pinned script. The profile's argv fragments are
-   checks, not a replacement command.
+   checks, not a replacement command. If the answer to a start is lost, wait up
+   to the stop timeout for the rank to appear before the rollback, because the
+   command can still be on its way.
 8. Poll until process identity, `/health == 200` and the exact alias all pass,
    within the profile's startup timeout. A dead rank fails the load at once.
 9. If the profile enables `readiness.completion_canary`, send one bounded
@@ -86,9 +88,9 @@ sequenceDiagram
     although its answer was lost. The restore first waits for that, up to the
     stop timeout. It then leaves a deployment that is still ready alone;
     otherwise it repeats the stops that were not confirmed before it starts any
-    rank. When the answer to one of these starts is lost, the rank counts as
-    started if the node shows it. If every node is idle or runs its own rank, the
-    start is repeated once.
+    rank. When the answer to one of these starts is lost and the rank appears
+    within the stop timeout, it counts as started. If it does not, and every node
+    is idle or runs its own rank, the start is repeated once.
 
 If preflight observation proves the requested placement is already ready, the
 operation commits without any remote mutation.
