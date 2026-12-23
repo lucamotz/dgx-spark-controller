@@ -443,6 +443,11 @@ profiles, head first), then verifies process, endpoint and alias absence,
 memory recovery and the swap bound. An unknown identity fails closed and is
 never stopped.
 
+**Recover baseline** on the Diagnostics page preselects the profile that
+probably runs. A container without an ownership marker that never answered shows
+no alias, so the controller cannot know its profile: choose the one that you
+loaded.
+
 ## Crash detection and automatic recovery
 
 The watchdog (`controller.watchdog`) runs in the controller service. It never

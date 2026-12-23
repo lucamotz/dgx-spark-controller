@@ -211,7 +211,10 @@ service [redacts](SECURITY.md#data-and-logs).
   cancelled.
 - `POST /api/v1/nodes/{id}/refresh` and `POST /api/v1/reconcile`
   (**Refresh observations**).
-- `POST /api/v1/recover` from Diagnostics after an explicit confirmation.
+- `POST /api/v1/recover` from Diagnostics after an explicit confirmation. The
+  dialog names the `shared-vllm` profile that it recovers. With more than one,
+  the operator chooses it from a list; preselected is the profile of the active
+  deployment, else of an observed alias, else the first one.
 - `POST /api/v1/watchdog` with only `paused` from Diagnostics; resuming asks
   for a confirmation, because a deployment that crashed meanwhile, or a
   degraded one whose hold ran out, is then recovered.

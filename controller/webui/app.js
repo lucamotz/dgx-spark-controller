@@ -11,12 +11,14 @@ import {
   formatDate,
   formatRelativeTime,
   isTerminalOperation,
+  labelledField,
   nodesObservedAfter,
   normalizeDeployment,
   normalizeNode,
   normalizeOperation,
   normalizeProfile,
   operationFromPayload,
+  selectOption,
   startPoller,
   switchStopEntries,
   trapModalFocus,
@@ -507,9 +509,8 @@ async function unloadNode({ deployment }) {
   await runMutation("Unload", () => apiFetch(`/deployments/${encodeURIComponent(deployment.id)}`, { method: "DELETE" }));
 }
 
-// The shared profile of the active deployment, else of the observed alias, else the first one.
-function recoverableProfile() {
-  const shared = state.profiles.filter((profile) => profile.mode === "shared-vllm");
+// The one of `shared` that probably runs: of the active deployment, else of the observed alias, else the first.
+function likelyProfile(shared) {
   const activeDeployment = state.deployments.find((deployment) =>
     !["stopped", "failed"].includes(deployment.state) && shared.some((profile) => profile.id === deployment.profileId));
   const activeAlias = state.nodes.find((node) => node.modelAlias)?.modelAlias;
@@ -519,15 +520,20 @@ function recoverableProfile() {
 }
 
 async function recoverBaseline() {
-  const profile = recoverableProfile();
-  if (!profile) return toast("No reviewed recoverable cluster profile is registered.", "danger");
+  const shared = state.profiles.filter((profile) => profile.mode === "shared-vllm");
+  const likely = likelyProfile(shared);
+  if (!likely) return toast("No reviewed recoverable cluster profile is registered.", "danger");
+  const several = shared.length > 1;
+  const options = shared.map((profile) => selectOption(profile.id, `${profile.id} · ${profile.name}`, profile === likely));
   const confirmed = await requestConfirmation({
     title: "Recover DGX Spark baseline?",
-    message: `Stop only containers matching ${profile.name}, then verify processes, endpoints, aliases, memory, and swap are clear on every assigned node. Unknown processes will not be stopped.`,
+    message: `Stop only containers matching ${several ? "the chosen profile" : likely.name}, then verify processes, endpoints, aliases, memory, and swap are clear on every assigned node. Unknown processes will not be stopped.`,
+    details: several ? labelledField("Profile to recover", `<select class="select-input">${options.join("")}</select>`) : "",
     confirmLabel: "Recover baseline",
   });
   if (!confirmed) return;
-  await runMutation("Baseline recovery", () => apiPost("/recover", { profile_id: profile.id, confirmation: true }));
+  const profileId = elements.confirmDetails.querySelector("select")?.value ?? likely.id;
+  await runMutation("Baseline recovery", () => apiPost("/recover", { profile_id: profileId, confirmation: true }));
 }
 
 async function toggleWatchdog() {
