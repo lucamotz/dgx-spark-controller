@@ -398,6 +398,12 @@ def _require_installed(
             reported_error_code(fields, "helper_install_failed"),
             f"The update helper on {node_id} reported {fields['ERROR'][:40]!r}.",
         )
+    if result.returncode == 255:  # ssh's own status when the connection fails
+        raise UpdateNodeError(
+            "node_unreachable",
+            f"The SSH connection to {node_id} failed during the installation. "
+            "Check that the node is reachable, then install the helper again.",
+        )
     # sudo itself refused: a wrong password or a user without sudo rights.
     raise UpdateNodeError(
         "sudo_authentication_failed",

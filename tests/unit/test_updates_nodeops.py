@@ -397,6 +397,17 @@ class InstallHelperTests(unittest.TestCase):
                 SSHUpdateNodeOps(executor, {}).install_helper("spark-a", PASSWORD)
             self.assertEqual(("script", CLEANUP, None), executor.calls[-1])
 
+    def test_a_failed_connection_is_not_blamed_on_the_password(self) -> None:
+        unreachable = "ssh: connect to host 192.0.2.10 port 22: Connection refused\n"
+        executor = RecordingExecutor(
+            SSHExecution(0, "STAGED=1\n", ""), SSHExecution(255, "", unreachable)
+        )
+        with self.assertRaises(UpdateNodeError) as caught:
+            SSHUpdateNodeOps(executor, {}).install_helper("spark-a", PASSWORD)
+
+        self.assertEqual("node_unreachable", caught.exception.code)
+        self.assertIn("SSH connection to spark-a failed", caught.exception.message)
+
     def test_rejects_an_unusable_password_before_any_ssh(self) -> None:
         executor = RecordingExecutor()
         for password in ("", "secret\nreboot", "x" * 257, None):
