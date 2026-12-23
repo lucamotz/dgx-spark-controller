@@ -216,7 +216,7 @@ def _clean(value: str, limit: int = 200) -> str:
 
 def _int_or_none(value: str) -> int | None:
     value = value.strip()
-    return int(value) if value.isdigit() else None
+    return int(value) if value.isdecimal() else None
 
 
 def _has_nvidia_runtime(runtimes_json: str) -> bool:

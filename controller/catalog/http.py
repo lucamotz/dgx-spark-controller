@@ -384,7 +384,8 @@ def get_json(
             )
         check_url(response.geturl())
         declared = _header(response.headers, "Content-Length")
-        if declared.isdigit() and int(declared) > max_bytes:
+        # More than 18 digits is over every limit, and int() refuses thousands.
+        if declared.isdecimal() and (len(declared) > 18 or int(declared) > max_bytes):
             raise _too_large(host, max_bytes)
         body = response.read(max_bytes + 1)
     if len(body) > max_bytes:

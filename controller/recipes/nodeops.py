@@ -296,7 +296,7 @@ fi
             step=values.get("STEP", ""),
             message=values.get("MESSAGE", ""),
             facts=values,
-            downloaded_bytes=int(downloaded) if downloaded.isdigit() else None,
+            downloaded_bytes=int(downloaded) if downloaded.isdecimal() else None,
         )
 
     def stop_prepare(self, node_id: str, prepare_id: str) -> CommandResult:

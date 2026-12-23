@@ -191,6 +191,13 @@ class GetJsonTests(unittest.TestCase):
             get_json(HF_URL, max_bytes=1024, opener=FakeOpener(response))
         self.assertEqual([], response.read_sizes)
 
+    def test_declared_length_that_int_cannot_read(self):
+        response = FakeResponse(b"{}", headers={"Content-Length": "\u00b2"})
+        self.assertEqual({}, get_json(HF_URL, opener=FakeOpener(response)))
+        response = FakeResponse(b"{}", headers={"Content-Length": "9" * 5000})
+        with expect_error(self, "response_too_large"):
+            get_json(HF_URL, opener=FakeOpener(response))
+
     def test_unusable_bodies_are_upstream_unavailable(self):
         bodies = [
             b"",

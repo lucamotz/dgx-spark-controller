@@ -28,6 +28,8 @@ MODE = f"{CONTROL}/mode"
 class FakeUpstream:
     """An upstream response that yields its body in two chunks."""
 
+    chunked = False
+
     def __init__(
         self,
         status: int = 200,
@@ -287,6 +289,28 @@ class UpdateRelayTests(unittest.TestCase):
 
         self.assertEqual((200, b"<html>index of</html>"), self.get(port, PACKAGE))
         self.assertEqual([], self.cached_files())
+
+    def test_serves_without_caching_when_the_length_is_no_number(self) -> None:
+        self.upstream(
+            FakeUpstream(body=b"package", headers={"Content-Length": "\u00b2"})
+        )
+        port = self.serve().port
+
+        self.assertEqual((200, b"package"), self.get(port, PACKAGE))
+        self.assertEqual([], self.cached_files())
+
+    def test_refuses_a_length_over_the_file_limit(self) -> None:
+        for digits in (18, 19, 5000):
+            with self.subTest(digits):
+                headers = {"Content-Length": "9" * digits}
+                self.upstream(FakeUpstream(body=b"package", headers=headers))
+                port = self.serve().port
+
+                status, body = self.get(port, PACKAGE)
+
+                self.assertEqual(502, status)
+                self.assertIn(b"file too large", body)
+                self.assertEqual([], self.cached_files())
 
     def test_serves_without_caching_when_the_cache_path_is_blocked(self) -> None:
         (self.cache / "ports.ubuntu.com").mkdir(parents=True)

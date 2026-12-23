@@ -66,7 +66,7 @@ def _parse_memory(text: str) -> MemorySample | None:
     fields = {}
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) == 2 and parts[1].isdigit():
+        if len(parts) == 2 and parts[1].isdecimal():
             fields[parts[0].rstrip(":")] = int(parts[1]) * 1024
     total = fields.get("MemTotal", 0)
     available = fields.get("MemAvailable")
