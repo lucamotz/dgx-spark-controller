@@ -102,6 +102,30 @@ class LoadAndUnloadTests(LifecycleTestCase):
 
                 self.assertEqual(code, self.load(spec("new")).error_code)
 
+    def test_a_failed_launch_whose_answer_was_lost_is_named_at_once(self) -> None:
+        class FailedLaunch(LateStart):
+            def observe(self, node_id):
+                observed = super().observe(node_id)
+                if observed.deployment_id != "new":
+                    return observed
+                return replace(
+                    observed,
+                    unit_state=UnitState.FAILED,
+                    facts={"evidence": {"new": {"launcher_failed": True}}},
+                )
+
+        clock = itertools.count()
+        self.use_transport(
+            FailedLaunch(fake_nodes("node-a"), "new", effect_after=1),
+            monotonic=clock.__next__,
+        )
+
+        operation = self.load(replace(spec("new"), stop_timeout_seconds=1_000))
+
+        self.assertEqual(OperationState.FAILED, operation.state)
+        self.assertEqual("cluster_launcher_failed", operation.error_code)
+        self.assertLess(next(clock), 1_000)
+
     def test_an_old_failed_launch_does_not_end_the_wait_for_a_free_node(self) -> None:
         # A stop whose answer was lost can still clear what the launch left.
         leftover = NodeObservation(
@@ -880,6 +904,44 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
                     )
                     self.unload("tp")
 
+    def test_the_wait_before_a_repeated_start_uses_the_newest_answer(self) -> None:
+        observed = self.transport.observe("node-a")
+        for node_id in self.cluster.node_ids:
+            self.transport.stop(node_id, "tp", timeout_seconds=0)
+        observe = self.transport.observe
+        verifier = PlacementVerifier(
+            self.journal,
+            self.transport,
+            Mock(),
+            poll_interval_seconds=0,
+            sleeper=Mock(),
+            monotonic=lambda: 0,
+        )
+
+        def start_meanwhile(node_id):
+            if node_id == "node-b" and observe("node-a").deployment_id is None:
+                self.transport.seed_deployment(
+                    "node-a", deployment_id="tp", alias="tp-alias"
+                )
+            return observe(node_id)
+
+        with patch.object(self.transport, "observe", start_meanwhile):
+            self.assertTrue(
+                verifier.wait_idle_or_running("operation", self.cluster, "node-a")
+            )
+
+        failed = replace(
+            observed,
+            unit_state=UnitState.FAILED,
+            facts={"evidence": {"tp": {"launcher_failed": True}}},
+        )
+        with (
+            patch.object(self.transport, "observe", return_value=failed),
+            self.assertRaises(VerificationFailed) as raised,
+        ):
+            verifier.wait_idle_or_running("operation", self.cluster, "node-a")
+        self.assertEqual("cluster_launcher_failed", raised.exception.code)
+
     def test_no_restore_beside_a_deployment_that_may_still_run(self) -> None:
         for lost_observations, fail_stop in ((float("inf"), False), (5, True)):
             with self.subTest(lost_observations=lost_observations):
@@ -893,7 +955,8 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
                     "could not stop single on node-a", operation.error_message
                 )
                 self.assertIn(
-                    "tp was not started again, because node-a may still run a model.",
+                    "tp was not started again, because node-a may still run it "
+                    "or another model.",
                     operation.error_message,
                 )
                 self.assertEqual([], self.transport.node("node-a").started_beside)
@@ -967,7 +1030,8 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
 
         self.assertEqual("rollback_incomplete", operation.error_code)
         self.assertIn(
-            "tp was not started again, because node-a may still run a model.",
+            "tp was not started again, because node-a may still run it or another "
+            "model.",
             operation.error_message,
         )
         self.assertEqual("single", self.transport.observe("node-a").deployment_id)
