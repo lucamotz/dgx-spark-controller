@@ -133,6 +133,7 @@ class CheckUrlTests(unittest.TestCase):
             "https://huggingface.co:8443/x",
             "https://huggingface.co./x",
             "https://[::1]/x",
+            "https://[huggingface.co/x",
             "https://huggingface.co/x y",
             "https://huggingface.co/\nx",
             "https://huggingface.co\\@evil.example/",

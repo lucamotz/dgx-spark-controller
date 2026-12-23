@@ -113,7 +113,10 @@ def check_url(
         raise _host_not_allowed(
             "Catalog URL contains whitespace, control characters or backslashes."
         )
-    parts = urllib.parse.urlsplit(url)
+    try:
+        parts = urllib.parse.urlsplit(url)
+    except ValueError:  # For example an unclosed bracket in the host.
+        raise _host_not_allowed("Catalog URL is malformed.") from None
     if parts.scheme != "https":
         raise _host_not_allowed("Catalog URLs must use https.")
     if "@" in parts.netloc or ":" in parts.netloc:

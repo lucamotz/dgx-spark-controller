@@ -116,7 +116,10 @@ def _reference(org: str, name: str, revision: str | None) -> HFReference:
 
 def _url_segments(value: str) -> list[str]:
     """The percent-decoded path segments of a link on a Hugging Face host."""
-    parts = urllib.parse.urlsplit(value)
+    try:
+        parts = urllib.parse.urlsplit(value)
+    except ValueError:  # For example an unclosed bracket in the host.
+        raise _invalid_link("The link is not a valid URL.") from None
     if parts.scheme.lower() not in ("http", "https"):
         raise _invalid_link("Only https links to huggingface.co models are accepted.")
     if "@" in parts.netloc:
