@@ -496,9 +496,4 @@ def settings_from_mapping(
         # start.sh leaves an option out when its value is "none".
         unset = key in NAME_SETTINGS and item in ("", "none")
         current[key] = None if unset else item
-    try:
-        return RecipeSettings(**current)
-    except TypeError as error:
-        raise RecipeError(
-            "invalid_setting", "A recipe setting has the wrong type."
-        ) from error
+    return RecipeSettings(**current)
