@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Stable, side-effect-free domain contracts for the controller.
+"""Side-effect-free records of the reviewed inputs: nodes, profiles, local images.
 
-The controller deliberately models desired configuration separately from
-observed state. These frozen dataclasses describe reviewed inputs (nodes and
-model profiles); durable operation and deployment records and their states
-live in :mod:`controller.operations`. No class in this module opens a socket,
-executes a command, or expands a shell string.
+This is desired configuration only; operation and deployment records and their
+observed states live in :mod:`controller.operations`.
 """
 
 from __future__ import annotations
@@ -15,7 +12,7 @@ from __future__ import annotations
 import re
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from enum import Enum
+from enum import StrEnum
 
 # Node, profile and artifact identifiers in configuration and API payloads.
 ID_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,127}\Z")
@@ -30,55 +27,47 @@ ENGRAM_DISK_OFFLOAD = "engram-disk-offload"
 LOCAL_IMAGE_FEATURES = frozenset({ENGRAM_DISK_OFFLOAD})
 
 
-class _StrEnum(str, Enum):
-    """Enum whose JSON representation is its stable wire value."""
-
-    def __str__(self) -> str:
-        return self.value
-
-
-class Backend(_StrEnum):
+class Backend(StrEnum):
     LLAMA_CPP = "llama.cpp"
     VLLM = "vllm"
 
 
-class DeploymentMode(_StrEnum):
+class DeploymentMode(StrEnum):
     INDEPENDENT = "independent"
     SHARED_VLLM = "shared-vllm"
     SHARED_LLAMA_RPC = "shared-llama-rpc"
 
 
-class ProfileOrigin(_StrEnum):
+class ProfileOrigin(StrEnum):
     """Who authored a profile: an operator review or the recipe builder."""
 
     REVIEWED = "reviewed"
     GENERATED = "generated"
 
 
-class LaunchMode(_StrEnum):
+class LaunchMode(StrEnum):
     """How a shared vLLM recipe starts its ranks.
 
-    ``head-script`` runs one reviewed launcher on the control node that owns every
-    rank. ``per-node`` (used by generated recipes) has the controller start the
-    same pinned script on each node over its own SSH session, workers first, so
-    nodes never need SSH access to one another.
+    ``head-script``: one reviewed launcher on the control node starts every rank.
+    ``per-node``: the controller starts the same pinned script on each node,
+    workers first, so nodes never need SSH access to one another.
     """
 
     HEAD_SCRIPT = "head-script"
     PER_NODE = "per-node"
 
 
-class ArtifactFormat(_StrEnum):
+class ArtifactFormat(StrEnum):
     GGUF = "gguf"
     SAFETENSORS = "safetensors"
     PACKAGED = "runtime-packaged"
 
 
-class RunnerKind(_StrEnum):
+class RunnerKind(StrEnum):
     ALLOWLISTED_SCRIPT = "allowlisted-script"
 
 
-class ErrorCode(_StrEnum):
+class ErrorCode(StrEnum):
     CONFIG_FILE_NOT_FOUND = "config-file-not-found"
     CONFIG_INVALID_JSON = "config-invalid-json"
     CONFIG_SCHEMA_UNSUPPORTED = "config-schema-unsupported"
@@ -152,10 +141,10 @@ class NodeConfig:
 class LocalImage:
     """An operator-pinned vLLM image that recipe prepare builds on the nodes.
 
-    ``context`` is relative to the controller home, ``dockerfile`` and the
-    ``files`` keys are relative to the context, and ``files`` pins every file
-    the build receives by SHA-256. ``features`` declares what the image
-    supports beyond its base release.
+    ``context`` is relative to the controller home; ``dockerfile`` and the
+    ``files`` keys are relative to the context. ``files`` pins every file the
+    build receives by SHA-256; ``features`` names what the image supports beyond
+    its base release.
     """
 
     image_id: str
@@ -233,6 +222,11 @@ class ScriptRunner:
     node_environment: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        self._check_start_script()
+        self._check_cluster_recipe()
+        self._check_node_environment()
+
+    def _check_start_script(self) -> None:
         if not self.script_id.strip() or not self.script_path.startswith("/"):
             raise ValueError("script_id and an absolute script_path are required")
         if self.interpreter != "bash":
@@ -248,6 +242,8 @@ class ScriptRunner:
             raise ValueError("expected script mode must be four octal digits")
         if self.expected_size_bytes is not None and self.expected_size_bytes <= 0:
             raise ValueError("expected_size_bytes must be positive when supplied")
+
+    def _check_cluster_recipe(self) -> None:
         for path in (
             self.stop_script_path,
             self.working_directory,
@@ -264,6 +260,8 @@ class ScriptRunner:
             not key or not value for key, value in self.required_environment.items()
         ):
             raise ValueError("required environment keys and values must be non-empty")
+
+    def _check_node_environment(self) -> None:
         for node_id, overlay in self.node_environment.items():
             if not node_id or any(
                 not key or not value for key, value in overlay.items()
@@ -306,12 +304,10 @@ class EndpointContract:
 
 @dataclass(frozen=True)
 class ProcessIdentity:
-    """Identity checks over executable path and individual ``/proc`` argv values.
+    """The executable path and argv elements that identify a model process.
 
-    ``required_command_fragments`` are not shell-quoted command text. A transport
-    compares each element with the target process's argv/cmdline representation
-    as one complete token; flags and values are therefore separate entries,
-    including the reasoning-budget message as one literal argv value.
+    Each of ``required_command_fragments`` is compared with one complete ``/proc``
+    argv element, not with shell-quoted text: a flag and its value are two entries.
     """
 
     executable_path: str
@@ -435,10 +431,9 @@ class SafetyContract:
 class AutoRecovery:
     """Opt-in recovery of a crashed deployment by the controller's watchdog.
 
-    After a confirmed crash the watchdog runs baseline recovery and a load of
-    the same profile revision, starting at most ``max_attempts`` recoveries
-    within ``window_s``. The second attempt waits ``backoff_s``, and each
-    further one twice as long as the one before.
+    The watchdog runs baseline recovery and loads the same profile revision, at
+    most ``max_attempts`` times within ``window_s``. The second attempt waits
+    ``backoff_s``, and each further one twice as long as the one before.
     """
 
     enabled: bool = False
@@ -458,13 +453,11 @@ class AutoRecovery:
 class CopyProbe:
     """An active check that the model can still copy text verbatim.
 
-    Every ``interval_s`` the watchdog asks the serving endpoint, at
-    temperature 0, to copy ``lines`` exactly. A reply that misses a line
-    fails; no reply, or one without content, is inconclusive.
-    ``consecutive_failures`` failures in a row trip a quality report. The
-    lines must be synthetic: the reply is judged and discarded, never stored.
-    The token limit stays at 8192, because a longer reply exceeds what the
-    transport reads back and could no longer be judged.
+    Every ``interval_s`` the watchdog asks the endpoint, at temperature 0, to
+    copy ``lines``. A reply that misses a line fails; no reply, or one without
+    content, is inconclusive. ``consecutive_failures`` in a row trip a quality
+    report. The lines must be synthetic; the reply is judged, never stored. The
+    token limit is 8192 because the transport cannot read back a longer reply.
     """
 
     enabled: bool = False
@@ -505,15 +498,14 @@ class CopyProbe:
 class QualityWatch:
     """Opt-in watch for silent output degradation of a speculative vLLM model.
 
-    Every ``window_s`` the watchdog reads the serving rank's draft acceptance,
-    accepted over drafted tokens since the last read. A window with fewer than
-    ``min_draft_tokens`` drafted tokens is not counted, so idle or prefill-only
-    windows neither trip nor clear the watch. ``consecutive_windows`` counted
-    windows in a row below ``min_acceptance_percent`` trip a quality report.
-    With ``recover`` that report schedules an automatic recovery within the
-    profile's ``auto_recover`` budget, ``hold_s`` after the trip at the
-    earliest, so the degraded server can be inspected live first. An enabled
-    ``copy_probe`` trips the same report.
+    Every ``window_s`` the watchdog reads the draft acceptance (accepted over
+    drafted tokens) since the last read. A window with fewer than
+    ``min_draft_tokens`` is not counted, so idle or prefill-only windows neither
+    trip nor clear the watch. ``consecutive_windows`` counted windows in a row
+    below ``min_acceptance_percent``, or the ``copy_probe``, trip a quality
+    report. With ``recover`` it schedules an automatic recovery within the
+    ``auto_recover`` budget, at the earliest ``hold_s`` after the trip, so the
+    degraded server can be inspected live first.
     """
 
     enabled: bool = False
@@ -574,6 +566,23 @@ class ModelProfile:
     def __post_init__(self) -> None:
         if self.schema_version != 1:
             raise ValueError("unsupported profile schema version")
+        self._check_watchdog_policies()
+        if not self.profile_id.strip() or not self.display_name.strip():
+            raise ValueError("profile_id and display_name are required")
+        if self.revision <= 0 or self.node_count <= 0:
+            raise ValueError("revision and node_count must be positive")
+        if self.backend is Backend.LLAMA_CPP:
+            self._check_llama_cpp_placement()
+        elif self.backend is Backend.VLLM:
+            self._check_vllm_recipe()
+        if (
+            self.origin is ProfileOrigin.GENERATED
+            and self.runner.launch_mode is not LaunchMode.PER_NODE
+        ):
+            raise ValueError("generated profiles must use the per-node launch contract")
+        self._check_contracts_agree()
+
+    def _check_watchdog_policies(self) -> None:
         if (
             self.auto_recover.enabled
             and self.deployment_mode is not DeploymentMode.SHARED_VLLM
@@ -591,62 +600,57 @@ class ModelProfile:
                 "quality watch recovery counts against the auto_recover budget, "
                 "so it needs auto_recover enabled"
             )
-        if not self.profile_id.strip() or not self.display_name.strip():
-            raise ValueError("profile_id and display_name are required")
-        if self.revision <= 0 or self.node_count <= 0:
-            raise ValueError("revision and node_count must be positive")
-        if self.backend is Backend.LLAMA_CPP:
-            if (
-                self.deployment_mode is not DeploymentMode.INDEPENDENT
-                or self.node_count != 1
-            ):
-                raise ValueError(
-                    "llama.cpp script profiles must be single-node "
-                    "independent deployments"
-                )
-        elif self.backend is Backend.VLLM:
-            minimum_nodes = 1 if self.runner.launch_mode is LaunchMode.PER_NODE else 2
-            if (
-                self.deployment_mode is not DeploymentMode.SHARED_VLLM
-                or self.node_count < minimum_nodes
-            ):
-                raise ValueError(
-                    "vLLM profiles must be shared deployments, and head-script "
-                    "recipes need at least two nodes"
-                )
-            if not all(
-                (
-                    self.runner.stop_script_path,
-                    self.runner.expected_stop_sha256,
-                    self.runner.working_directory,
-                    self.runner.environment_path,
-                    self.runner.required_environment,
-                    self.runner.control_node_id,
-                    self.runner.project_name,
-                    self.runner.container_name,
-                    self.runner.expected_recipe_commit,
-                    self.runner.image_digest,
-                )
-            ):
-                raise ValueError(
-                    "shared vLLM profiles require a complete pinned cluster recipe"
-                )
-            if self.runner.control_node_id not in self.node_selector.allowed_node_ids:
-                raise ValueError(
-                    "shared vLLM control_node_id must be explicitly allowlisted"
-                )
-            if self.runner.launch_mode is LaunchMode.PER_NODE and set(
-                self.runner.node_environment
-            ) != set(self.node_selector.allowed_node_ids):
-                raise ValueError(
-                    "per-node launch needs exactly one environment overlay per "
-                    "allowlisted node"
-                )
+
+    def _check_llama_cpp_placement(self) -> None:
         if (
-            self.origin is ProfileOrigin.GENERATED
-            and self.runner.launch_mode is not LaunchMode.PER_NODE
+            self.deployment_mode is not DeploymentMode.INDEPENDENT
+            or self.node_count != 1
         ):
-            raise ValueError("generated profiles must use the per-node launch contract")
+            raise ValueError(
+                "llama.cpp script profiles must be single-node independent deployments"
+            )
+
+    def _check_vllm_recipe(self) -> None:
+        runner = self.runner
+        per_node = runner.launch_mode is LaunchMode.PER_NODE
+        minimum_nodes = 1 if per_node else 2
+        if (
+            self.deployment_mode is not DeploymentMode.SHARED_VLLM
+            or self.node_count < minimum_nodes
+        ):
+            raise ValueError(
+                "vLLM profiles must be shared deployments, and head-script "
+                "recipes need at least two nodes"
+            )
+        if not all(
+            (
+                runner.stop_script_path,
+                runner.expected_stop_sha256,
+                runner.working_directory,
+                runner.environment_path,
+                runner.required_environment,
+                runner.control_node_id,
+                runner.project_name,
+                runner.container_name,
+                runner.expected_recipe_commit,
+                runner.image_digest,
+            )
+        ):
+            raise ValueError(
+                "shared vLLM profiles require a complete pinned cluster recipe"
+            )
+        allowed_node_ids = self.node_selector.allowed_node_ids
+        if runner.control_node_id not in allowed_node_ids:
+            raise ValueError(
+                "shared vLLM control_node_id must be explicitly allowlisted"
+            )
+        if per_node and set(runner.node_environment) != allowed_node_ids:
+            raise ValueError(
+                "per-node launch needs exactly one environment overlay per "
+                "allowlisted node"
+            )
+
+    def _check_contracts_agree(self) -> None:
         if self.readiness.expected_alias != self.api_alias:
             raise ValueError("readiness alias must equal api_alias")
         if self.endpoint != self.readiness.endpoint:
@@ -662,8 +666,7 @@ class ModelProfile:
 def profile_matches_node(profile: ModelProfile, node: NodeConfig) -> bool:
     """Whether a profile's node selector and endpoint port admit ``node``.
 
-    An empty ``allowed_node_ids`` admits every node; labels and capabilities
-    must all be present, and the profile port must lie in the node's range.
+    An empty ``allowed_node_ids`` admits every node.
     """
     selector = profile.node_selector
     return (

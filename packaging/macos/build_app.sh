@@ -19,16 +19,22 @@ usage() {
   sed -n '2,9p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
+die() {
+  # die MESSAGE [STATUS]; status 2 marks a usage error.
+  echo "error: $1" >&2
+  exit "${2:-1}"
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
     -o | --output)
-      [[ $# -ge 2 ]] || { echo "error: $1 needs a directory" >&2; exit 2; }
+      [[ $# -ge 2 ]] || die "$1 needs a directory" 2
       out_dir="$2"
       shift 2
       ;;
     --home)
-      [[ $# -ge 2 ]] || { echo "error: $1 needs a directory" >&2; exit 2; }
-      [[ -d "$2" ]] || { echo "error: $2 is not a directory" >&2; exit 2; }
+      [[ $# -ge 2 ]] || die "$1 needs a directory" 2
+      [[ -d "$2" ]] || die "$2 is not a directory" 2
       controller_home="$(cd "$2" && pwd)"
       shift 2
       ;;
@@ -44,23 +50,16 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$(uname -s)" != "Darwin" ]]; then
-  echo "error: the app bundle can only be built on macOS" >&2
-  exit 1
-fi
+[[ "$(uname -s)" == "Darwin" ]] || die "the app bundle can only be built on macOS"
 for tool in sips iconutil plutil; do
-  command -v "$tool" >/dev/null 2>&1 || { echo "error: $tool not found" >&2; exit 1; }
+  command -v "$tool" >/dev/null 2>&1 || die "$tool not found"
 done
-if [[ "$repo$controller_home" == *$'\n'* ]]; then
-  echo "error: the repository and home paths must not contain a newline" >&2
-  exit 1
-fi
+[[ "$repo$controller_home" != *$'\n'* ]] ||
+  die "the repository and home paths must not contain a newline"
 
 version="$(sed -n 's/^version = "\([^"]*\)"$/\1/p' "$repo/pyproject.toml" | head -n 1)"
-if [[ ! "$version" =~ ^[0-9]+(\.[0-9]+)*([.+-][0-9A-Za-z.]+)?$ ]]; then
-  echo "error: could not read the project version from pyproject.toml" >&2
-  exit 1
-fi
+[[ "$version" =~ ^[0-9]+(\.[0-9]+)*([.+-][0-9A-Za-z.]+)?$ ]] ||
+  die "could not read the project version from pyproject.toml"
 
 mkdir -p "$out_dir"
 out_dir="$(cd "$out_dir" && pwd)"
