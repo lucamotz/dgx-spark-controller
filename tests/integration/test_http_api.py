@@ -11,6 +11,7 @@ import tempfile
 import threading
 import time
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -88,11 +89,11 @@ class HTTPTestCase(unittest.TestCase):
         headers: dict[str, str] | None = None,
     ) -> tuple[int, dict[str, str], bytes]:
         connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
-        self.addCleanup(connection.close)
-        connection.request(method, path, body=body, headers=headers or {})
-        response = connection.getresponse()
-        names = {name.lower(): value for name, value in response.getheaders()}
-        return response.status, names, response.read()
+        with closing(connection):
+            connection.request(method, path, body=body, headers=headers or {})
+            response = connection.getresponse()
+            names = {name.lower(): value for name, value in response.getheaders()}
+            return response.status, names, response.read()
 
     def assert_refused(
         self, expected: tuple[int, str], response: tuple[int, dict]
@@ -107,7 +108,8 @@ class HTTPTestCase(unittest.TestCase):
         path = f"/api/v1/operations/{body['operation']['id']}"
         deadline = time.monotonic() + 10
         while time.monotonic() < deadline:
-            _status, operation = self.request("GET", path)
+            status, operation = self.request("GET", path)
+            self.assertEqual(200, status, operation)
             if operation["state"] not in {"queued", "running"}:
                 return operation
             time.sleep(0.01)
