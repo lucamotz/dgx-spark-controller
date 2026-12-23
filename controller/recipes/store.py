@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import secrets
 import threading
 from pathlib import Path
@@ -15,6 +16,8 @@ from controller.paths import list_json_files, write_private_json
 from controller.recipes.spec import DRAFT_ID_RE, RecipeDraft, RecipeError
 from controller.resources import redact_secrets
 
+logger = logging.getLogger(__name__)
+
 
 class RecipeStore:
     """Atomic, private JSON files under the controller's data directory."""
@@ -22,6 +25,7 @@ class RecipeStore:
     def __init__(self, directory: Path) -> None:
         self.directory = Path(directory)
         self._mutex = threading.RLock()
+        self._logged: set[Path] = set()  # the Recipes page polls the list
 
     @staticmethod
     def new_draft_id() -> str:
@@ -43,7 +47,7 @@ class RecipeStore:
                 raw = json.loads(path.read_text(encoding="utf-8"))
             except FileNotFoundError:
                 raise _not_found() from None
-            except (OSError, json.JSONDecodeError) as error:
+            except (OSError, ValueError) as error:
                 raise RecipeError(
                     "invalid_recipe",
                     f"The stored recipe cannot be read: {type(error).__name__}.",
@@ -77,8 +81,10 @@ class RecipeStore:
             for path in sorted(self.directory.glob("r-*.json")):
                 try:
                     drafts.append(self.get(path.stem))
-                except RecipeError:
-                    continue
+                except RecipeError as error:
+                    if path not in self._logged:
+                        self._logged.add(path)
+                        logger.warning("recipe %s is left out: %s", path, error)
         return sorted(drafts, key=lambda draft: draft.updated_at, reverse=True)
 
     def save(self, draft: RecipeDraft) -> RecipeDraft:

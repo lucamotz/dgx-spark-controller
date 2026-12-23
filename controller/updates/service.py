@@ -84,6 +84,11 @@ class UpdateService:
         except SettingsError as error:
             self._settings = UpdateSettings()
             self._settings_error = {"code": error.code, "message": error.message}
+            logger.warning(
+                "update settings %s are ignored, so the schedule is off: %s",
+                store.path,
+                error,
+            )
 
     def settings(self) -> UpdateSettings:
         with self._mutex:
