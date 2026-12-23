@@ -48,7 +48,8 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
             recipe_poll_interval_seconds=0,
         )
         self.addCleanup(self.host.close)
-        server = create_server(self.host, port=0)
+        server = create_server(port=0)
+        server.host = self.host
         self.port = server.server_address[1]
         thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True

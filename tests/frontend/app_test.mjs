@@ -21,7 +21,9 @@ const bootstrap = () => ({
   models: [], profiles: [], deployments: [], operations, warnings: [], watchdog: { paused: false, deployments: [] }, health: { status: "ok" },
   setup: { setup_required: false, config_error: null },
 });
+let loading = true;
 const routes = {
+  "GET /api/health": () => ({ status: "ok", loading }),
   "GET /bootstrap": bootstrap, "GET /telemetry": { items: [] },
   "GET /recipes": { items: [] }, "GET /catalog/vllm-releases": { items: [] }, "GET /catalog/local-images": { items: [] },
 };
@@ -41,6 +43,20 @@ const shown = () => page.querySelector("#operation-detail .detail-id")?.textCont
 const pass = async (milliseconds) => { mock.timers.tick(milliseconds); await settle(); };
 const openPageNamed = (name) => page.querySelector(`button[data-page-link="${name}"]`).click();
 const polls = (id) => requests.filter(([route]) => route === `GET /operations/${id}`).length;
+
+test("while the controller loads, the page says that it contacts the nodes", async () => {
+  const notice = page.querySelector("#global-notice");
+  const nodes = page.querySelector("#node-grid");
+  await pass(60000);
+  assert.match(notice.textContent, /is contacting the nodes/);
+  assert.equal(notice.dataset.tone, "neutral");
+  assert.equal(page.querySelector("#api-status .connection-label").textContent, "Syncing");
+  assert.equal(nodes.textContent, "", "not that there are no nodes");
+  loading = false;
+  await pass(1000);
+  assert.ok(notice.hidden);
+  assert.match(nodes.textContent, /spark-a/);
+});
 
 test("the operation the user selects stays selected while another one runs", async () => {
   openPageNamed("operations");

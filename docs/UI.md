@@ -177,7 +177,9 @@ service [redacts](SECURITY.md#data-and-logs).
 ## Read routes the UI uses
 
 - `GET /api/health`: rendered as available when `status` is `ok`; also
-  carries `mode` and `setup_required`.
+  carries `mode` and `setup_required`. While `loading` is true, the page says
+  that the controller is contacting the nodes, and asks again every second
+  before its first snapshot.
 - `GET /api/v1/bootstrap`: the one snapshot request. If it fails, the UI
   shows **Controller offline** and the error as a notice, and keeps the last
   snapshot on screen.

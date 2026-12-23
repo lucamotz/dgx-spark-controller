@@ -214,6 +214,14 @@ function applySnapshot(payload) {
   state.lastSync = new Date().toISOString();
 }
 
+// Asks in short steps, because a browser gives up on an answer that takes too long.
+async function controllerLoaded() {
+  while ((await apiFetch("/api/health")).loading) {
+    setNotice("The controller is contacting the nodes. This can take a minute or longer if a node is switched off or out of reach.", "neutral");
+    await new Promise((resolve) => window.setTimeout(resolve, 1000));
+  }
+}
+
 async function loadSnapshot({ quiet = false } = {}) {
   if (state.syncing) return;
   state.syncing = true;
@@ -222,6 +230,7 @@ async function loadSnapshot({ quiet = false } = {}) {
     elements.refreshButton.classList.add("is-spinning");
   }
   try {
+    if (!state.setup) await controllerLoaded();
     applySnapshot(await apiFetch("/bootstrap"));
   } catch (error) {
     setApiStatus("error", "Controller offline");
@@ -706,7 +715,6 @@ function boot() {
   mountUpdates(document.querySelector("#page-updates"), services);
   const initialPage = window.location.hash.slice(1);
   showPage(PAGES.includes(initialPage) ? initialPage : "dashboard");
-  renderAll();
   loadSnapshot();
   startPoller(refreshTelemetry, 10000);
   window.setInterval(updateTelemetry, 5000);

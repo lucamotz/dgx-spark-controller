@@ -134,12 +134,14 @@ These routes also answer `409 setup_required` while no node is configured.
 `GET /api/health` describes only the local process:
 
 ```json
-{"status": "ok", "version": "0.2.0", "schema_version": 1, "mode": "live", "setup_required": false}
+{"status": "ok", "version": "0.2.0", "schema_version": 1, "loading": false, "mode": "live", "setup_required": false}
 ```
 
-`mode` is `live` or `fake`. `setup_required` is true while no valid
-`nodes.json` is loaded. The route also answers while the configuration is being
-loaded; requests that need the nodes wait for that.
+`loading` is true while the service starts and contacts the nodes. `mode` and
+`setup_required` are missing until then, and every request under `/api/v1/`
+waits. `mode` is `live` or `fake`. `setup_required` is true while no valid
+`nodes.json` is loaded. The route also answers while the configuration is loaded
+again; requests that need the nodes wait for that.
 
 `GET /api/v1/bootstrap` returns `nodes`, `models`, `profiles`, `deployments`,
 `operations` (latest 50), `warnings`, `watchdog` (as `GET /api/v1/watchdog`),
