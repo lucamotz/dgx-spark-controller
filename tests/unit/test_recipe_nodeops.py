@@ -274,8 +274,9 @@ class RemovalScriptContractTests(unittest.TestCase):
         bin_dir = stub_bin(
             self.root,
             "systemctl",
+            '[ -z "${SYSTEMD_IS_DOWN:-}" ] || exit 1\n'
             'case "$*" in\n'
-            '  *is-active*) exit "${UNIT_ACTIVE:-3}" ;;\n'
+            '  *show*) echo "${UNIT_STATE:-inactive}" ;;\n'
             '  *list-units*) printf "%b" "${ACTIVE_PREPARES:-}" ;;\n'
             "esac\n",
         )
@@ -345,11 +346,17 @@ class RemovalScriptContractTests(unittest.TestCase):
         ops, _executor = self.ops(CONTAINERS=f"other\\ndgxc-{self.PROFILE}\\n")
         result = ops.remove_recipe_directory("spark-a", str(self.home), self.PROFILE)
         self.assertEqual(("refused", "container-exists"), (result.state, result.reason))
-        ops, _executor = self.ops(UNIT_ACTIVE="0")
-        result = ops.remove_recipe_directory(
-            "spark-a", str(self.home), self.PROFILE, prepare_id=self.PREPARE
-        )
-        self.assertEqual(("refused", "prepare-active"), (result.state, result.reason))
+        for environment, reason in (
+            ({"UNIT_STATE": "active"}, "prepare-active"),
+            ({"UNIT_STATE": "deactivating"}, "prepare-active"),
+            ({"SYSTEMD_IS_DOWN": "1"}, "systemd-unavailable"),
+        ):
+            with self.subTest(environment):
+                ops, _executor = self.ops(**environment)
+                result = ops.remove_recipe_directory(
+                    "spark-a", str(self.home), self.PROFILE, prepare_id=self.PREPARE
+                )
+                self.assertEqual(("refused", reason), (result.state, result.reason))
         ops, _executor = self.ops()
         result = ops.remove_recipe_directory(
             "spark-a", str(self.root / "elsewhere"), self.PROFILE
@@ -367,7 +374,7 @@ class RemovalScriptContractTests(unittest.TestCase):
     ) -> tuple[str, str]:
         """Remove the recipe directory on a node that has one container."""
         stub_bin(self.root, "docker", DOCKER_WITH_CONTAINERS)
-        stub_bin(self.root, "systemctl", 'echo "$*" >> "$UNIT_LOG"; exit 3\n')
+        stub_bin(self.root, "systemctl", 'echo "$*" >> "$UNIT_LOG"; echo failed\n')
         self.log.unlink(missing_ok=True)
         self.units = self.root / "units.log"
         self.units.write_text("")
@@ -452,6 +459,7 @@ class RemovalScriptContractTests(unittest.TestCase):
         (self.models / "Other--Model-01234567").mkdir()
         for environment, reason in (
             ({"ACTIVE_PREPARES": "dgx-prepare-x.service loaded active\\n"}, "prepare"),
+            ({"SYSTEMD_IS_DOWN": "1"}, "systemd-unavailable"),
             ({"RUNNING": "dgxc-prepare-0123456789 python3\\n"}, "prepare"),
             ({"RUNNING": f'dgxc-g-x "vllm serve /models/{name}"\\n'}, "in-use"),
         ):
