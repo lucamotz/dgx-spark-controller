@@ -443,6 +443,29 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
             self.assertTrue(self.host.status()["reload_pending"])
         self.assertEqual({"in-use"}, outcomes)
 
+    def test_weights_stay_for_a_loaded_profile_whose_file_is_gone(self) -> None:
+        self.onboard(self.host.setup)
+        draft_id, document = self._prepared_recipe()
+        reviewed = self.paths.profiles_dir / "reviewed.json"
+        reviewed.write_text(document)
+        self.host.request_reload()
+        app = self.host.app
+        operation = app.submit_load(
+            {"profile_id": "reviewed", "node_ids": QWEN_DRAFT["node_ids"]},
+            idempotency_key="load-reviewed",
+        )
+        self._wait(lambda: not app.has_active_lifecycle_operation())
+        self.assertEqual("succeeded", app.get_operation(operation["id"])["state"])
+        reviewed.unlink()
+        outcomes = self._delete_recipe(draft_id, remove_artifacts=True)
+        self.assertEqual({"in-use"}, outcomes)
+
+    def test_weights_stay_while_the_config_folder_is_missing(self) -> None:
+        self.onboard(self.host.setup)
+        draft_id, _document = self._prepared_recipe()
+        self.paths.config_dir.rename(self.paths.config_dir.with_name("elsewhere"))
+        self._assert_removal_refused(draft_id, "config/profiles")
+
     def test_a_retired_reviewed_profile_keeps_no_weights(self) -> None:
         self.onboard(self.host.setup)
         draft_id, document = self._prepared_recipe()

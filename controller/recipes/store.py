@@ -52,7 +52,8 @@ class RecipeStore:
     def scan(self) -> tuple[list[RecipeDraft], list[Path]]:
         """Every readable draft, and what cannot be read.
 
-        That is a draft file, or the directory itself if it cannot be listed.
+        That is a draft file, or the directory itself if it is missing or cannot be
+        listed.
         """
         with self._mutex:
             try:

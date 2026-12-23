@@ -33,7 +33,12 @@ from controller.operations import (
     OperationState,
 )
 from controller.persistence import OperationJournal
-from controller.recipes.artifacts import artifact_candidates, artifact_references
+from controller.recipes.artifacts import (
+    ArtifactReference,
+    artifact_candidates,
+    artifact_references,
+    deployment_reference,
+)
 from controller.recipes.generated import (
     GeneratedProfile,
     GeneratedProfileStore,
@@ -67,11 +72,20 @@ _ARTIFACT_LABELS = {
     "image": "runtime image",
     "cache-volume": "cache volume",
 }
+_REPAIR = (
+    "Repair or remove each file, restore each folder and unload each deployment that "
+    "is named here"
+)
 _ARTIFACT_OUTCOMES = {
     "removed": "removed",
     "absent": "already absent",
-    "in-use": "kept: another recipe or profile on this node uses it",
+    "in-use": "kept: another recipe, profile or deployment on this node uses it",
 }
+
+
+def _short_name(path: Path) -> str:
+    """The end of a path, enough to tell the config from the data directory."""
+    return str(Path(*path.parts[-4 if path.suffix else -3 :]))
 
 
 def delete_options(body: Mapping[str, Any]) -> bool:
@@ -104,6 +118,16 @@ class _DeleteRun:
         node_ids.update(*(item.node_ids for item in self.profiles.values()))
         node_ids.update(*(item.node_ids for item in self.leftovers))
         return sorted(node_ids & self.nodes.keys())
+
+
+@dataclass(frozen=True)
+class _PossibleUsers:
+    """Everything that may need weights or an image at this moment."""
+
+    profiles: list[ModelProfile]
+    drafts: list[RecipeDraft]
+    deployments: list[ArtifactReference]
+    unreadable: str  # names what may need them too, but cannot be read
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -286,20 +310,20 @@ class DeleteRunner:
             )
 
     def require_readable_files(self) -> None:
-        """Refuse to remove weights that an unreadable recipe or profile may need."""
-        _profiles, _drafts, unreadable = self._saved_files()
+        """Refuse to remove weights that something unreadable may need."""
+        unreadable = self._possible_users().unreadable
         if unreadable:
             raise RecipeError(
                 "invalid_recipe",
                 f"{unreadable} cannot be read and may need the same weights or image.",
-                "Repair or remove every unreadable file in the controller's profiles "
-                "and recipes folders, or delete this recipe without its weights.",
+                f"{_REPAIR}, or delete this recipe without its weights.",
             )
 
-    def _saved_files(self) -> tuple[list[ModelProfile], list[RecipeDraft], str]:
-        """Every saved profile and recipe, and the names of what cannot be read.
+    def _possible_users(self) -> _PossibleUsers:
+        """Read all recipes, profiles and loaded deployments.
 
-        They come from disk, because the host may not have loaded the latest files.
+        The files come from disk, because the host may not have loaded the latest
+        ones. A deployment counts by itself: its profile file may be edited or gone.
         """
         drafts, unreadable = self.store.scan()
         profiles: list[ModelProfile] = []
@@ -307,8 +331,15 @@ class DeleteRunner:
             found, failed = read_profiles(directory)
             profiles += found.values()
             unreadable += failed
-        names = ["/".join(path.parts[-2:]) for path in unreadable]
-        return profiles, drafts, ", ".join(names)
+        names = [_short_name(path) for path in unreadable]
+        deployments: list[ArtifactReference] = []
+        for deployment in self.journal.list_deployments(include_stopped=False):
+            reference = deployment_reference(deployment)
+            if reference is None:
+                names.append(f"the record of deployment {deployment.id}")
+            else:
+                deployments.append(reference)
+        return _PossibleUsers(profiles, drafts, deployments, ", ".join(names))
 
     def _in_use(self, profile_ids: Collection[str]) -> str | None:
         """Why one of ``profile_ids`` cannot be deleted now, if it cannot."""
@@ -520,21 +551,21 @@ class DeleteRunner:
         ops = run.ops
         deleted_profiles = [run.profiles[profile_id] for profile_id in deleted]
         candidates = artifact_candidates(run.nodes, run.draft, deleted_profiles)
-        profiles, drafts, unreadable = self._saved_files()
-        references = artifact_references(
+        users = self._possible_users()
+        references = users.deployments + artifact_references(
             # Deleting profiles made the host reload; if that failed, it has no nodes.
             self.nodes() or run.nodes,
-            profiles,
-            [item for item in drafts if item.draft_id != run.draft.draft_id],
+            users.profiles,
+            [item for item in users.drafts if item.draft_id != run.draft.draft_id],
         )
-        if unreadable:
+        if users.unreadable:
             note(
                 self.journal,
                 run.operation_id,
                 "artifact_refused",
                 "Weights, images and the cache volume are kept, because "
-                f"{unreadable} cannot be read and may need them. Repair or remove "
-                "every unreadable file before the next delete.",
+                f"{users.unreadable} cannot be read and may need them. {_REPAIR} "
+                "before the next delete.",
             )
         report: list[dict[str, str]] = []
 
@@ -543,7 +574,7 @@ class DeleteRunner:
         ) -> None:
             if needed:
                 result = RemovalResult("in-use")
-            elif unreadable:
+            elif users.unreadable:
                 result = RemovalResult("refused", "usage-unknown")
             else:
                 result = removal()
@@ -584,7 +615,7 @@ class DeleteRunner:
             still_used = any(
                 profile.origin is ProfileOrigin.GENERATED
                 and node_id in profile.node_selector.allowed_node_ids
-                for profile in profiles
+                for profile in users.profiles
             )
             if lost_profile and not still_used:
                 remove(

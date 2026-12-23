@@ -209,11 +209,13 @@ profile file:
   deployment of the profile is not stopped or a lifecycle operation for it is
   queued or running, and it holds the node leases while it removes files.
 - **Shared artifacts stay.** Weights and the image are removed only on
-  request, and only when no other profile (reviewed or generated) and no
-  other prepared or preparing recipe on that node references the same model
-  directory or image reference. If the file of a recipe or profile cannot be
-  read, or a folder with these files cannot be listed, nothing shared is
-  removed.
+  request, and only when no other profile (reviewed or generated), no other
+  prepared or preparing recipe and no deployment that is not stopped references
+  the same model directory or image reference on that node. A deployment counts
+  with what it was started with, not with what its profile file says now. Nothing
+  shared is removed if the file of a recipe or profile cannot be read, if a folder
+  with these files is missing or cannot be listed, or if the record of a
+  deployment does not name its weights and image.
 - **Images by digest only.** Image removal runs `docker image rm` without
   `--force`, only on the exact pinned `vllm/vllm-openai@sha256:<64 hex>`
   reference (local images are never removed), and only when no container, running or stopped, was created

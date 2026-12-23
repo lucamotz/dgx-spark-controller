@@ -5,14 +5,16 @@
 
 from __future__ import annotations
 
+import json
 import os
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from harness import wait_until
-from recipe_fakes import RecipeServiceTestCase, recipe_error
+from recipe_fakes import BASE_IMAGE, RecipeServiceTestCase, recipe_error
 
 from controller.config import load_profile
 from controller.domain import ModelProfile, NodeConfig
@@ -23,6 +25,7 @@ from controller.operations import (
     OperationState,
     utc_now,
 )
+from controller.projection import project_deployment
 from controller.recipes.generated import read_profiles
 from controller.recipes.nodeops import FakeRecipeNodeOps
 
@@ -175,12 +178,53 @@ class RecipeDeleteTests(RecipeServiceTestCase):
             self.service.submit_delete(
                 draft_id, {"remove_artifacts": True}, idempotency_key="delete"
             )
+        temporary, root = self.root.parts[-2:]
         self.assertEqual(
-            "recipes/r-0123456789ab.json, profiles/g-other-00aa11.json, "
-            "profiles/reviewed.json cannot be read and may need the same weights or "
-            "image.",
+            f"{temporary}/{root}/recipes/r-0123456789ab.json, "
+            f"{temporary}/{root}/profiles/g-other-00aa11.json, "
+            f"{root}/config/profiles/reviewed.json "
+            "cannot be read and may need the same weights or image.",
             refused.exception.message,
         )
+
+    def _assert_removal_refused(self, draft_id: str, unreadable: str) -> None:
+        with recipe_error(self, "invalid_recipe") as refused:
+            self.service.submit_delete(
+                draft_id, {"remove_artifacts": True}, idempotency_key="delete"
+            )
+        self.assertIn(unreadable, refused.exception.message)
+
+    def test_removing_weights_is_refused_while_a_folder_is_missing(self) -> None:
+        draft_id, _profile_id = self._prepared()
+        elsewhere = self.root / "elsewhere"
+        for folder in (self.profiles_dir, self.reviewed_dir):
+            name = f"{folder.parent.name}/{folder.name}"
+            folder.rename(elsewhere)
+            with self.subTest(name):
+                self._assert_removal_refused(draft_id, name)
+            with self.subTest(name, link="to a missing volume"):
+                folder.symlink_to(self.root / "volume")
+                self._assert_removal_refused(draft_id, name)
+                folder.unlink()
+            elsewhere.rename(folder)
+
+    def test_a_folder_that_goes_missing_during_a_delete_keeps_every_artifact(
+        self,
+    ) -> None:
+        elsewhere = self.root / "elsewhere"
+        for folder in (self.root / "recipes", self.profiles_dir, self.reviewed_dir):
+            with self.subTest(folder.relative_to(self.root)):
+                draft_id, _profile_id = self._prepared()
+                self.service = self._service(
+                    on_profiles_removed=lambda _ids, folder=folder: folder.rename(
+                        elsewhere
+                    )
+                )
+                deleted = self._delete(
+                    draft_id, OperationState.SUCCEEDED, remove_artifacts=True
+                )
+                elsewhere.rename(folder)
+                self._assert_artifacts_kept(deleted, "refused")
 
     @unittest.skipIf(os.geteuid() == 0, "root can read every folder")
     def test_removing_weights_is_refused_while_a_folder_is_closed(self) -> None:
@@ -196,16 +240,16 @@ class RecipeDeleteTests(RecipeServiceTestCase):
             with self.subTest(unreadable):
                 folder.chmod(mode)
                 self.addCleanup(folder.chmod, 0o700)
-                with recipe_error(self, "invalid_recipe") as refused:
-                    self.service.submit_delete(
-                        draft_id, {"remove_artifacts": True}, idempotency_key="delete"
-                    )
-                self.assertIn(unreadable, refused.exception.message)
+                self._assert_removal_refused(draft_id, unreadable)
                 folder.chmod(0o700)
 
     def test_files_that_are_no_recipe_or_profile_do_not_block_a_delete(self) -> None:
-        # The second one is what a write leaves until it renames the file.
-        for name in ("recipes/r-notes.json", "profiles/.g-other-00aa11-x1y2.json"):
+        for name in (
+            "recipes/r-notes.json",
+            "config/profiles/notes.md",
+            # A write creates this file and then renames it.
+            "profiles/.g-other-00aa11-x1y2.json",
+        ):
             with self.subTest(name):
                 draft_id, _profile_id = self._prepared()
                 (self.root / name).write_text("{")
@@ -220,6 +264,100 @@ class RecipeDeleteTests(RecipeServiceTestCase):
         self._prepared()
         with patch("controller.recipes.generated.load_profile", load_deleted):
             self.assertEqual(({}, []), read_profiles(self.profiles_dir))
+
+    def test_a_profile_is_unreadable_if_its_folder_goes_away_meanwhile(self) -> None:
+        def load_after_unmount(path: Path) -> ModelProfile:
+            path.parent.rename(self.root / "elsewhere")
+            return load_profile(path)
+
+        _draft_id, profile_id = self._prepared()
+        path = self.profiles_dir / f"{profile_id}.json"
+        with patch("controller.recipes.generated.load_profile", load_after_unmount):
+            self.assertEqual(({}, [path]), read_profiles(self.profiles_dir))
+
+    def test_a_profile_that_links_to_a_missing_file_is_unreadable(self) -> None:
+        draft_id, _profile_id = self._prepared()
+        link = self.reviewed_dir / "reviewed.json"
+        link.symlink_to(self.root / "volume" / "reviewed.json")
+        self._assert_removal_refused(draft_id, "config/profiles/reviewed.json")
+
+    def _reviewed(self, profile_id: str) -> ModelProfile:
+        """Save a generated profile as a reviewed one in ``reviewed.json``."""
+        document = json.loads((self.profiles_dir / f"{profile_id}.json").read_text())
+        document |= {"profile_id": "reviewed", "origin": "reviewed"}
+        path = self.reviewed_dir / "reviewed.json"
+        path.write_text(json.dumps(document))
+        return load_profile(path)
+
+    def _load_reviewed(self, profile_id: str, **changes: Any) -> DeploymentRecord:
+        """Record that a reviewed copy of ``profile_id`` is loaded on both nodes."""
+        spec = project_deployment(
+            self._reviewed(profile_id),
+            list(self.nodes.values()),
+            deployment_id="dep-reviewed",
+        )
+        deployment = DeploymentRecord(
+            id=spec.deployment_id,
+            profile_id=spec.profile_id,
+            expected_alias=spec.expected_alias,
+            node_ids=spec.node_ids,
+            desired_state="ready",
+            observed_state="ready",
+            spec=spec.to_dict(),
+            endpoint=None,
+            owning_operation_id=None,
+            created_at=utc_now(),
+            updated_at=utc_now(),
+        )
+        return self.journal.save_deployment(replace(deployment, **changes))
+
+    def test_a_loaded_deployment_needs_what_it_was_started_with(self) -> None:
+        path = self.reviewed_dir / "reviewed.json"
+
+        def edit() -> None:
+            text = path.read_text().replace("Qwen--Qwen3-8B", "Other--Model")
+            path.write_text(text.replace(BASE_IMAGE, f"{BASE_IMAGE[:-1]}0"))
+
+        for change_file in (path.unlink, edit):
+            for state in ("ready", "unknown"):
+                with self.subTest(change_file.__name__, state=state):
+                    draft_id, profile_id = self._prepared()
+                    self._load_reviewed(profile_id, observed_state=state)
+                    change_file()
+                    deleted = self._delete(
+                        draft_id, OperationState.SUCCEEDED, remove_artifacts=True
+                    )
+                    self._assert_artifacts_kept(deleted, "in-use")
+
+    def test_a_stopped_deployment_without_its_profile_keeps_nothing(self) -> None:
+        draft_id, profile_id = self._prepared()
+        self._load_reviewed(profile_id, observed_state="stopped")
+        (self.reviewed_dir / "reviewed.json").unlink()
+        self._delete(draft_id, OperationState.SUCCEEDED, remove_artifacts=True)
+        self.assertEqual(set(), self.ops.model_dirs)
+
+    def test_removing_weights_is_refused_for_a_deployment_without_paths(self) -> None:
+        draft_id, profile_id = self._prepared()
+        profile = self._load_reviewed(profile_id).spec["profile"]
+        for spec in (
+            {},
+            {"profile": {}},
+            {"profile": {**profile, "artifact": {"required_files": []}}},
+            {"profile": {**profile, "artifact": {"required_files": "/models/x"}}},
+            {"profile": {**profile, "runner": {}}},
+        ):
+            with self.subTest(spec=str(spec)[:60]):
+                self._load_reviewed(profile_id, spec=spec)
+                self._assert_removal_refused(draft_id, "deployment dep-reviewed")
+
+    def test_the_cache_volume_goes_with_the_last_generated_profile(self) -> None:
+        draft_id, profile_id = self._prepared()
+        self._reviewed(profile_id)
+        deleted = self._delete(
+            draft_id, OperationState.SUCCEEDED, remove_artifacts=True
+        )
+        self._assert_artifacts_kept(deleted, "in-use")
+        self.assertEqual(set(), self.ops.volumes)
 
     def test_queued_delete_checks_for_unreadable_files_when_it_starts(self) -> None:
         draft_id, profile_id = self._prepared()

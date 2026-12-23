@@ -54,7 +54,7 @@ class GeneratedProfile:
 def read_profiles(directory: Path) -> tuple[dict[Path, ModelProfile], list[Path]]:
     """The valid profiles in ``directory`` by path, and what cannot be read.
 
-    That is a file, or ``directory`` itself if it cannot be listed.
+    That is a file, or ``directory`` itself if it is missing or cannot be listed.
     """
     try:
         paths = list_json_files(directory)
@@ -67,17 +67,17 @@ def read_profiles(directory: Path) -> tuple[dict[Path, ModelProfile], list[Path]
             profiles[path] = load_profile(path)
         except (ConfigError, ValueError, OSError):
             # The controller writes a hidden file first and then renames it.
-            if not path.name.startswith(".") and not _was_deleted(path):
+            if not path.name.startswith(".") and _is_listed(path):
                 unreadable.append(path)
     return profiles, unreadable
 
 
-def _was_deleted(path: Path) -> bool:
+def _is_listed(path: Path) -> bool:
+    """Whether ``path`` was not deleted; also true for a link to a missing file."""
     try:
-        path.lstat()
-    except OSError as error:
-        return isinstance(error, FileNotFoundError)
-    return False
+        return path in list_json_files(path.parent)
+    except OSError:
+        return True
 
 
 class GeneratedProfileStore:

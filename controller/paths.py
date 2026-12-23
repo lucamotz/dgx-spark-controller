@@ -93,15 +93,13 @@ class AppPaths:
 
 
 def list_json_files(directory: Path) -> list[Path]:
-    """The JSON files in ``directory``, sorted; none if it does not exist.
+    """The JSON files in ``directory``, sorted.
 
-    Raises ``OSError`` if it cannot be listed, which ``Path.glob`` would hide.
+    Raises ``OSError`` if it is missing or cannot be listed, which ``Path.glob``
+    would hide.
     """
-    try:
-        names = os.listdir(directory)
-    except FileNotFoundError:
-        return []
-    return [directory / name for name in sorted(names) if name.endswith(".json")]
+    names = sorted(os.listdir(directory))
+    return [directory / name for name in names if name.endswith(".json")]
 
 
 def write_private_file(path: Path, payload: str) -> None:
