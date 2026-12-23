@@ -146,6 +146,10 @@ class ProbeCommandTests(unittest.TestCase):
             ("ssh: Could not resolve hostname node", "host_unresolvable"),
             ("connect to host node port 22: Connection refused", "ssh_refused"),
             ("connect to host node port 22: No route to host", "unreachable"),
+            ("connect to host node port 22: Host is down", "unreachable"),
+            ("connect to host node port 22: Network is down", "unreachable"),
+            ("port 22: Can't assign requested address", "unreachable"),
+            ("Connection reset by node port 22", "ssh_failed"),
         ):
             with self.subTest(stderr=stderr):
                 self.assertEqual(code, classify_ssh_failure(255, stderr)[0])

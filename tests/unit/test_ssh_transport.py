@@ -13,6 +13,7 @@ from unittest.mock import patch
 
 from harness import install_stubs
 
+from controller.resources import safe_text
 from controller.transport.ssh import SSHExecutionError, SSHExecutor, SSHNode
 
 
@@ -72,6 +73,63 @@ class SSHTransportTests(unittest.TestCase):
             self.executor().run_script(
                 "spark-1", "false\n", timeout_seconds=5, check=True
             )
+
+    def test_a_failed_connection_names_the_node_and_the_reason(self) -> None:
+        closed = "The node closed the SSH connection."
+        silent = "The node did not answer on the network."
+        host = "192.0.2.10"
+        for line, reason in (
+            (
+                f"ssh: connect to host {host} port 22: Connection refused",
+                "SSH is not accepting connections on this host and port.",
+            ),
+            (f"ssh: connect to host {host} port 22: Network is down", silent),
+            (f"Connection reset by {host} port 22", closed),
+            (
+                f"operator@{host}: Permission denied (publickey).",
+                "The node rejected this SSH key. Authorise the key on the node first.",
+            ),
+            (
+                f"Host key for {host} has changed and you have requested strict "
+                "checking.\r\nHost key verification failed.",
+                "The node's SSH host key changed since it was trusted. Verify the "
+                "node before continuing.",
+            ),
+        ):
+            message = f"the SSH connection to node spark-1 failed: {reason}"
+            failed = CompletedProcess([], 255, "", line + "\r\n")
+            with (
+                self.subTest(line),
+                patch("controller.transport.ssh.subprocess.run", return_value=failed),
+            ):
+                result = self.executor().run_script("spark-1", "x", timeout_seconds=5)
+                self.assertEqual((255, message), (result.returncode, result.detail))
+                self.assertEqual(message, safe_text(message))
+                with self.assertRaises(SSHExecutionError) as caught:
+                    self.executor().run_script(
+                        "spark-1", "x", timeout_seconds=5, check=True
+                    )
+                self.assertEqual(message, str(caught.exception))
+
+    def test_a_failure_of_the_remote_script_keeps_its_own_text(self) -> None:
+        own = "ssh: connect to host 192.0.2.10 port 22: Connection refused"
+        for returncode, stdout, stderr in (
+            # ssh on the node to another one, also as the script's last command
+            (255, "", "ssh: connect to host 192.0.2.101 port 22: Connection refused"),
+            (255, "", "operator@node-2: Permission denied (publickey)."),
+            (255, "step 1 done", own),
+            (1, "", own),
+            (255, "", "cat: /x: Permission denied"),
+        ):
+            failed = CompletedProcess([], returncode, stdout, stderr)
+            with (
+                self.subTest(returncode=returncode, stderr=stderr),
+                patch("controller.transport.ssh.subprocess.run", return_value=failed),
+            ):
+                result = self.executor().run_script("spark-1", "x", timeout_seconds=5)
+                self.assertEqual(
+                    (returncode, stderr), (result.returncode, result.detail)
+                )
 
     def test_reverse_tunnel_binds_node_loopback_and_ends_with_stdin(self) -> None:
         executor = self.executor()

@@ -24,7 +24,7 @@ from controller.discovery.commands import Runner, run_captured
 from controller.discovery.network import DiscoveryError
 from controller.domain import DEFAULT_SSH_PORT
 from controller.transport.script_output import decode_b64, parse_fields
-from controller.transport.ssh import batch_options
+from controller.transport.ssh import SSH_FAILED, batch_options, ssh_failure_reason
 
 PROBE_TIMEOUT_SECONDS = 25.0
 LINK_CHECK_TIMEOUT_SECONDS = 30.0
@@ -173,44 +173,10 @@ def ssh_argv(target: SSHTarget, known_hosts_options: Sequence[str]) -> list[str]
 
 
 def classify_ssh_failure(returncode: int, stderr: str) -> tuple[str, str]:
-    """Map an OpenSSH failure to a stable code and an operator-facing message."""
-    lowered = stderr.lower()
-    if "remote host identification has changed" in lowered:
-        return (
-            "host_key_changed",
-            "The node's SSH host key changed since it was trusted. Verify the node "
-            "before continuing.",
-        )
-    if (
-        "host key verification failed" in lowered
-        or "no ed25519 host key is known" in lowered
-        or "host key is not known" in lowered
-    ):
-        return (
-            "host_key_untrusted",
-            "The node's SSH host key has not been confirmed yet.",
-        )
-    if "permission denied" in lowered:
-        return (
-            "auth_failed",
-            "The node rejected this SSH key. Authorise the key on the node first.",
-        )
-    if (
-        "could not resolve hostname" in lowered
-        or "name or service not known" in lowered
-    ):
-        return "host_unresolvable", "The host name could not be resolved."
-    if "connection refused" in lowered:
-        return "ssh_refused", "SSH is not accepting connections on this host and port."
-    if (
-        "timed out" in lowered
-        or "no route to host" in lowered
-        or "network is unreachable" in lowered
-    ):
-        return "unreachable", "The node did not answer on the network."
-    if "identity file" in lowered and "not accessible" in lowered:
-        return "ssh_key_not_found", "The selected SSH key file is not accessible."
-    if returncode == 255:
+    """Map a failed probe to a stable code and an operator-facing message."""
+    if reason := ssh_failure_reason(stderr):
+        return reason
+    if returncode == SSH_FAILED:
         return "ssh_failed", "SSH could not establish a session."
     return "probe_failed", "The read-only probe did not complete."
 
