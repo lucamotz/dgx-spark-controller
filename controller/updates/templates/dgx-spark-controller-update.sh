@@ -471,9 +471,15 @@ cmd_run_apply() {
 cmd_status() {
   require_root
   load_state
-  # A run whose unit is gone without a result was killed or crashed.
   if [ "$STATE" = running ]; then
-    case "$(unit_state "$UNIT.service")" in inactive | failed) STATE=interrupted ;; esac
+    case "$(unit_state "$UNIT.service")" in
+      inactive | failed)
+        # A run saves its result before its unit ends, so it may be there by now.
+        # Without one, the run was killed or crashed.
+        load_state
+        if [ "$STATE" = running ]; then STATE=interrupted; fi
+        ;;
+    esac
   fi
   printf 'HELPER_VERSION=%s\n' "$HELPER_VERSION"
   print_state
