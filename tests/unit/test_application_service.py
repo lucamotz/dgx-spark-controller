@@ -14,7 +14,7 @@ import unittest
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from harness import wait_until
 
@@ -92,14 +92,13 @@ class ControllerApplicationTests(unittest.TestCase):
 
     def test_service_stops_when_the_launcher_that_opted_in_is_gone(self) -> None:
         stopped = threading.Event()
-        server = Mock(shutdown=stopped.set)
         shutdown_started = threading.Event()
         parent = [4321]
         for opted_in in ("0", "1"):
             with patch.dict("os.environ", DGX_CONTROLLER_EXIT_WITH_PARENT=opted_in):
                 thread = start_parent_watchdog(
-                    server,
                     shutdown_started,
+                    stop=stopped.set,
                     getppid=lambda: parent[0],
                     interval_seconds=0.001,
                 )
@@ -107,8 +106,6 @@ class ControllerApplicationTests(unittest.TestCase):
         self.assertFalse(stopped.is_set())
         parent[0] = 1
         self.assertTrue(stopped.wait(1))
-        # A later SIGTERM must not start a second shutdown.
-        self.assertTrue(shutdown_started.is_set())
         thread.join(timeout=1)
         self.assertFalse(thread.is_alive())
 

@@ -12,23 +12,27 @@ import threading
 import webbrowser
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
 
 from controller.host import ServiceHost
 from controller.paths import resolve_app_paths
 from controller.server import create_server
 
 
+def _terminate() -> None:
+    os.kill(os.getpid(), signal.SIGTERM)
+
+
 def start_parent_watchdog(
-    server: Any,
     shutdown_started: threading.Event,
     *,
+    stop: Callable[[], object] = _terminate,
     getppid: Callable[[], int] = os.getppid,
     interval_seconds: float = 1.0,
 ) -> threading.Thread | None:
     """Stop the local service, never a remote model, when the launcher is gone.
 
-    The launcher opts in through ``DGX_CONTROLLER_EXIT_WITH_PARENT=1``.
+    The launcher opts in through ``DGX_CONTROLLER_EXIT_WITH_PARENT=1``. Like when it
+    closes, the service gets a SIGTERM, which ends one that still starts at once.
     """
     if os.environ.get("DGX_CONTROLLER_EXIT_WITH_PARENT") != "1":
         return None
@@ -38,14 +42,9 @@ def start_parent_watchdog(
 
     def watch() -> None:
         while not shutdown_started.wait(interval_seconds):
-            if getppid() == expected_parent:
-                continue
-            if not shutdown_started.is_set():
-                shutdown_started.set()
-                # A dedicated thread, so BaseServer.shutdown cannot deadlock
-                # the serve_forever thread.
-                server.shutdown()
-            return
+            if getppid() != expected_parent:
+                stop()
+                return
 
     thread = threading.Thread(
         target=watch, name="dgx-controller-parent-watchdog", daemon=True
@@ -111,6 +110,8 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
+    shutdown_started = threading.Event()
+    start_parent_watchdog(shutdown_started)
     paths = resolve_app_paths().ensure()
     # The port comes first: if it is in use, another controller may own the journal.
     # The service then asks every node, which takes long if some do not answer.
@@ -137,7 +138,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         server.shutdown()
         server.server_close()
         raise
-    shutdown_started = threading.Event()
 
     def request_shutdown(_signum: object, _frame: object) -> None:
         if shutdown_started.is_set():
@@ -151,7 +151,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         number: signal.signal(number, request_shutdown)
         for number in (signal.SIGINT, signal.SIGTERM)
     }
-    start_parent_watchdog(server, shutdown_started)
     server.host = host
     try:
         serving.join()
