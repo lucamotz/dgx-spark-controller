@@ -186,9 +186,7 @@ class SetupService:
 
     def start_scan(self, body: Mapping[str, Any]) -> dict[str, Any]:
         _require_keys(body, {"targets"})
-        local_networks = self.backend.local_networks()
-        targets = _scan_targets(body.get("targets"), local_networks)
-        exclude = [item.address for item in local_networks]
+        targets, exclude = self._scan_scope(body.get("targets"))
         job = ScanJob(
             job_id="scan-" + secrets.token_hex(6),
             targets=tuple(str(target) for target in targets),
@@ -215,6 +213,19 @@ class SetupService:
         )
         thread.start()
         return job.resource()
+
+    def _scan_scope(
+        self, requested: Any
+    ) -> tuple[list[ipaddress.IPv4Network], list[str]]:
+        """Return the scan targets and this computer's own addresses to skip."""
+        if requested is None:
+            local_networks = self.backend.local_networks()
+            targets = _require_targets(network.default_scan_targets(local_networks))
+        else:
+            # Validated first, so a refused request runs no local command.
+            targets = _require_targets(_parse_targets(requested))
+            local_networks = self.backend.local_networks()
+        return targets, [item.address for item in local_networks]
 
     def _run_scan(
         self,
@@ -459,20 +470,19 @@ class SetupService:
         write_private_json(target, document)
 
 
-def _scan_targets(
-    requested: Any, local_networks: Sequence[network.LocalNetwork]
-) -> list[ipaddress.IPv4Network]:
-    """Validate the requested CIDRs, or choose the private local networks."""
-    if requested is None:
-        targets = network.default_scan_targets(local_networks)
-    elif isinstance(requested, list) and all(
+def _parse_targets(requested: Any) -> list[ipaddress.IPv4Network]:
+    if not isinstance(requested, list) or not all(
         isinstance(item, str) for item in requested
     ):
-        targets = [network.validate_scan_target(item) for item in requested[:8]]
-    else:
         raise DiscoveryError(
             "invalid_scan_target", "targets must be a list of CIDR strings."
         )
+    return [network.validate_scan_target(item) for item in requested[:8]]
+
+
+def _require_targets(
+    targets: list[ipaddress.IPv4Network],
+) -> list[ipaddress.IPv4Network]:
     if not targets:
         raise DiscoveryError(
             "no_scan_target",

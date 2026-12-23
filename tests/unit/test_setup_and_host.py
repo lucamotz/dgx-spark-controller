@@ -91,11 +91,17 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
             on_nodes_saved=lambda: self.saved.append(True),
         )
 
-    def test_scan_rejects_public_and_oversized_targets(self) -> None:
-        with assert_discovery_error(self, "scan_target_not_private"):
-            self.setup.start_scan({"targets": ["8.8.8.0/24"]})
-        with assert_discovery_error(self, "scan_target_too_large"):
-            self.setup.start_scan({"targets": ["10.0.0.0/8"]})
+    def test_refused_scan_targets_run_no_local_command(self) -> None:
+        with patch.object(self.setup.backend, "local_networks") as local_networks:
+            for targets, code in (
+                (["8.8.8.0/24"], "scan_target_not_private"),
+                (["10.0.0.0/8"], "scan_target_too_large"),
+                ("10.0.0.0/24", "invalid_scan_target"),
+                ([], "no_scan_target"),
+            ):
+                with self.subTest(targets=targets), assert_discovery_error(self, code):
+                    self.setup.start_scan({"targets": targets})
+        local_networks.assert_not_called()
 
     def test_scan_finds_the_fake_sparks(self) -> None:
         scan_id = self.setup.start_scan({})["id"]
