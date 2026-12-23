@@ -70,6 +70,11 @@ if case "$(systemctl --user is-system-running 2>/dev/null)" in running|degraded)
 else
   printf '%s\n' CHECK_user_manager=failed
 fi
+if test -z "$(ss -ltnH 'sport = :8888' 2>/dev/null)"; then
+  printf '%s\n' CHECK_port_free=ok
+else
+  printf '%s\n' CHECK_port_free=failed
+fi
 printf 'RECIPE_COMMIT_B64=%s\n' "$(printf '%s' "${revision:-}" | base64 | tr -d '\n')"
 awk '/^SwapTotal:/ {total=$2} /^SwapFree:/ {print "SWAP_USED=" (total-$2) * 1024}' /proc/meminfo
 ### call 2: node=spark-1 timeout=15 check=True

@@ -1313,6 +1313,7 @@ esac"""
             "environment_source",
             "environment_overlay_directory",
             "user_manager",
+            "port_free",
             RECIPE_COMMIT_B64=_b64("abc123"),
             SWAP_USED="0",
         )
@@ -1359,6 +1360,49 @@ esac"""
             )
         )
         self.assertIn("observed stale123, expected abc123", error.message)
+
+    def test_cluster_preflight_finds_a_server_on_the_port_of_the_recipe(self) -> None:
+        serving_unit = _observation(managed=True)
+        foreign_unit = _observation(managed=False)
+        serving_recipe = _cluster_output(OWNER=_identity_recipe().deployment_id)
+        for name, rank, unit, container, expected in (
+            ("an idle node", HEAD, _idle_observation(), NO_CONTAINER, False),
+            ("a unit on another port", HEAD, serving_unit, NO_CONTAINER, False),
+            # The deployment that stops first holds the port.
+            ("the recipe itself", HEAD, _idle_observation(), serving_recipe, True),
+            # The conflict check names this one.
+            ("a foreign model", HEAD, foreign_unit, NO_CONTAINER, True),
+            ("a rank without an endpoint", WORKER, _idle_observation(), None, None),
+        ):
+            with self.subTest(name):
+                preflight = _preflight_output(CHECK_port_free="failed", SWAP_USED="0")
+                executor = StubExecutor(preflight, unit, container or NO_CONTAINER)
+                checks = _cluster_transport(executor, _identity_recipe()).preflight(
+                    rank.node_id, cluster_spec(), rank
+                )
+                ports = [check for check in checks if check.name == "port_free"]
+                self.assertEqual(
+                    [] if expected is None else [expected],
+                    [check.passed for check in ports],
+                )
+                self.assertEqual(expected is not None, "8888" in executor.scripts[0])
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_the_port_check_asks_for_listeners_only(self) -> None:
+        executor = StubExecutor("SWAP_USED=0", _idle_observation(), NO_CONTAINER)
+        _cluster_transport(executor).preflight("spark-1", cluster_spec(), HEAD)
+        for name, stub, expected in (
+            ("free", '[ "$*" = "-ltnH sport = :8888" ] || echo wrong', "ok"),
+            ("in use", "echo 'LISTEN 0 5 127.0.0.1:8888 0.0.0.0:*'", "failed"),
+            ("no ss on the node", "exit 127", "ok"),
+        ):
+            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
+                output = _run_with_stubs(
+                    Path(directory),
+                    {"ss": stub, "docker": "exit 1", "systemctl": "exit 1"},
+                    executor.scripts[0],
+                )
+                self.assertIn(f"CHECK_port_free={expected}\n", output)
 
     def test_cluster_observation_surfaces_failed_durable_launcher(self) -> None:
         observed = _observe_cluster(

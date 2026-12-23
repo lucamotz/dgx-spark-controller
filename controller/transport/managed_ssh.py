@@ -175,7 +175,13 @@ class ManagedSSHTransport:
                     ),
                 )
             return cluster_preflight(
-                self._executor, self.observe, node_id, spec, assignment, recipe
+                self._executor,
+                self.observe,
+                self._endpoint_root,
+                node_id,
+                spec,
+                assignment,
+                recipe,
             )
         self._node(node_id)
         return unit_preflight(self._executor, self.observe, node_id, spec)
