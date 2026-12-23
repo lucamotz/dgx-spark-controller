@@ -155,6 +155,13 @@ class RecipePrepareTests(RecipeServiceTestCase):
         self.assertEqual([], self.ops.removals)
         self.assertEqual("failed", self.service.get_draft(draft_id)["status"])
 
+    def test_malformed_memory_size_fails_as_an_incomplete_result(self) -> None:
+        self.ops.memory_total_bytes = "²"
+        _draft_id, operation_id = self._submit_prepare()
+        self.assertEqual(OperationState.FAILED, self._wait(operation_id))
+        self.assertEqual("prepare_incomplete", self._error_code(operation_id))
+        self.assertEqual([], self.generated)
+
     def test_restart_cancels_a_prepare_left_queued(self) -> None:
         draft = self._create()
         operation, _ = self.journal.create_or_get_operation(

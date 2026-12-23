@@ -342,12 +342,13 @@ class _Handler(BaseHTTPRequestHandler):
         raise RelayError(502, "too many redirects")
 
     def _stream(self, response: http.client.HTTPResponse, cached: Path | None) -> None:
-        length_header = response.getheader("Content-Length")
-        length = (
-            int(length_header) if length_header and length_header.isdigit() else None
-        )
-        if length is not None and length > MAX_FILE_BYTES:
+        declared = response.getheader("Content-Length") or ""
+        # More than 18 digits is over every limit, and int() refuses thousands.
+        if declared.isdecimal() and (
+            len(declared) > 18 or int(declared) > MAX_FILE_BYTES
+        ):
             raise RelayError(502, "file too large")
+        length = int(declared) if declared.isdecimal() else None
         copy = _CacheCopy(cached)
         complete = False
         try:

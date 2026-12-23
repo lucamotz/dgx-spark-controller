@@ -46,6 +46,7 @@ class TelemetryTests(unittest.TestCase):
             "",
             "MemTotal: 0\nMemAvailable: 0\n",
             "MemTotal: 1\nMemAvailable: 2\n",
+            "MemTotal: \u00b2\nMemAvailable: 2\n",
         ):
             with self.subTest(memory=memory):
                 sample = parse_telemetry("spark", memory + "GPU\n42\n")

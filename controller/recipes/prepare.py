@@ -712,7 +712,7 @@ def _node_facts(node_id: str, status: PrepareStatus, home: str) -> NodeFacts:
         or not SHA256_RE.fullmatch(manifest)
         or manifest_path not in MANIFEST_PATHS
         or not VERSION_RE.fullmatch(version)
-        or not memory.isdigit()
+        or not memory.isdecimal()
     ):
         raise RecipeError(
             "prepare_incomplete",

@@ -255,6 +255,10 @@ class GPUContainerSupportTests(unittest.TestCase):
                 self.assertEqual(support, identity.gpu_container_support)
                 self.assertEqual(int(support is None), len(gpu_warnings(identity)))
 
+    def test_a_memory_size_that_is_no_number_is_unknown(self) -> None:
+        identity = interpret_probe(TARGET, probe_output(MEM_TOTAL="\u00b2"))
+        self.assertIsNone(identity.memory_total_bytes)
+
     def test_no_docker_reports_only_the_docker_warning(self) -> None:
         identity = interpret_probe(
             TARGET, probe_output(DOCKER_VERSION="", DOCKER_RUNTIMES="")

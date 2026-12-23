@@ -12,6 +12,7 @@ import unittest
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import Mock
 
 from harness import BashExecutor
 from recipe_fakes import DIGEST, IMAGE_ID, stub_bin
@@ -23,6 +24,7 @@ from controller.recipes.nodeops import (
     parse_status,
 )
 from controller.recipes.removal_scripts import parse_removal
+from controller.transport.ssh import SSHExecution
 
 
 class PrepareStatusTests(unittest.TestCase):
@@ -41,6 +43,18 @@ class PrepareStatusTests(unittest.TestCase):
         refused = parse_removal("RESULT=refused\nREASON=/etc/passwd\n")
         self.assertEqual(("refused", ""), (refused.state, refused.reason))
         self.assertEqual("failed", parse_removal("garbage\n").state)
+
+    def test_a_download_size_that_is_no_number_is_unknown(self) -> None:
+        for reported, expected in (("1024", 1024), ("²", None), ("", None)):
+            with self.subTest(reported):
+                output = f"UNIT_ACTIVE=active\nDOWNLOADED={reported}\n"
+                executor = Mock()
+                executor.run_script.return_value = SSHExecution(0, output, "")
+                status = SSHRecipeNodeOps(executor).prepare_status(
+                    "spark-a", "/home/spark/recipe", "00aa11bb22", "/models/weights"
+                )
+                self.assertEqual("running", status.state)
+                self.assertEqual(expected, status.downloaded_bytes)
 
     def test_progress_is_bounded_to_known_nodes_and_fields(self) -> None:
         progress = bounded_node_progress(
