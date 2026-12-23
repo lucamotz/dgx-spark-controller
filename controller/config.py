@@ -167,8 +167,9 @@ def _local_image_id(value: Any, path: str) -> str:
 
 
 def _sha256(value: Any, path: str) -> str:
+    """Return the digest in lower case, as ``sha256sum`` prints it on the nodes."""
     message = "must be a 64-character SHA-256 hex digest"
-    return _matching_string(value, path, _SHA256_RE, message)
+    return _matching_string(value, path, _SHA256_RE, message).lower()
 
 
 def _relative_path(value: Any, path: str) -> str:
@@ -376,7 +377,7 @@ def _pinned_files(value: Any, path: str) -> Mapping[str, str]:
     if not data:
         _invalid(path, "at least one file is required")
     return {
-        _relative_path(name, f"{path}.<key>"): _sha256(digest, f"{path}.{name}").lower()
+        _relative_path(name, f"{path}.<key>"): _sha256(digest, f"{path}.{name}")
         for name, digest in data.items()
     }
 

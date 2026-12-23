@@ -221,6 +221,24 @@ class ConfigContractTests(unittest.TestCase):
         data["runner"]["require_sha256"] = False
         self.assert_rejected(parse_profile_document, data)
 
+    def test_a_hash_in_upper_case_is_the_same_hash(self):
+        # The nodes compare it with the lower-case output of sha256sum.
+        data = _json(PROFILE_PATH)
+        expected = parse_profile_document(data)
+        for section, key in (
+            ("runner", "expected_sha256"),
+            ("runner", "expected_stop_sha256"),
+            ("artifact", "manifest_sha256"),
+        ):
+            data[section][key] = data[section][key].upper()
+        self.assertEqual(expected, parse_profile_document(data))
+
+        images = _json(LOCAL_IMAGES_PATH)
+        dockerfile = images["images"][0]["dockerfile"]
+        images["images"][0]["files"] = {dockerfile: "AB" * 32}
+        image = parse_local_images_document(images)[0]
+        self.assertEqual({dockerfile: "ab" * 32}, image.files)
+
 
 if __name__ == "__main__":
     unittest.main()
