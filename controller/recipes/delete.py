@@ -50,6 +50,7 @@ from controller.recipes.journaling import (
     finish_unless_terminal,
     note,
     operation_error,
+    prepared_profile_ids,
     unregistered_prepares,
 )
 from controller.recipes.nodeops import RecipeNodeOps
@@ -170,7 +171,8 @@ class DeleteRunner:
             leased = True
             # Checked again under the node leases: a lifecycle operation that
             # was queued after the request was accepted cannot slip through.
-            self.require_not_in_use(run.profiles)
+            self.require_not_in_use(run.draft, run.profiles)
+            self.require_own_profiles(run.draft)
             remove_artifacts = record.request.get("remove_artifacts") is True
             if remove_artifacts:
                 self.require_readable_files()
@@ -298,15 +300,48 @@ class DeleteRunner:
                 draft.with_status(status, message=message, profile_id=profile_id)
             )
 
-    def require_not_in_use(self, profile_ids: Collection[str]) -> None:
-        """Refuse while a deployment or lifecycle operation uses a profile."""
-        reason = self._in_use(profile_ids)
+    def _own_profile_ids(self, draft: RecipeDraft) -> set[str]:
+        """The profile ids of ``draft``, also of profiles that cannot be read."""
+        profile_ids = prepared_profile_ids(self.journal, draft.draft_id)
+        if draft.profile_id:
+            profile_ids.add(draft.profile_id)  # in case the journal was deleted
+        return profile_ids
+
+    def require_not_in_use(
+        self, draft: RecipeDraft, profile_ids: Collection[str]
+    ) -> None:
+        """Refuse while a deployment or lifecycle operation uses a profile.
+
+        ``profile_ids`` are the registered profiles of ``draft``. One whose file is
+        gone may still be loaded, so it counts too.
+        """
+        reason = self._in_use(self._own_profile_ids(draft).union(profile_ids))
         if reason:
             raise RecipeError(
                 "profile_in_use",
                 reason,
                 "Unload the deployment and let its operations finish, then delete "
                 "the recipe.",
+            )
+
+    def require_own_profiles(self, draft: RecipeDraft) -> None:
+        """Refuse while a profile of ``draft`` cannot be read.
+
+        A delete would not see it, and would leave it and its node files behind.
+        """
+        _profiles, unreadable = read_profiles(self.generated.directory)
+        if not unreadable:
+            return
+        own = {self.generated.directory}
+        own.update(map(self.generated.path, self._own_profile_ids(draft)))
+        names = [_short_name(path) for path in unreadable if path in own]
+        if names:
+            raise RecipeError(
+                "invalid_recipe",
+                f"{', '.join(names)} cannot be read, so this recipe's profiles are "
+                "not known.",
+                "Repair or remove each file and restore each folder that is named "
+                "here, then delete again.",
             )
 
     def require_readable_files(self) -> None:
@@ -475,6 +510,7 @@ class DeleteRunner:
                 run.operation_id,
                 "profile_deleted",
                 f"Deleted generated profile {profile_id} and its recipe directories.",
+                {"profile_id": profile_id},
             )
         if deleted:
             # A reload problem is reported by the host; the files are gone.
@@ -518,6 +554,7 @@ class DeleteRunner:
         homes: dict[str, str] = {}
         for profile_id, prepare_id, node_ids in run.leftovers:
             removed: list[str] = []
+            earlier_problems = len(problems)
             for node_id in node_ids:
                 if self._skip_unconfigured(run, node_id, profile_id):
                     continue
@@ -541,6 +578,10 @@ class DeleteRunner:
                     "prepare_directory_removed",
                     "Removed the recipe directory an earlier prepare left on "
                     f"{', '.join(removed)}.",
+                    # Only once no node has it any more.
+                    {"profile_id": profile_id}
+                    if len(problems) == earlier_problems
+                    else None,
                 )
         return problems
 

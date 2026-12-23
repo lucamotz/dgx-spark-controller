@@ -193,11 +193,11 @@ class RecipeService:
 
     def list_drafts(self) -> list[dict[str, Any]]:
         generated = self._generated.load()
-        leftovers = drafts_with_node_files_left(self.journal, self._generated)
-        return [
-            self._draft_resource(draft, generated, leftovers)
-            for draft in self.store.list()
-        ]
+        drafts = self.store.list()
+        leftovers = drafts_with_node_files_left(
+            self.journal, self._generated, {draft.draft_id for draft in drafts}
+        )
+        return [self._draft_resource(draft, generated, leftovers) for draft in drafts]
 
     def get_draft(self, draft_id: str) -> dict[str, Any]:
         return self._draft_resource(self.store.get(draft_id))
@@ -277,6 +277,7 @@ class RecipeService:
             _require_idle(
                 draft, f"A recipe cannot be deleted while it is {draft.status}."
             )
+            self._delete.require_own_profiles(draft)
             if self._generated.for_draft(draft):
                 raise RecipeError(
                     "recipe_prepared",
@@ -284,7 +285,7 @@ class RecipeService:
                     "Use Delete on the recipe card instead: it removes the "
                     "generated profiles and their node files as an operation.",
                 )
-            if draft_id in drafts_with_node_files_left(self.journal, self._generated):
+            if drafts_with_node_files_left(self.journal, self._generated, {draft_id}):
                 raise RecipeError(
                     "recipe_prepared",
                     "An earlier prepare of this recipe left files on its nodes.",
@@ -353,7 +354,8 @@ class RecipeService:
                 draft, f"This recipe is {draft.status} and cannot be deleted now."
             )
             profiles = self._generated.for_draft(draft)
-            self._delete.require_not_in_use(profiles)
+            self._delete.require_not_in_use(draft, profiles)
+            self._delete.require_own_profiles(draft)
             if remove_artifacts:
                 self._delete.require_readable_files()
             node_ids = set(draft.placement.node_ids)
@@ -668,7 +670,9 @@ class RecipeService:
         if generated is None:
             generated = self._generated.load()
         if leftovers is None:
-            leftovers = drafts_with_node_files_left(self.journal, self._generated)
+            leftovers = drafts_with_node_files_left(
+                self.journal, self._generated, {draft.draft_id}
+            )
         item["node_files_left"] = draft.draft_id in leftovers
         item["node_count"] = draft.node_count
         item["model_dir"] = model_dir_for(draft)
