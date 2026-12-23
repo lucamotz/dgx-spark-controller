@@ -143,6 +143,10 @@ deployment cannot be stopped everywhere: a node outside the placement is owned
 by a different managed deployment, or is no longer configured.
 `unmanaged_conflict` applies to those extra nodes as well.
 
+`application_worker_failed` means that an operation broke off and could not
+record its own end. It is `needs-attention` if a load, unload, recovery or
+update may have changed a node by then, otherwise `failed`.
+
 `completion_canary_failed` means the endpoint passed identity, health and
 alias checks but its one bounded completion request did not return HTTP 200,
 a `stop` or `length` finish reason, and at least one completion token (or the

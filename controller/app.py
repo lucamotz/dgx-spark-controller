@@ -73,6 +73,26 @@ VERSION = "0.2.0"
 SCHEMA_VERSION = 1
 _IDEMPOTENCY_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,199}\Z")
 
+# These operations change a node only after they journaled a later phase.
+_NODE_CHANGING_ACTIONS = frozenset(
+    {
+        OperationAction.LOAD,
+        OperationAction.UNLOAD,
+        OperationAction.RECOVER,
+        OperationAction.UPDATE,
+    }
+)
+_PHASES_BEFORE_A_CHANGE = frozenset(
+    {
+        OperationPhase.VALIDATING,
+        OperationPhase.LOCKING,
+        OperationPhase.REFRESHING,
+        OperationPhase.PREFLIGHTING,
+        OperationPhase.SNAPSHOTTING,
+        OperationPhase.DRAINING,
+    }
+)
+
 OperationRunner = Callable[[str], object]
 
 
@@ -779,16 +799,25 @@ class ControllerApplication:
     def _fail_unfinished(
         self, operation_id: str, code: str, message: str, remediation: str
     ) -> None:
-        """End an operation as failed, unless it has already ended."""
+        """End an operation whose runner broke off, unless it has already ended.
+
+        It needs attention if it may have changed a node.
+        """
         record = self.journal.get_operation(operation_id)
         if record is not None and record.state is OperationState.QUEUED:
             # Only a running operation may fail.
             record, _ = self.journal.claim_operation(operation_id)
         if record is None or record.state.terminal:
             return
+        may_have_changed_nodes = (
+            record.action in _NODE_CHANGING_ACTIONS
+            and record.phase not in _PHASES_BEFORE_A_CHANGE
+        )
         self.journal.finish(
             operation_id,
-            state=OperationState.FAILED,
+            state=OperationState.NEEDS_ATTENTION
+            if may_have_changed_nodes
+            else OperationState.FAILED,
             code=code,
             message=message,
             error_code=code,
