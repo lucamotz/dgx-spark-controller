@@ -107,6 +107,21 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertEqual([], self.changes_since(before))
         self.assertNotIn(("node-a", "download"), self.updates.calls)
 
+    def test_an_update_ends_after_its_relay_tunnels_closed(self) -> None:
+        for node in self.updates.nodes.values():
+            node.packages = node.firmware = 0
+        finish = self.journal.finish
+        relay_open = []
+
+        def record(operation_id, **outcome):
+            relay_open.append(self.updates.relay_open)
+            return finish(operation_id, **outcome)
+
+        self.journal.finish = record
+
+        self.assertTrue(self.update().result["up_to_date"])
+        self.assertEqual([False], relay_open)
+
     def test_failed_download_fails_before_the_deployment_stops(self) -> None:
         self.updates.nodes["node-b"].fail_step["download"] = "apt-download"
 

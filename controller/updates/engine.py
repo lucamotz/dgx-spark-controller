@@ -174,21 +174,23 @@ class ClusterUpdateEngine:
         ) as relay:
             try:
                 with relay_tunnels(self.node_ops, update.node_ids, relay):
-                    if not self._find_updates(update):
-                        update.relay = relay.stats.snapshot()
-                        return self._finish_up_to_date(update)
-                    self._run_on_nodes(update, "download")
-                    self._stop_serving(update)
-                    self.journal.advance(
-                        update.operation_id,
-                        phase=OperationPhase.UPDATING,
-                        code="update_install_started",
-                        message="Installing package and firmware updates on every "
-                        "node.",
-                    )
-                    update.installed = self._run_on_nodes(update, "apply")
+                    pending = self._find_updates(update)
+                    if pending:
+                        self._run_on_nodes(update, "download")
+                        self._stop_serving(update)
+                        self.journal.advance(
+                            update.operation_id,
+                            phase=OperationPhase.UPDATING,
+                            code="update_install_started",
+                            message="Installing package and firmware updates on "
+                            "every node.",
+                        )
+                        update.installed = self._run_on_nodes(update, "apply")
             finally:
                 update.relay = relay.stats.snapshot()
+        # Once the operation has ended, a check may need the nodes' relay port.
+        if not pending:
+            return self._finish_up_to_date(update)
         refused = self._reboot(update)
         restore_error = self._restore(update)
         _require_updated(update, refused, restore_error)
