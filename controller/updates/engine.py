@@ -507,32 +507,52 @@ class ClusterUpdateEngine:
             code="rebooting_nodes",
             message=f"Rebooting {', '.join(targets)}.",
         )
-        boot_ids: dict[str, str] = {}
-        refused: list[str] = []
-        for node_id in targets:
-            try:
-                boot_ids[node_id] = self.node_ops.reboot(node_id)
-            except UpdateNodeError as error:
-                refused.append(node_id)
-                self.orchestrator.note(
-                    update.operation_id,
-                    "node_reboot_refused",
-                    f"{node_id} did not accept the reboot: {error.message}",
-                )
-                continue
-            update.rebooted.add(node_id)
-        self._await_reboots(update, boot_ids)
-        return refused
+        return self._reboot_until_back(update, targets)
 
-    def _await_reboots(self, update: _Update, boot_ids: Mapping[str, str]) -> None:
-        """Wait until every node is back with a new boot id and can host a model."""
-        deadline = self._monotonic() + self._reboot_timeout
-        pending = set(boot_ids)
-        while pending:
-            for node_id in sorted(pending):
+    def _reboot_until_back(self, update: _Update, targets: Sequence[str]) -> list[str]:
+        """Wait until every node is back with a new boot id and can host a model.
+
+        A request whose answer was lost may have been accepted, so it is repeated
+        and nothing is restored before the node is back or refuses. Returns the
+        nodes that refused.
+        """
+        old_boots = {
+            node_id: update.installed[node_id].boot_id or update.before[node_id].boot_id
+            for node_id in targets
+        }
+        # Counts again from the answer, so a node that never confirms ends first.
+        deadlines = dict.fromkeys(targets, self._monotonic() + self._reboot_timeout)
+        unanswered: set[str] = set()
+        refused: list[str] = []
+        while True:
+            for node_id in [node for node in deadlines if node not in update.rebooted]:
+                try:
+                    self.node_ops.reboot(node_id, old_boots[node_id])
+                except UpdateNodeError as error:
+                    if error.code != "node_unreachable":
+                        del deadlines[node_id]
+                        refused.append(node_id)
+                        self.orchestrator.note(
+                            update.operation_id,
+                            "node_reboot_refused",
+                            f"{node_id} did not accept the reboot: {error.message}",
+                        )
+                    elif node_id not in unanswered:
+                        unanswered.add(node_id)
+                        self.orchestrator.note(
+                            update.operation_id,
+                            "reboot_answer_lost",
+                            f"{node_id} did not confirm its reboot request, so it "
+                            f"may still reboot. The request is repeated: "
+                            f"{error.message}",
+                        )
+                else:
+                    update.rebooted.add(node_id)
+                    deadlines[node_id] = self._monotonic() + self._reboot_timeout
+            for node_id in [node for node in deadlines if node in update.rebooted]:
                 facts = self.node_ops.facts(node_id)
-                if facts.booted and facts.boot_id not in {"", boot_ids[node_id]}:
-                    pending.discard(node_id)
+                if facts.booted and facts.boot_id != old_boots[node_id]:
+                    del deadlines[node_id]
                     update.after[node_id] = facts
                     self.orchestrator.note(
                         update.operation_id,
@@ -540,17 +560,10 @@ class ClusterUpdateEngine:
                         f"{node_id} is back on kernel {facts.kernel or 'unknown'}, "
                         f"driver {facts.driver or 'unknown'}.",
                     )
-            if not pending:
-                return
-            if self._monotonic() >= deadline:
-                raise OperationError(
-                    "node_reboot_timeout",
-                    f"{', '.join(sorted(pending))} did not come back after the "
-                    "reboot with a finished boot, Docker, the GPU and its "
-                    "cluster links.",
-                    "Inspect the node's console. Firmware updates can take long. "
-                    "Load the previous profile once every node is back.",
-                )
+            if not deadlines:
+                return refused
+            if self._monotonic() >= max(deadlines.values()):
+                raise _reboot_timeout(deadlines, update.rebooted)
             self.orchestrator.heartbeat(update.operation_id)
             self._sleep(self._poll)
 
@@ -617,6 +630,33 @@ def _node_result(node_id: str, update: _Update) -> dict[str, Any]:
         "driver_before": before.driver,
         "driver_after": after.driver,
     }
+
+
+def _reboot_timeout(
+    pending: Collection[str], accepted: Collection[str]
+) -> OperationError:
+    """Tell nodes that did not come back from those that never confirmed."""
+    away = ", ".join(sorted(node for node in pending if node in accepted))
+    unconfirmed = ", ".join(sorted(node for node in pending if node not in accepted))
+    problems: list[str] = []
+    advice: list[str] = []
+    if away:
+        problems.append(
+            f"{away} did not come back after the reboot with a finished boot, "
+            "Docker, the GPU and its cluster links."
+        )
+        advice.append("Inspect the node's console. Firmware updates can take long.")
+    if unconfirmed:
+        problems.append(
+            f"{unconfirmed} did not confirm its reboot request, so it may still be "
+            "on its old boot."
+        )
+        advice.append(
+            f"Check the connection to {unconfirmed} and its console, and reboot it "
+            "by hand if it has not rebooted."
+        )
+    advice.append("Load the previous profile once every node is back.")
+    return OperationError("node_reboot_timeout", " ".join(problems), " ".join(advice))
 
 
 def _require_updated(

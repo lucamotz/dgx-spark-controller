@@ -8,8 +8,10 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+import uuid
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 from unittest.mock import patch
 
 from lifecycle_fakes import (
@@ -50,7 +52,7 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.relay = UpdateRelay(Path(cache.name))
         self.updater = self.make_updater()
 
-    def make_updater(self, **timeouts: float) -> ClusterUpdateEngine:
+    def make_updater(self, **options: Any) -> ClusterUpdateEngine:
         return ClusterUpdateEngine(
             self.journal,
             self.engine,
@@ -59,9 +61,7 @@ class ClusterUpdateTests(LifecycleTestCase):
             self.relay,
             UpdateSettings,
             frozenset,
-            poll_seconds=0,
-            sleeper=lambda _seconds: None,
-            **timeouts,
+            **{"poll_seconds": 0, "sleeper": lambda _seconds: None, **options},
         )
 
     def update(self) -> OperationRecord:
@@ -261,10 +261,10 @@ class ClusterUpdateTests(LifecycleTestCase):
     def test_refused_reboot_still_restores(self) -> None:
         reboot = self.updates.reboot
 
-        def refuse_on_b(node_id):
+        def refuse_on_b(node_id, boot_id):
             if node_id == "node-b":
                 raise UpdateNodeError("reboot_failed", "busy")
-            return reboot(node_id)
+            return reboot(node_id, boot_id)
 
         self.updates.reboot = refuse_on_b
 
@@ -275,6 +275,108 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertEqual(["tp"], operation.result["restored_deployments"])
         self.assertTrue(self.serving())
         self.assertReadable(operation)
+
+    def lose_reboot_answers_of_b(self, *arrived: bool) -> None:
+        """Lose node-b's next answers, to requests that arrived there or not."""
+        reboot, remaining = self.updates.reboot, list(arrived)
+
+        def lose(node_id, boot_id):
+            if node_id != "node-b" or not remaining:
+                return reboot(node_id, boot_id)
+            if remaining.pop(0):
+                reboot(node_id, boot_id)
+                self.updates.nodes[node_id].rebooting_polls = 2
+            raise UpdateNodeError("node_unreachable", "The connection was lost.")
+
+        self.updates.reboot = lose
+
+    def test_a_reboot_whose_answer_was_lost_is_followed(self) -> None:
+        self.lose_reboot_answers_of_b(True)
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.SUCCEEDED, operation.state)
+        self.assertTrue(all(node["rebooted"] for node in operation.result["nodes"]))
+        self.assertEqual(1, self.updates.calls.count(("node-b", "reboot")))
+        self.assertTrue(self.serving())
+
+    def test_a_reboot_request_that_never_arrived_is_repeated_and_reported_once(
+        self,
+    ) -> None:
+        self.lose_reboot_answers_of_b(False, False)
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.SUCCEEDED, operation.state)
+        self.assertEqual(1, self.updates.calls.count(("node-b", "reboot")))
+        codes = [event.code for event in self.journal.events(operation.id)]
+        self.assertEqual(1, codes.count("reboot_answer_lost"))
+        self.assertReadable(operation)
+
+    def test_a_probe_that_hangs_until_the_reboot_does_not_delay_it(self) -> None:
+        # A new GPU driver can block nvidia-smi until the node reboots.
+        facts = self.updates.facts
+
+        def hang_after_the_install(node_id):
+            node = self.updates.nodes[node_id]
+            if node.run.mode == "apply" and node.run.boot_id == node.boot_id:
+                return NodeFacts(node_id, reachable=False, message="timed out")
+            return facts(node_id)
+
+        self.updates.facts = hang_after_the_install
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.SUCCEEDED, operation.state)
+        self.assertTrue(all(node["rebooted"] for node in operation.result["nodes"]))
+
+    def test_a_node_that_restarted_before_its_install_is_still_rebooted(self) -> None:
+        start_run = self.updates.start_run
+
+        def restart_b_before_the_install(node_id, mode):
+            if (node_id, mode) == ("node-b", "apply"):
+                self.updates.nodes[node_id].boot_id = str(uuid.uuid4())
+            return start_run(node_id, mode)
+
+        self.updates.start_run = restart_b_before_the_install
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.SUCCEEDED, operation.state)
+        self.assertIn(("node-b", "reboot"), self.updates.calls)
+
+    def test_nothing_is_restored_while_a_node_may_still_reboot(self) -> None:
+        self.updater = self.make_updater(reboot_timeout_seconds=0)
+        self.lose_reboot_answers_of_b(True)
+
+        operation = self.update()
+
+        self.assertEqual("node_reboot_timeout", operation.error_code)
+        self.assertIn(
+            "node-b did not confirm its reboot request", operation.error_message
+        )
+        self.assertNotIn("did not come back", operation.error_message)
+        self.assertEqual([], operation.result["restored_deployments"])
+        self.assertEqual(("ready", "stopped"), self.journaled_states("tp"))
+        self.assertReadable(operation)
+
+    def test_the_reboot_timeout_counts_from_the_accepted_request(self) -> None:
+        clock = [0.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        self.updater = self.make_updater(
+            reboot_timeout_seconds=30,
+            poll_seconds=10,
+            sleeper=advance,
+            monotonic=lambda: clock[0],
+        )
+        # Accepted after 20 seconds, then away for 20 more.
+        self.lose_reboot_answers_of_b(False, False)
+        self.updates.reboot_polls = 2
+
+        self.assertEqual(OperationState.SUCCEEDED, self.update().state)
 
     def test_apply_whose_start_answer_was_lost_is_followed(self) -> None:
         start_run = self.updates.start_run
