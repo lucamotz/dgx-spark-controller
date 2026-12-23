@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from controller.domain import SHA256_RE
 from controller.transport.base import CommandResult, LogChunk, clamp_log_lines
 from controller.transport.cluster_scripts import verified_script_prologue
-from controller.transport.ssh import SSHExecutionError, SSHExecutor
+from controller.transport.ssh import SSH_FAILED, SSHExecutionError, SSHExecutor
 
 UNIT_RE = re.compile(r"dgx-model-[a-z0-9][a-z0-9-]{0,62}\Z")
 RECIPE_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,95}\Z")
@@ -77,9 +77,16 @@ systemd-run --user --unit={shlex.quote(unit_name)} --collect \\
                 node_id, script, timeout_seconds=30, check=False
             )
         except SSHExecutionError as exc:
-            return CommandResult(False, str(exc), "ssh_execution_failed")
+            return CommandResult(
+                False, str(exc), "ssh_execution_failed", answer_lost=True
+            )
         if not result.ok:
-            return CommandResult(False, result.detail, "unit_start_failed")
+            return CommandResult(
+                False,
+                result.detail,
+                "unit_start_failed",
+                answer_lost=result.returncode == SSH_FAILED,
+            )
         return CommandResult(True, result.stdout.strip() or "unit start accepted")
 
     def stop_unit(
@@ -121,12 +128,16 @@ printf '%s\\n' 'stopped'
                 check=False,
             )
         except SSHExecutionError as exc:
-            return CommandResult(False, str(exc), "ssh_execution_failed")
+            return CommandResult(
+                False, str(exc), "ssh_execution_failed", answer_lost=True
+            )
         if not result.ok:
             code = (
                 "unit_stop_timeout" if result.returncode == 75 else "unit_stop_failed"
             )
-            return CommandResult(False, result.detail, code)
+            return CommandResult(
+                False, result.detail, code, answer_lost=result.returncode == SSH_FAILED
+            )
         return CommandResult(True, result.stdout.strip() or "unit stopped")
 
     def unit_logs(self, node_id: str, unit_name: str, limit: int) -> LogChunk:

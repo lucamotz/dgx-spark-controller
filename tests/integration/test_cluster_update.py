@@ -20,6 +20,7 @@ from lifecycle_fakes import (
     LifecycleTestCase,
     failing_call,
     fake_nodes,
+    losing_start_answers,
     spec,
 )
 
@@ -452,11 +453,16 @@ class ClusterUpdateTests(LifecycleTestCase):
 
     def test_failed_restore_stops_its_ranks_and_needs_attention(self) -> None:
         self.transport.node("node-a").fail_start = True
+        calls_before = len(self.transport.calls)
 
         operation = self.update()
 
         self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
         self.assertEqual("update_restore_failed", operation.error_code)
+        # A node that refuses a start is not asked again.
+        self.assertEqual(
+            1, self.changes_since(calls_before).count(("start", "node-a", "tp"))
+        )
         self.assertIsNone(self.transport.observe("node-b").deployment_id)
         self.assertEqual(("ready", "stopped"), self.journaled_states("tp"))
         self.assertReadable(operation)
@@ -540,6 +546,64 @@ class ClusterUpdateTests(LifecycleTestCase):
 
                 self.assertEqual(state, operation.state)
                 self.assertEqual(state is OperationState.SUCCEEDED, self.serving())
+
+    def test_restore_survives_one_lost_start_answer(self) -> None:
+        for takes_effect, starts in ((True, 2), (False, 3)):
+            with (
+                self.subTest(takes_effect=takes_effect),
+                losing_start_answers(self.transport, takes_effect) as start,
+            ):
+                self.updates.nodes["node-a"].packages = 1
+                operation = self.update()
+
+                self.assertEqual(OperationState.SUCCEEDED, operation.state)
+                self.assertTrue(self.serving())
+                self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+                self.assertEqual(starts, start.call_count)
+
+    def test_restore_gives_up_after_a_second_lost_start_answer(self) -> None:
+        with losing_start_answers(self.transport, False, True) as start:
+            operation = self.update()
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("update_restore_failed", operation.error_code)
+        self.assertEqual(2, start.call_count)
+        self.assertIsNone(self.transport.observe("node-b").deployment_id)
+        self.assertEqual(("ready", "stopped"), self.journaled_states("tp"))
+
+    def test_lost_start_answer_starts_nothing_beside_another_model(self) -> None:
+        # A start on one node can start the ranks of all nodes.
+        for node_id, other, managed in (
+            ("node-b", "x", True),
+            ("node-a", "x", True),
+            ("node-b", "tp", False),
+        ):
+
+            def lose_the_answer(*_args, seed=(node_id, other, managed)):
+                self.transport.seed_deployment(
+                    seed[0], deployment_id=seed[1], alias="x", managed=seed[2]
+                )
+                return CommandResult(
+                    False, "The node did not answer.", "start_failed", answer_lost=True
+                )
+
+            with (
+                self.subTest(node_id=node_id, other=other),
+                patch.object(
+                    self.transport, "start", side_effect=lose_the_answer
+                ) as start,
+            ):
+                self.updates.nodes["node-a"].packages = 1
+                operation = self.update()
+
+                self.assertEqual("update_restore_failed", operation.error_code)
+                self.assertIn(
+                    f"tp was not started again, because {node_id} may still run",
+                    operation.error_message,
+                )
+                self.assertEqual(1, start.call_count)
+            self.transport.stop(node_id, other, timeout_seconds=0)
+            self.load_ready(self.cluster)
 
     def test_unexpected_restore_error_leaves_the_started_ranks_running(self) -> None:
         locked = sqlite3.OperationalError("database is locked")

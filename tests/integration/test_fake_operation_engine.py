@@ -19,6 +19,7 @@ from lifecycle_fakes import (
     LifecycleTestCase,
     failing_call,
     fake_nodes,
+    losing_start_answers,
     refuse_the_rollback,
     spec,
 )
@@ -667,7 +668,9 @@ class OutageAfterStart(FakeNodeTransport):
             return result
         self.node(node_id).reachable = False
         self.node(node_id).fail_stop = self.fail_stop
-        return CommandResult(False, "SSH timed out", "ssh_execution_failed")
+        return CommandResult(
+            False, "SSH timed out", "ssh_execution_failed", answer_lost=True
+        )
 
     def observe(self, node_id):
         if not self.node(node_id).reachable:
@@ -834,6 +837,19 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
         self.assertEqual(OperationState.FAILED, operation.state)
         self.assertEqual("restored", operation.result["rollback"])
         self.assertEqual(("stopped", "failed"), self.journaled_states("single"))
+
+    def test_rollback_survives_one_lost_start_answer(self) -> None:
+        for takes_effect in (True, False):
+            self.transport.node("node-a").canary_completion_tokens = 0
+            with (
+                self.subTest(takes_effect=takes_effect),
+                losing_start_answers(self.transport, None, takes_effect),
+            ):
+                operation = self.load(spec("single", post_stop_free=32, canary=CANARY))
+
+                self.assertEqual("completion_canary_failed", operation.error_code)
+                self.assertEqual("restored", operation.result["rollback"])
+                self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
 
     def test_no_restore_beside_a_deployment_that_may_still_run(self) -> None:
         for lost_observations, fail_stop in ((float("inf"), False), (5, True)):

@@ -26,6 +26,7 @@ from transport_specs import (
 )
 
 from controller.orchestrator import PreflightFailed
+from controller.runners.systemd_user import ScriptUnitRecipe, SystemdUserRunner
 from controller.transport.base import (
     CanaryRequest,
     CommandResult,
@@ -57,6 +58,8 @@ class StubExecutor:
         output = self.outputs.pop(0)
         if isinstance(output, Exception):
             raise output
+        if isinstance(output, SSHExecution):
+            return output
         return SSHExecution(0, output, "")
 
 
@@ -1361,6 +1364,38 @@ exec /usr/bin/awk "$@\"""",
             transport.stop("spark-2", spec.deployment_id, timeout_seconds=5).ok
         )
         self.assertEqual(["spark-2"] * 3, [call[0] for call in executor.calls[6:]])
+
+    def test_only_a_refused_launch_is_stopped_at_once(self) -> None:
+        timed_out = SSHExecutionError("the SSH session timed out")
+        dropped = SSHExecution(255, "", "Broken pipe")
+        refused = SSHExecution(4, "", "pinned runtime image id mismatch")
+        for answer, lost in ((timed_out, True), (dropped, True), (refused, False)):
+            with self.subTest(answer=answer):
+                executor = StubExecutor("", "", answer, "", "stopped", "")
+                transport = _cluster_transport(executor, per_node_recipe())
+
+                result = transport.start("spark-1", cluster_spec(), HEAD)
+
+                self.assertFalse(result.ok)
+                self.assertEqual(lost, result.answer_lost)
+                self.assertEqual(3 if lost else 6, len(executor.calls))
+
+    def test_unit_runner_tells_a_lost_answer_from_a_refusal(self) -> None:
+        recipe = ScriptUnitRecipe("example", "/home/operator/load.sh", "e" * 64, 60)
+        for answer, lost in (
+            (SSHExecutionError("the SSH session timed out"), True),
+            (SSHExecution(255, "", "Broken pipe"), True),
+            (SSHExecution(1, "", "script hash mismatch"), False),
+        ):
+            with self.subTest(answer=answer):
+                runner = SystemdUserRunner(
+                    StubExecutor(answer, answer), {"example": recipe}
+                )
+                started = runner.start_unit("spark-1", "dgx-model-x", "example")
+                stopped = runner.stop_unit("spark-1", "dgx-model-x", timeout_seconds=5)
+
+                self.assertEqual(lost, started.answer_lost)
+                self.assertEqual(lost, stopped.answer_lost)
 
     def test_per_node_recipe_requires_an_overlay_for_every_node(self) -> None:
         with self.assertRaises(ValueError):

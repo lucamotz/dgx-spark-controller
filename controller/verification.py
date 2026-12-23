@@ -181,19 +181,63 @@ class PlacementVerifier:
         The start scripts look only for their own container, not for another model.
         """
         for node_id in spec.node_ids:
-            self._wait_until(
+            self._wait_startable(
                 operation_id,
+                spec,
                 node_id,
                 lambda observation: observation.stopped_for(spec.deployment_id, 0),
-                timeout_seconds=spec.stop_timeout_seconds,
-                poll_seconds=self._poll_interval_seconds,
-                timeout_error=VerificationFailed(
-                    "memory_release_unverified",
-                    f"{spec.deployment_id} was not started again, because {node_id} "
-                    "may still run a model.",
-                    "Inspect the node before another mutation.",
+            )
+
+    def runs_despite_lost_answer(
+        self, operation_id: str, spec: DeploymentSpec, node_id: str
+    ) -> bool:
+        """Whether a start on ``node_id`` took effect although its answer was lost.
+
+        If not, it can be repeated. A head script can start every rank, so each
+        node must by then be idle or run a rank of ``spec``.
+        """
+
+        def runs_rank(observation: NodeObservation) -> bool:
+            return (
+                observation.managed
+                and observation.deployment_id == spec.deployment_id
+                and observation.is_process_running
+            )
+
+        observations = {
+            each: self._wait_startable(
+                operation_id,
+                spec,
+                each,
+                lambda observation: (
+                    runs_rank(observation)
+                    or observation.stopped_for(spec.deployment_id, 0)
                 ),
             )
+            for each in spec.node_ids
+        }
+        return runs_rank(observations[node_id])
+
+    def _wait_startable(
+        self,
+        operation_id: str,
+        spec: DeploymentSpec,
+        node_id: str,
+        is_startable: Callable[[NodeObservation], bool],
+    ) -> NodeObservation:
+        return self._wait_until(
+            operation_id,
+            node_id,
+            is_startable,
+            timeout_seconds=spec.stop_timeout_seconds,
+            poll_seconds=self._poll_interval_seconds,
+            timeout_error=VerificationFailed(
+                "memory_release_unverified",
+                f"{spec.deployment_id} was not started again, because {node_id} "
+                "may still run a model.",
+                "Inspect the node before another mutation.",
+            ),
+        )
 
     def _wait_rank_ready(
         self, operation_id: str, spec: DeploymentSpec, assignment: NodeAssignment
@@ -245,13 +289,16 @@ class PlacementVerifier:
         timeout_seconds: float,
         poll_seconds: float,
         timeout_error: VerificationFailed,
-    ) -> None:
-        """Observe a node until ``is_proven`` returns true, raises or time is up."""
+    ) -> NodeObservation:
+        """Observe a node until ``is_proven`` returns true, raises or time is up.
+
+        Returns the observation that proves it.
+        """
         deadline = self._monotonic() + timeout_seconds
         while True:
             observation = self._transport.observe(node_id)
             if is_proven(observation):
-                return
+                return observation
             if self._monotonic() >= deadline:
                 raise timeout_error
             self._leases.renew(operation_id)

@@ -56,7 +56,7 @@ from controller.transport.script_output import (
     decode_b64,
     parse_fields,
 )
-from controller.transport.ssh import SSHExecutionError, SSHExecutor
+from controller.transport.ssh import SSH_FAILED, SSHExecutionError, SSHExecutor
 from controller.transport.telemetry import sample_ssh_telemetry
 
 __all__ = [
@@ -235,7 +235,8 @@ class ManagedSSHTransport:
                 "controller-owned"
             ),
         )
-        if not launched.ok:
+        # Without an answer the rank may run, which only an observation can tell.
+        if not launched.ok and not launched.answer_lost:
             self._stop_cluster(target, recipe, spec.stop_timeout_seconds)
         return launched
 
@@ -451,9 +452,14 @@ class ManagedSSHTransport:
                 node_id, script, timeout_seconds=timeout_seconds
             )
         except SSHExecutionError as exc:
-            return CommandResult(False, str(exc), code)
+            return CommandResult(False, str(exc), code, answer_lost=True)
         if not result.ok:
-            return CommandResult(False, result.detail or failure, code)
+            return CommandResult(
+                False,
+                result.detail or failure,
+                code,
+                answer_lost=result.returncode == SSH_FAILED,
+            )
         return CommandResult(True, success)
 
     def _write_cluster_markers(
@@ -490,7 +496,9 @@ class ManagedSSHTransport:
                 timeout_seconds=max(30, timeout_seconds),
             )
         except SSHExecutionError as exc:
-            return CommandResult(False, str(exc), "cluster_stop_failed")
+            return CommandResult(
+                False, str(exc), "cluster_stop_failed", answer_lost=True
+            )
         stopped = self._run_command(
             target,
             cluster_scripts.stop_script(recipe),

@@ -133,6 +133,29 @@ def failing_call(
     return patch.object(target, method, call)
 
 
+def losing_start_answers(
+    transport: FakeNodeTransport, *take_effect: bool | None
+) -> AbstractContextManager[Any]:
+    """Lose the answers of the next starts, each after or before it takes effect.
+
+    ``None`` lets one start through.
+    """
+    start = transport.start
+    effects = iter(take_effect)
+
+    def lose(*args: Any) -> CommandResult:
+        takes_effect = next(effects, None)
+        if takes_effect is None:
+            return start(*args)
+        if takes_effect:
+            start(*args)
+        return CommandResult(
+            False, "The node did not answer.", "start_failed", answer_lost=True
+        )
+
+    return patch.object(transport, "start", side_effect=lose)
+
+
 class LifecycleTestCase(unittest.TestCase):
     """A fresh journal and an engine over fake nodes, by default only node-a."""
 

@@ -379,4 +379,6 @@ def _logged_at(line: str) -> float:
 
 
 def _unreachable() -> CommandResult:
-    return CommandResult(False, "simulated SSH loss", "node_unreachable")
+    return CommandResult(
+        False, "simulated SSH loss", "node_unreachable", answer_lost=True
+    )

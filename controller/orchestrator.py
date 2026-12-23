@@ -318,6 +318,7 @@ class OperationOrchestrator:
                 ),
                 remediation="Inspect the runtime recipe and node logs. The node "
                 "update may have changed the runtime.",
+                again=True,
             )
             evidence = self._verifier.prove_ready(operation_id, placements)
             for spec in specs:
@@ -797,7 +798,7 @@ class OperationOrchestrator:
                 spec.assignments, key=lambda item: (not item.is_worker, item.node_id)
             ):
                 _require_ok(
-                    self.transport.start(assignment.node_id, spec, assignment),
+                    self._start_again(operation_id, _Rank(spec, assignment)),
                     "Prior placement restoration failed. Inspect the node before "
                     "another mutation.",
                 )
@@ -988,8 +989,12 @@ class OperationOrchestrator:
         worker_event: _Event,
         serving_event: _Event,
         remediation: str,
+        again: bool = False,
     ) -> None:
-        """Start the workers, then the serving ranks; add each one to ``started``."""
+        """Start the workers, then the serving ranks; add each one to ``started``.
+
+        ``again`` says that they served before; see ``_start_again``.
+        """
         workers = [rank for rank in ranks if rank.assignment.is_worker]
         serving = [rank for rank in ranks if not rank.assignment.is_worker]
         for phase, (code, message), batch in (
@@ -1003,12 +1008,27 @@ class OperationOrchestrator:
                 # Recorded before the call: a remote start can succeed and then
                 # lose its SSH response.
                 started.append(rank)
-                spec, assignment = rank
-                _require_ok(
-                    self.transport.start(assignment.node_id, spec, assignment),
-                    remediation,
-                )
+                start = self._start_again if again else self._start
+                _require_ok(start(operation_id, rank), remediation)
                 self.heartbeat(operation_id)
+
+    def _start(self, _operation_id: str, rank: _Rank) -> CommandResult:
+        spec, assignment = rank
+        return self.transport.start(assignment.node_id, spec, assignment)
+
+    def _start_again(self, operation_id: str, rank: _Rank) -> CommandResult:
+        """Start a rank that served before, once more if only the answer was lost.
+
+        A rank that runs after all counts as started; readiness decides later.
+        """
+        result = self._start(operation_id, rank)
+        if not result.answer_lost:
+            return result
+        if self._verifier.runs_despite_lost_answer(
+            operation_id, rank.spec, rank.assignment.node_id
+        ):
+            return CommandResult(True, "the rank runs although the answer was lost")
+        return self._start(operation_id, rank)
 
     def _drain_ranks(self, ranks: Iterable[_Rank], remediation: str) -> None:
         for spec, assignment in ranks:

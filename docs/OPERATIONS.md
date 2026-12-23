@@ -86,7 +86,9 @@ sequenceDiagram
     although its answer was lost. The restore first waits for that, up to the
     stop timeout. It then leaves a deployment that is still ready alone;
     otherwise it repeats the stops that were not confirmed before it starts any
-    rank.
+    rank. When the answer to one of these starts is lost, the rank counts as
+    started if the node shows it. If every node is idle or runs its own rank, the
+    start is repeated once.
 
 If preflight observation proves the requested placement is already ready, the
 operation commits without any remote mutation.
@@ -246,8 +248,9 @@ sequenceDiagram
    one never reboots a node a second time.
 9. Restore the stopped deployments: run their preflight again, a second time if
    it fails, because one lost SSH answer is enough for that. Start workers
-   before heads, wait for identity, health and the exact alias, run each
-   enabled completion canary, and commit `ready`.
+   before heads, with one repeat after a lost answer as in a rollback, wait for
+   identity, health and the exact alias, run each enabled completion canary,
+   and commit `ready`.
 
 Helper runs are polled every 10 seconds. `update_progress` events carry each
 node's step and `node_back_online` its new kernel and driver. Nothing else is
