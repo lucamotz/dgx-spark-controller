@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import itertools
+import math
 import sqlite3
 import tempfile
 import unittest
@@ -473,6 +474,85 @@ class ClusterUpdateTests(LifecycleTestCase):
 
         self.assertEqual("update_install_failed", operation.error_code)
         self.assertNotIn(("node-b", "reboot"), self.updates.calls)
+        self.assertTrue(self.serving())
+
+    def silence_b_at_its_apply(self, polls: float, *, arrived: bool) -> None:
+        """Lose the answers to node-b's apply and to its next ``polls`` status calls."""
+        start_run, run_status = self.updates.start_run, self.updates.run_status
+        silent = 0.0
+
+        def lose_answer_on_b(node_id, mode):
+            nonlocal silent
+            if (node_id, mode) != ("node-b", "apply"):
+                return start_run(node_id, mode)
+            silent = polls
+            if arrived:
+                start_run(node_id, mode)
+            raise UpdateNodeError("node_unreachable", "connection reset")
+
+        def stay_silent_on_b(node_id):
+            nonlocal silent
+            if node_id == "node-b" and silent:
+                silent -= 1
+                raise UpdateNodeError("node_unreachable", "no route to host")
+            return run_status(node_id)
+
+        self.updates.start_run = lose_answer_on_b
+        self.updates.run_status = stay_silent_on_b
+
+    def test_an_apply_on_a_node_that_goes_silent_is_followed(self) -> None:
+        self.silence_b_at_its_apply(3, arrived=True)
+        self.assert_install_on_b_is_followed()
+
+    def test_an_apply_that_never_reached_a_silent_node_is_a_failed_install(
+        self,
+    ) -> None:
+        self.silence_b_at_its_apply(3, arrived=False)
+
+        operation = self.update()
+
+        self.assertEqual("update_install_failed", operation.error_code)
+        self.assertNotIn(("node-b", "reboot"), self.updates.calls)
+        self.assertTrue(self.serving())
+
+    def test_nothing_is_restored_while_a_silent_node_may_install(self) -> None:
+        clock = [0.0]
+
+        def advance(seconds):
+            clock[0] += seconds
+
+        self.updater = self.make_updater(
+            install_timeout_seconds=30,
+            poll_seconds=10,
+            sleeper=advance,
+            monotonic=lambda: clock[0],
+        )
+        self.silence_b_at_its_apply(math.inf, arrived=True)
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("update_timeout", operation.error_code)
+        self.assertEqual(30, clock[0])
+        self.assertEqual([], operation.result["restored_deployments"])
+        self.assertEqual(("ready", "stopped"), self.journaled_states("tp"))
+        self.assertNotIn("reboot", [call for _, call in self.updates.calls])
+        self.assertReadable(operation)
+
+    def test_an_apply_that_every_helper_refuses_is_not_waited_for(self) -> None:
+        start_run = self.updates.start_run
+
+        def replace_helper_before_the_apply(node_id, mode):
+            if mode == "apply":
+                self.updates.nodes[node_id].helper = "outdated"
+            return start_run(node_id, mode)
+
+        self.updates.start_run = replace_helper_before_the_apply
+        self.updater = self.make_updater(install_timeout_seconds=0)
+
+        operation = self.update()
+
+        self.assertEqual("update_install_failed", operation.error_code)
         self.assertTrue(self.serving())
 
     def test_an_unexpected_error_leaves_its_traceback_but_no_secret_in_the_log(

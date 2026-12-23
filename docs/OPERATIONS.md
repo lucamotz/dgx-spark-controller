@@ -242,7 +242,9 @@ sequenceDiagram
    `ready`.
 7. Run the helper's `apply` on every node at once: `dpkg --configure -a`,
    `apt-get full-upgrade` keeping existing configuration files, then
-   `fwupdmgr local-install` for each pending firmware cabinet.
+   `fwupdmgr local-install` for each pending firmware cabinet. If the answer to
+   a start is lost and the node stays silent, its install may be running, so the
+   node is asked until it answers or the install limit ends.
 8. Reboot every node whose install succeeded and that installed a package or
    firmware or needs a reboot. Wait until each reports a new boot ID, a
    finished boot, its user's `systemd --user` manager `running` or
