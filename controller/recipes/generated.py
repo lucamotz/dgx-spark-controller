@@ -66,8 +66,7 @@ def read_profiles(directory: Path) -> tuple[dict[Path, ModelProfile], list[Path]
         try:
             profiles[path] = load_profile(path)
         except (ConfigError, ValueError, OSError):
-            # The controller writes a hidden file first and then renames it.
-            if not path.name.startswith(".") and _is_listed(path):
+            if _is_listed(path):
                 unreadable.append(path)
     return profiles, unreadable
 

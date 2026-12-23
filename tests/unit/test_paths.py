@@ -12,7 +12,14 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
-from controller.paths import APP_SLUG, MACOS_APP_NAME, AppPaths, resolve_app_paths
+from controller.paths import (
+    APP_SLUG,
+    MACOS_APP_NAME,
+    AppPaths,
+    list_json_files,
+    resolve_app_paths,
+    write_private_json,
+)
 
 HOME = Path("/home/example")
 MAC_HOME = Path("/Users/example")
@@ -168,6 +175,23 @@ class EnsureTests(unittest.TestCase):
         self.assertEqual(stat.S_IMODE(paths.nodes_file.stat().st_mode), 0o600)
         self.assertFalse(paths.database_path.exists())
         self.assertFalse(paths.app_log_file.exists())
+
+
+class PrivateFileTests(unittest.TestCase):
+    def test_an_unfinished_write_is_not_listed(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "g-model-1a2b3c.json"
+            listed = []
+
+            def rename(temporary, target):
+                listed.append((os.listdir(directory), list_json_files(path.parent)))
+                os.rename(temporary, target)
+
+            with mock.patch("controller.paths.os.replace", rename):
+                write_private_json(path, {})
+            [(names, files)] = listed
+            self.assertEqual((1, []), (len(names), files))
+            self.assertEqual([path], list_json_files(path.parent))
 
 
 if __name__ == "__main__":
