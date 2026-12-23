@@ -458,7 +458,7 @@ class ClusterUpdateEngine:
             node_id
             for node_id in update.node_ids
             if (status := update.installed[node_id]).state == "succeeded"
-            and (status.packages or status.firmware or status.reboot_required)
+            and status.installed
         ]
         if not targets:
             return []
@@ -601,6 +601,19 @@ def _require_updated(
             f"were not rebooted. {restored}",
             "Read the helper log tail in the operation events and fix the "
             "node's package state before the next update.",
+        )
+    unreported = [
+        node_id
+        for node_id, status in update.installed.items()
+        if status.state == "succeeded" and status.installed is None
+    ]
+    if unreported:
+        raise OperationError(
+            "update_install_failed",
+            f"The install ended without a readable result on {', '.join(unreported)}. "
+            f"Those nodes were not rebooted. {restored}",
+            "Read the update helper's log on the node. Reboot the node by hand if "
+            "it installed something, then update again.",
         )
     if refused:
         raise OperationError(

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from lifecycle_fakes import CANARY, HEAD_AND_WORKER, LifecycleTestCase, fake_nodes, spec
@@ -145,6 +146,27 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertIn(("node-a", "reboot"), self.updates.calls)
         self.assertNotIn(("node-b", "reboot"), self.updates.calls)
         self.assertEqual(["tp"], operation.result["restored_deployments"])
+        self.assertTrue(self.serving())
+        self.assertReadable(operation)
+
+    def test_an_install_without_a_readable_result_is_not_a_success(self) -> None:
+        run_status = self.updates.run_status
+
+        def hide_result_of_b(node_id):
+            status = run_status(node_id)
+            if (node_id, status.mode) != ("node-b", "apply"):
+                return status
+            return replace(status, packages=None, firmware=None, reboot_required=None)
+
+        self.updates.run_status = hide_result_of_b
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("update_install_failed", operation.error_code)
+        self.assertIn("node-b", operation.error_message)
+        self.assertIn(("node-a", "reboot"), self.updates.calls)
+        self.assertNotIn(("node-b", "reboot"), self.updates.calls)
         self.assertTrue(self.serving())
         self.assertReadable(operation)
 

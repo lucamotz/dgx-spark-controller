@@ -36,7 +36,7 @@ from importlib import resources
 from typing import Protocol
 
 from controller.resources import readable_lines
-from controller.transport.script_output import parse_fields
+from controller.transport.script_output import UnreadableOutput, parse_fields
 from controller.transport.ssh import SSHExecution, SSHExecutionError, SSHExecutor
 from controller.updates.node_reports import (
     RUN_MODES,
@@ -230,7 +230,10 @@ class SSHUpdateNodeOps:
                 reachable=False,
                 message=result.stderr.strip()[:300] or "probe failed",
             )
-        return parse_facts(node_id, result.stdout, self._sha256)
+        try:
+            return parse_facts(node_id, result.stdout, self._sha256)
+        except UnreadableOutput as error:
+            return NodeFacts(node_id=node_id, reachable=False, message=str(error))
 
     def check(self, node_id: str) -> UpdateCheck:
         return parse_check(
