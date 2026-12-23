@@ -282,8 +282,12 @@ def ensure_phase_transition(current: OperationPhase, requested: OperationPhase) 
 
 
 def ensure_state_transition(current: OperationState, requested: OperationState) -> None:
-    """Reject a state change without an edge in ``LEGAL_STATE_TRANSITIONS``."""
-    if requested != current and requested not in LEGAL_STATE_TRANSITIONS[current]:
+    """Reject a state change without an edge in ``LEGAL_STATE_TRANSITIONS``.
+
+    Keeping the state is legal only until the operation has ended.
+    """
+    unchanged = requested == current and not current.terminal
+    if not unchanged and requested not in LEGAL_STATE_TRANSITIONS[current]:
         raise OperationError(
             "illegal_state_transition",
             f"Operation state cannot move from {current.value!r} to "
