@@ -8,6 +8,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import re
 import stat
 import subprocess
 import tempfile
@@ -175,7 +176,8 @@ class ParserTests(unittest.TestCase):
             "http://user@evil.example http://10.0.0.1 http://localhost "
             "ftp://ftp.example.org http://.."
         )
-        facts = parse_facts("spark-a", f"{NO_LINKS}SOURCES={sources}\n", SHA)
+        text = f"BOOT_ID={BOOT_ID}\n{NO_LINKS}SOURCES={sources}\n"
+        facts = parse_facts("spark-a", text, SHA)
         self.assertEqual(
             {
                 "ports.ubuntu.com": "https",
@@ -255,10 +257,12 @@ class ParserTests(unittest.TestCase):
 
 
 class HelperCallTests(unittest.TestCase):
-    def test_a_node_without_readable_links_is_not_observable(self) -> None:
-        for key in ("LINKS_EXPECTED", "LINKS_PRESENT"):
+    def test_a_node_without_a_boot_id_or_readable_links_is_not_observable(
+        self,
+    ) -> None:
+        for key in ("BOOT_ID", "LINKS_EXPECTED", "LINKS_PRESENT"):
             for damaged in ("", f"{key}=x\n", f"{key}=2.0\n"):
-                text = probe().replace(f"{key}=0\n", damaged)
+                text = re.sub(rf"{key}=.*\n", damaged, probe())
                 executor = RecordingExecutor(SSHExecution(0, text, ""))
                 with self.subTest(key, damaged=damaged):
                     facts = SSHUpdateNodeOps(executor, {}).facts("spark-a")
@@ -278,17 +282,21 @@ class HelperCallTests(unittest.TestCase):
         for status in (0, 1, 255):
             executor = RecordingExecutor(SSHExecution(status, answer, ""))
             with self.subTest(status=status):
-                SSHUpdateNodeOps(executor, {}).reboot("spark-a")
+                SSHUpdateNodeOps(executor, {}).reboot("spark-a", BOOT_ID)
 
     def test_a_reboot_without_its_answer_is_unknown_or_refused(self) -> None:
+        LOST = "node_unreachable"  # noqa: N806
         for status, answer, code in (
-            (255, f"BOOT_ID={BOOT_ID}\n", "node_unreachable"),
-            (1, "ERROR=update-running\n", "update_running"),
-            (1, "", "reboot_failed"),
+            (255, f"BOOT_ID={BOOT_ID}\n", LOST),
+            (0, "ERROR=update-running\nSYSTEM_STATE=running\n", "update_running"),
+            (0, "SYSTEM_STATE=degraded\n", "reboot_failed"),
+            # Going down, perhaps for an earlier request whose answer was lost.
+            (0, "ERROR=reboot-schedule-failed\nSYSTEM_STATE=stopping\n", LOST),
+            (0, "SYSTEM_STATE=\n", LOST),
         ):
             executor = RecordingExecutor(SSHExecution(status, answer, ""))
             with self.subTest(answer), raises_code(self, UpdateNodeError, code):
-                SSHUpdateNodeOps(executor, {}).reboot("spark-a")
+                SSHUpdateNodeOps(executor, {}).reboot("spark-a", BOOT_ID)
 
     def test_a_probe_that_loses_its_connection_is_not_observable(self) -> None:
         # Without its last lines the helper would read as missing.
@@ -305,10 +313,11 @@ class HelperCallTests(unittest.TestCase):
             "download": lambda ops: ops.start_run("spark-a", "download"),
             "apply": lambda ops: ops.start_run("spark-a", "apply"),
             "status": lambda ops: ops.run_status("spark-a"),
-            "reboot": lambda ops: ops.reboot("spark-a"),
+            "reboot": lambda ops: ops.reboot("spark-a", BOOT_ID),
         }
         for subcommand, call in calls.items():
-            mismatch = SSHExecution(3, "ERROR=helper-mismatch\n", "")
+            answer = "ERROR=helper-mismatch\nSYSTEM_STATE=running\n"
+            mismatch = SSHExecution(3, answer, "")
             executor = RecordingExecutor(mismatch)
             with (
                 self.subTest(subcommand),
@@ -318,7 +327,8 @@ class HelperCallTests(unittest.TestCase):
             [(_kind, script, _stdin)] = executor.calls
             assert isinstance(script, str)
             self.assertLess(script.index(f"!= {SHA}"), script.index("sudo"))
-            self.assertTrue(script.endswith(f'exec sudo -n "$helper" {subcommand}\n'))
+            self.assertIn(f'exec sudo -n "$helper" {subcommand}\n', script)
+            self.assertEqual(1, script.count("sudo"))
 
     def test_start_run_accepts_only_download_and_apply(self) -> None:
         executor = RecordingExecutor()
@@ -421,13 +431,15 @@ class HelperGateScriptTests(unittest.TestCase):
             bin_dir,
             {
                 "sha256sum": 'printf "%s  %s\\n" "$INSTALLED" "$1"',
-                "sudo": 'printf "%s\\n" "$*" >> "$SUDO_LOG"\necho STATE=idle',
+                "sudo": 'echo "$*" >> "$SUDO_LOG"\n${ANSWER:-echo STATE=idle}',
+                "cat": "echo $BOOT",
+                "systemctl": "echo running",
             },
         )
         self.path = f"{bin_dir}:{os.environ['PATH']}"
 
-    def ops(self, installed: str) -> SSHUpdateNodeOps:
-        environment = {
+    def ops(self, installed: str, **environment: str) -> SSHUpdateNodeOps:
+        environment |= {
             "PATH": self.path,
             "INSTALLED": installed,
             "SUDO_LOG": str(self.sudo_log),
@@ -437,6 +449,28 @@ class HelperGateScriptTests(unittest.TestCase):
     def test_runs_sudo_when_the_installed_hash_matches(self) -> None:
         self.assertEqual("idle", self.ops(SHA).run_status("spark-a").state)
         self.assertEqual(f"-n {HELPER_PATH} status\n", self.sudo_log.read_text())
+
+    def test_a_reboot_request_ends_only_the_boot_it_names(self) -> None:
+        accept = "echo REBOOT_SCHEDULED=1"
+        self.ops(SHA, BOOT=BOOT_ID[::-1], ANSWER=accept).reboot("spark-a", BOOT_ID)
+        self.assertFalse(self.sudo_log.exists())
+
+        for boot in (BOOT_ID, ""):
+            with self.subTest(boot=boot):
+                self.ops(SHA, BOOT=boot, ANSWER=accept).reboot("spark-a", BOOT_ID)
+                self.assertEqual(
+                    f"-n {HELPER_PATH} reboot\n", self.sudo_log.read_text()
+                )
+                self.sudo_log.unlink()
+
+    def test_a_refused_reboot_is_reported_by_a_node_that_stays_up(self) -> None:
+        for installed, answer, code in (
+            (SHA, "eval /bin/cat >/dev/null; false", "reboot_failed"),
+            ("0" * 64, "false", "helper_mismatch"),
+        ):
+            ops = self.ops(installed, BOOT=BOOT_ID, ANSWER=answer)
+            with self.subTest(code), raises_code(self, UpdateNodeError, code):
+                ops.reboot("spark-a", BOOT_ID)
 
     def test_never_runs_sudo_for_another_hash(self) -> None:
         with raises_code(self, UpdateNodeError, "helper_mismatch"):
@@ -630,6 +664,7 @@ class ProbeScriptTests(unittest.TestCase):
   "--user is-system-running") echo running ;;
   "list-jobs --no-legend") printf '%s\\n' "{jobs}" ;;
 esac""",
+                "cat": f'[ "${{1%/*}}" = /etc/apt ] || echo {BOOT_ID}',
                 "docker": "exit 0",
                 "nvidia-smi": "exit 0",
                 "ip": "echo '4: eth inet 10.0.0.1/24 brd 10.0.0.255 scope global'",
@@ -665,7 +700,9 @@ class FakeUpdateNodeOpsTests(unittest.TestCase):
         )
 
         previous = ops.facts("spark-a").boot_id
-        ops.reboot("spark-a")
+        ops.reboot("spark-a", previous)
+        ops.reboot("spark-a", previous)
+        self.assertEqual(1, ops.calls.count(("spark-a", "reboot")))
         self.assertFalse(ops.facts("spark-a").reachable)
         facts = ops.facts("spark-a")
         self.assertTrue(facts.booted)

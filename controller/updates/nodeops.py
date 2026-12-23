@@ -101,7 +101,7 @@ class UpdateNodeOps(Protocol):
 
     def run_status(self, node_id: str) -> RunStatus: ...
 
-    def reboot(self, node_id: str) -> None: ...
+    def reboot(self, node_id: str, boot_id: str) -> None: ...
 
     def install_helper(self, node_id: str, password: str) -> None: ...
 
@@ -271,19 +271,36 @@ class SSHUpdateNodeOps:
             )
         return parse_run_status(result.stdout)
 
-    def reboot(self, node_id: str) -> None:
-        """Ask for a reboot, which follows after a short delay.
+    def reboot(self, node_id: str, boot_id: str) -> None:
+        """End the boot ``boot_id``; return once the node accepted that or did it.
 
-        ``node_unreachable`` leaves open whether the node accepted it. Asking
-        again is safe: the helper schedules only one reboot.
+        ``node_unreachable`` leaves open whether the node reboots. Asking again is
+        safe: the node compares the boot id first, so a request that arrives late
+        never ends the next boot, and the helper schedules only one reboot.
         """
-        result = self._call_helper(node_id, "reboot", timeout_seconds=60)
+        script = f"""boot=$(cat /proc/sys/kernel/random/boot_id)
+if [ -n "$boot" ] && [ "$boot" != {shlex.quote(boot_id)} ]; then
+  echo REBOOTED=1
+  exit
+fi
+(
+{self._helper_script("reboot")}) </dev/null && exit
+printf 'SYSTEM_STATE=%s\n' "$(systemctl is-system-running 2>/dev/null)"
+"""
+        result = self._run_helper(node_id, script, timeout_seconds=60)
         fields = parse_fields(result.stdout)
-        if fields.get("REBOOT_SCHEDULED") != "1":
+        if "1" in {fields.get("REBOOTED"), fields.get("REBOOT_SCHEDULED")}:
+            return
+        # A node that is already shutting down cannot schedule a reboot.
+        if fields.get("SYSTEM_STATE") not in {"running", "degraded", "starting"}:
             raise UpdateNodeError(
-                reported_error_code(fields, "reboot_failed"),
-                f"Node {node_id} did not accept the reboot request.",
+                "node_unreachable",
+                f"Node {node_id} is shutting down or did not report its state.",
             )
+        raise UpdateNodeError(
+            reported_error_code(fields, "reboot_failed"),
+            f"Node {node_id} did not accept the reboot request.",
+        )
 
     def install_helper(self, node_id: str, password: str) -> None:
         """Stage the packaged helper in the user's home, then install it with sudo."""
@@ -391,7 +408,13 @@ echo STAGED=1
     def _call_helper(
         self, node_id: str, subcommand: str, *, timeout_seconds: float
     ) -> SSHExecution:
-        script = f"""set -u
+        return self._run_helper(
+            node_id, self._helper_script(subcommand), timeout_seconds=timeout_seconds
+        )
+
+    def _helper_script(self, subcommand: str) -> str:
+        """Call the helper, but only the packaged version."""
+        return f"""set -u
 helper={shlex.quote(HELPER_PATH)}
 actual=$(sha256sum "$helper" 2>/dev/null | cut -d' ' -f1)
 if [ "$actual" != {shlex.quote(self._sha256)} ]; then
@@ -400,6 +423,10 @@ if [ "$actual" != {shlex.quote(self._sha256)} ]; then
 fi
 exec sudo -n "$helper" {shlex.quote(subcommand)}
 """
+
+    def _run_helper(
+        self, node_id: str, script: str, *, timeout_seconds: float
+    ) -> SSHExecution:
         try:
             result = self._executor.run_script(
                 node_id, script, timeout_seconds=timeout_seconds
@@ -567,6 +594,7 @@ class FakeUpdateNodeOps:
                     state="failed" if failed else "succeeded",
                     step=failed or "complete",
                     failed_step=failed,
+                    boot_id=node.boot_id,
                     packages=node.packages,
                     firmware=node.firmware,
                     reboot_required=applied
@@ -584,7 +612,9 @@ class FakeUpdateNodeOps:
                     node.reboot_required = False
         return node.run
 
-    def reboot(self, node_id: str) -> None:
+    def reboot(self, node_id: str, boot_id: str) -> None:
+        if self.nodes[node_id].boot_id != boot_id:
+            return
         node = self._call_helper(node_id, "reboot")
         node.boot_id = _next_boot_id(node.boot_id)
         node.kernel = node.kernel.replace("1000", "1001")

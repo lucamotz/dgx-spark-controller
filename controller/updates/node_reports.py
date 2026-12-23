@@ -3,10 +3,10 @@
 
 """What a node reports about itself and its updates, read as untrusted text.
 
-A check and the probe's link counts must be readable. Any other field that does
-not match its expected form is empty or ``None``, which no decision reads as up to
-date, booted or installed. Log lines are only cut short, so whoever shows them
-cleans them first.
+A check and the probe's boot id and link counts must be readable. Any other field
+that does not match its expected form is empty or ``None``, which no decision reads
+as up to date, booted or installed. Log lines are only cut short, so whoever shows
+them cleans them first.
 """
 
 from __future__ import annotations
@@ -50,6 +50,8 @@ class RunStatus:
     firmware: int | None = None
     reboot_required: bool | None = None
     failed_step: str = ""
+    # The boot that the node was on when it reported this.
+    boot_id: str = ""
     log_tail: tuple[str, ...] = ()
 
     @property
@@ -138,6 +140,7 @@ def parse_run_status(text: str) -> RunStatus:
         # A download leaves it empty.
         reboot_required={"1": True, "0": False}.get(fields.get("REBOOT_REQUIRED", "")),
         failed_step=_word(fields.get("FAILED_STEP", "")),
+        boot_id=_boot_id(fields.get("CURRENT_BOOT_ID", "")),
         log_tail=tuple(line[:300] for line in tail.splitlines()[-30:]),
     )
 
@@ -165,8 +168,14 @@ def parse_check(text: str) -> UpdateCheck:
 
 
 def parse_facts(node_id: str, text: str, expected_sha256: str) -> NodeFacts:
-    """Read the non-root probe; raises ``UnreadableOutput`` without its links."""
+    """Read the non-root probe.
+
+    Raises ``UnreadableOutput`` without the boot id and the links.
+    """
     fields = parse_fields(text)
+    boot_id = _boot_id(fields.get("BOOT_ID", ""))
+    if not boot_id:
+        raise UnreadableOutput("BOOT_ID")
     helper = _helper_state(fields, expected_sha256)
     run = None
     if helper == "ready":
@@ -181,7 +190,7 @@ def parse_facts(node_id: str, text: str, expected_sha256: str) -> NodeFacts:
         node_id=node_id,
         reachable=True,
         helper=helper,
-        boot_id=parse_boot_id(fields),
+        boot_id=boot_id,
         system_state=_word(fields.get("SYSTEM_STATE", "")),
         boot_jobs=_optional_int(fields.get("BOOT_JOBS")),
         user_manager=_word(fields.get("USER_MANAGER", "")),
@@ -198,8 +207,8 @@ def parse_facts(node_id: str, text: str, expected_sha256: str) -> NodeFacts:
     )
 
 
-def parse_boot_id(fields: Mapping[str, str]) -> str:
-    value = fields.get("BOOT_ID", "").strip()
+def _boot_id(value: str) -> str:
+    value = value.strip()
     return value if _BOOT_ID_RE.fullmatch(value) else ""
 
 
