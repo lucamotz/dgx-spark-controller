@@ -320,8 +320,7 @@ function updateField({ id, dataset, type, value, checked }) {
   if (!setting) return;
   const { settings } = builder.form;
   if (type === "checkbox") settings[setting] = checked;
-  else if (setting === "gpu_memory_utilization") settings[setting] = Number(Number(value).toFixed(2));
-  else settings[setting] = type === "number" ? Number.parseInt(value, 10) : value;
+  else settings[setting] = type === "number" ? Number.parseFloat(value) : value;
 }
 
 function fitRow(row) {

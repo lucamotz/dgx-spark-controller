@@ -199,6 +199,21 @@ test("the field in use shows the new model once its inspection has answered", as
   assert.deepEqual({ model_link, served_alias }, { model_link: "org/model-b", served_alias: "model-b" });
 });
 
+test("a number is sent as typed, so the controller refuses one that it cannot use", async () => {
+  const { root, act, save } = await openRecipes({ "POST /recipes": () => new Error("Refused.") });
+  act("copy").click();
+  const field = (name) => root.querySelector(`[data-recipe-setting="${name}"]`);
+  for (const [name, text, sent] of [
+    ["max_num_seqs", "1e2", 100], ["max_num_seqs", "1.5", 1.5], ["max_num_seqs", "12e", null], ["max_num_seqs", "", null],
+    ["gpu_memory_utilization", "0.855", 0.855], ["gpu_memory_utilization", "0.72", 0.72], ["gpu_memory_utilization", "", null],
+  ]) {
+    enter(field(name), text);
+    assert.equal((await save()).settings[name], sent, `${name} ${text}`);
+    assert.equal(field(name).value === "" ? null : Number(field(name).value), sent, "the page shows it after the redraw");
+  }
+  act("discard").click();
+});
+
 test("typing while a recipe is saved does not touch the closed form", async () => {
   const { root, failures, act } = await openRecipes({});
   act("copy").click();

@@ -65,10 +65,10 @@ class Element extends Node {
     };
   }
 
-  // What the user or a script entered, else what the markup says.
+  // What the user or a script entered, else what the markup says. A number field hides other text.
   get value() {
+    if (this.type === "number" && Number.isNaN(Number(this.entered ?? this.attributes.value))) return "";
     if (this.entered !== undefined) return this.entered;
-    if (this.type === "number" && Number.isNaN(Number(this.attributes.value))) return "";
     if (this.tagName !== "SELECT") return this.attributes.value ?? "";
     const options = this.querySelectorAll("option");
     const shown = options.find((option) => "selected" in option.attributes) ?? options[0];

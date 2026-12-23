@@ -248,6 +248,8 @@ snapshot refreshes separately every 15 seconds while the page is visible.
   typed. A field whose value was replaced meanwhile, for example by the answer
   for another model, shows the new value: a page always shows what it will
   send. A control that is locked while its request runs loses the focus.
+- Numbers go to the controller as typed. The page does not round or shorten
+  them, and the controller refuses one that it cannot use.
 - Network failures set the connection pill to **Controller offline** with
   retry guidance.
 - Navigation uses buttons, destructive actions need confirmation, dialogs trap
