@@ -118,12 +118,13 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         self.onboard(self.host.setup)
         nodes = sorted(self.host.current_nodes())
         answers: list[Future] = []
-        health: list[tuple[int, dict]] = []
+        health: list[dict] = []
 
         def load_nodes_under_requests(path: Path):
             # Without an answer in time, the launcher takes the service for dead.
             answer = clients.submit(self.request, "GET", "/api/health")
-            health.append(answer.result(timeout=2))
+            if wait([answer], timeout=2).done:
+                health.append(answer.result()[1])
             for route in (
                 ("GET", "/api/v1/nodes"),
                 ("GET", "/api/v1/operations"),
@@ -143,7 +144,8 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
             listed, operations, reconcile, recipe_nodes = (
                 answer.result(timeout=5) for answer in answers
             )
-        self.assertEqual([False], [body["setup_required"] for _, body in health])
+        self.assertTrue(health, "/api/health did not answer during the reload")
+        self.assertFalse(health[0]["setup_required"])
         self.assertEqual(200, listed[0], listed)
         self.assertEqual(nodes, sorted(node["id"] for node in listed[1]["items"]))
         self.assertEqual(200, operations[0], operations)

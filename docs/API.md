@@ -139,7 +139,7 @@ These routes also answer `409 setup_required` while no node is configured.
 
 `mode` is `live` or `fake`. `setup_required` is true while no valid
 `nodes.json` is loaded. The route also answers while the configuration is being
-loaded; other API requests wait for that.
+loaded; requests that need the nodes wait for that.
 
 `GET /api/v1/bootstrap` returns `nodes`, `models`, `profiles`, `deployments`,
 `operations` (latest 50), `warnings`, `watchdog` (as `GET /api/v1/watchdog`),
