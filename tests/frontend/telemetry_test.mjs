@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { monitorStatus, telemetryMarkup, telemetryStatus, renderTelemetry } from "../../controller/webui/ui-dashboard.js";
-import { GIB, countMatches } from "./helpers.mjs";
+import { normalizeNode } from "../../controller/webui/ui-core.js";
+import { monitorStatus, renderDashboard, telemetryMarkup, telemetryStatus, renderTelemetry } from "../../controller/webui/ui-dashboard.js";
+import { openPage } from "./dom.mjs";
+import { GIB, countMatches, nodeResource } from "./helpers.mjs";
 
 const now = Date.parse("2026-09-19T12:00:00Z");
 const sample = {
@@ -66,4 +68,19 @@ test("the monitor label summarizes every node; pause wins, then staleness, then 
   assert.deepEqual(monitorStatus([], new Map(), { now }), { label: "No samples", state: "live" });
   assert.deepEqual(monitorStatus([spark1], new Map([["spark-1", { ...sample, simulated: true }]]), { now }), { label: "Demo metrics", state: "live" });
   assert.deepEqual(monitorStatus([spark1], new Map([["spark-1", { ...sample, status: "partial" }]]), { now }), { label: "Partial metrics", state: "stale" });
+});
+
+test("the age of a node's observation grows while its card stays the same", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now });
+  const page = openPage(`<span id="node-count"></span><div id="nodes"></div><div id="summary"></div><div id="recent"></div>`);
+  const elements = { summary: page.querySelector("#summary"), nodes: page.querySelector("#nodes"), recentOperations: page.querySelector("#recent") };
+  const observed = nodeResource("spark-1", { last_refresh_at: "2026-09-19T12:00:00Z" });
+  const render = () => renderDashboard({ nodes: [normalizeNode(observed)], profiles: [], models: [], deployments: [], operations: [], warnings: [] }, elements, {});
+  render();
+  const button = page.querySelector(`[data-node-action="refresh"]`);
+  assert.match(elements.nodes.textContent, /Model observationjust now/);
+  t.mock.timers.tick(5 * 60 * 1000);
+  render();
+  assert.match(elements.nodes.textContent, /Model observation5m ago/);
+  assert.ok(page.contains(button), "the card is not redrawn for it");
 });

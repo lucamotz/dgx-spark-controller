@@ -123,8 +123,7 @@ function nodeCard(node, open) {
           ["Endpoint", node.endpoint || "Not observed"],
           ["Runtime", node.runtime],
           ["Hardware", node.gpu.name || "GPU state unavailable"],
-          ["Model observation", formatRelativeTime(node.lastRefresh)],
-        ])}</dl>
+        ])}<div class="fact-pair"><dt>Model observation</dt><dd data-observed-at="${escapeHTML(node.lastRefresh)}">${escapeHTML(formatRelativeTime(node.lastRefresh))}</dd></div></dl>
         <div class="node-actions">
           <button class="button button-secondary" type="button" data-node-action="refresh" data-node-id="${escapeHTML(node.id)}">Refresh observation</button>
           <button class="button ${variant}" type="button" data-node-action="${action}" data-node-id="${escapeHTML(node.id)}" ${isNodeOnline(node) ? "" : "disabled"}>${label}</button>
@@ -137,7 +136,10 @@ function nodeCard(node, open) {
 function renderNodes(root, state, onAction) {
   const { nodes } = state;
   const signature = JSON.stringify([nodes, state.deployments]);
-  if (root.nodeSignature === signature) return;
+  if (root.nodeSignature === signature) {
+    root.querySelectorAll("[data-observed-at]").forEach((age) => { age.textContent = formatRelativeTime(age.dataset.observedAt); });
+    return;
+  }
   root.nodeSignature = signature;
   const expanded = new Set([...root.querySelectorAll("details[open]")].map((details) => details.closest("[data-node-card]").dataset.nodeCard));
   const focus = root.contains(document.activeElement) ? document.activeElement : null;
