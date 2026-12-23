@@ -393,8 +393,9 @@ Update events: `refreshing_nodes`, `update_preflight_started`,
 `progress_by_node`), `update_download_failed` and `update_apply_failed` (a
 run could not start, or failed with the node's last log lines),
 `draining_for_maintenance`,
-`stopping_for_maintenance`, `verifying_maintenance_stop`,
-`update_install_started`, `rebooting_nodes`, `node_back_online`,
+`stopping_for_maintenance`, `verifying_maintenance_stop`, `rollback_started`
+after a failed stop, `update_install_started`, `rebooting_nodes`,
+`node_back_online`,
 `restore_preflight_started`, `restoring_workers`, `restoring_serving_roles`,
 `waiting_for_runtime`, `verifying_readiness`, the completion canary events,
 `restore_cleanup_started` and `committing_update`. An up-to-date cluster

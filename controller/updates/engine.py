@@ -11,7 +11,9 @@ restore the deployments through the normal readiness and canary checks.
 
 A node whose install fails or cannot start, or that refuses its reboot, is
 not rebooted; the others still are, the deployments are still restored, and
-the operation ends ``needs-attention``. Nothing here is retried.
+the operation ends ``needs-attention``. If the stop fails, nothing is installed
+and the deployments are restored at once. Only the restore's preflight is
+retried.
 """
 
 from __future__ import annotations
@@ -34,7 +36,11 @@ from controller.operations import (
     OperationRecord,
     OperationState,
 )
-from controller.orchestrator import OperationOrchestrator, PreflightFailed
+from controller.orchestrator import (
+    MaintenanceStopUndone,
+    OperationOrchestrator,
+    PreflightFailed,
+)
 from controller.persistence import OperationJournal
 from controller.resources import readable_lines, redacted_traceback, safe_text
 from controller.transport.base import NodeObservation, NodeTransport
@@ -301,7 +307,11 @@ class ClusterUpdateEngine:
             },
         )
         update.mutated = True
-        self.orchestrator.stop_for_maintenance(update.operation_id, serving)
+        try:
+            self.orchestrator.stop_for_maintenance(update.operation_id, serving)
+        except MaintenanceStopUndone:
+            update.mutated = False
+            raise
         update.stopped = serving
 
     def _serving_deployments(self, node_ids: Sequence[str]) -> list[DeploymentRecord]:

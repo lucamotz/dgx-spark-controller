@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 from lifecycle_fakes import (
     CANARY,
@@ -22,12 +23,17 @@ from lifecycle_fakes import (
 
 from controller.operations import OperationAction, OperationRecord, OperationState
 from controller.resources import safe_text
+from controller.transport.base import CommandResult, PreflightCheck
 from controller.transport.fake import FakeNodeTransport
 from controller.updates.engine import ClusterUpdateEngine
 from controller.updates.node_reports import NodeFacts
 from controller.updates.nodeops import FakeUpdateNodeOps, UpdateNodeError
 from controller.updates.relay import UpdateRelay
 from controller.updates.settings import UpdateSettings
+
+LOST_ANSWER = CommandResult(
+    False, "The node did not answer on the network.", "ssh_execution_failed"
+)
 
 
 class ClusterUpdateTests(LifecycleTestCase):
@@ -353,21 +359,85 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertEqual(("ready", "stopped"), self.journaled_states("tp"))
         self.assertReadable(operation)
 
-    def test_unexpected_stop_error_leaves_the_deployment_unknown(self) -> None:
+    def test_failed_stop_restores_the_deployment_and_installs_nothing(self) -> None:
+        stop = self.transport.stop
+        answers = iter([True, False, False])
+
+        def lose_two_answers(node_id, deployment_id, **options):
+            if next(answers, True):
+                return stop(node_id, deployment_id, **options)
+            return LOST_ANSWER
+
+        with patch.object(self.transport, "stop", lose_two_answers):
+            operation = self.update()
+
+        self.assertEqual(OperationState.FAILED, operation.state)
+        self.assertEqual("ssh_execution_failed", operation.error_code)
+        self.assertEqual(
+            f"{LOST_ANSWER.message} The deployments serve again.",
+            operation.error_message,
+        )
+        self.assertTrue(self.serving())
+        self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+        self.assertNotIn("apply", [call[1] for call in self.updates.calls])
+        self.assertReadable(operation)
+
+    def test_unexpected_stop_error_restores_the_deployment_too(self) -> None:
         locked = sqlite3.OperationalError("database is locked")
         for failure in (
             failing_call(self.transport, "stop", KeyError("node-b"), number=2),
             failing_call(self.transport, "stop", OSError("no process"), number=2),
             failing_call(self.journal, "save_deployment", locked),
         ):
-            with self.subTest(failure=failure), failure:
+            with (
+                self.subTest(failure=failure),
+                failure,
+                self.assertLogs("controller.orchestrator", "ERROR"),
+            ):
                 operation = self.update()
 
-                self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+                self.assertEqual(OperationState.FAILED, operation.state)
                 self.assertEqual("internal_error", operation.error_code)
-                self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
-                self.unload("tp")
-                self.load_ready(self.cluster)
+                self.assertTrue(self.serving())
+                self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+
+    def test_failed_stop_that_cannot_be_undone_needs_attention(self) -> None:
+        def lose_the_node(node_id, *_args, **_options):
+            self.transport.node(node_id).reachable = False
+            return LOST_ANSWER
+
+        with patch.object(self.transport, "stop", lose_the_node):
+            operation = self.update()
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("ssh_execution_failed", operation.error_code)
+        self.assertIn("The deployments could not be restored", operation.error_message)
+        self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+        self.assertReadable(operation)
+
+    def test_restore_preflight_gets_a_second_try(self) -> None:
+        lost = PreflightCheck("reachable", False, LOST_ANSWER.message)
+        preflight = self.transport.preflight
+        # Each preflight asks both nodes, once before the update and then to restore.
+        for restore_answers, state in (
+            ([False, True], OperationState.SUCCEEDED),
+            ([False, True, True, False], OperationState.NEEDS_ATTENTION),
+        ):
+            answers = iter([True, True, *restore_answers])
+
+            def lose_answers(*args, answers=answers):
+                checks = preflight(*args)
+                return checks if next(answers, True) else [lost]
+
+            with (
+                self.subTest(state=state),
+                patch.object(self.transport, "preflight", lose_answers),
+            ):
+                self.updates.nodes["node-a"].packages = 1
+                operation = self.update()
+
+                self.assertEqual(state, operation.state)
+                self.assertEqual(state is OperationState.SUCCEEDED, self.serving())
 
     def test_unexpected_restore_error_leaves_the_started_ranks_running(self) -> None:
         locked = sqlite3.OperationalError("database is locked")

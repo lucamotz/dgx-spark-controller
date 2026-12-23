@@ -60,6 +60,10 @@ class _Rank(NamedTuple):
     assignment: NodeAssignment
 
 
+class MaintenanceStopUndone(OperationError):
+    """A maintenance stop failed, and every deployment serves again."""
+
+
 @dataclass
 class _Progress:
     """Remote changes an operation has made, which decide its failure handling."""
@@ -218,10 +222,11 @@ class OperationOrchestrator:
         """Drain and stop deployments, then prove their release on every node.
 
         They stay desired ``ready``, so an interruption before their restore
-        leaves the drift visible. A stop that cannot be proven marks them
-        ``unknown``.
+        leaves the drift visible. If a stop fails, all of them are restored, and
+        ``MaintenanceStopUndone`` says that they serve again.
         """
         specs = [DeploymentSpec.from_dict(record.spec) for record in records]
+        progress = _Progress(replaced=specs)
         ranks = _ranks_of(specs)
         if not ranks:
             return
@@ -239,7 +244,7 @@ class OperationOrchestrator:
             message="Stopping serving roles before worker roles.",
         )
         try:
-            self._stop_ranks(operation_id, ranks)
+            self._stop_ranks(operation_id, ranks, progress)
             self.journal.advance(
                 operation_id,
                 phase=OperationPhase.VERIFYING_STOPPED,
@@ -253,12 +258,23 @@ class OperationOrchestrator:
                 self._save_deployment(
                     operation_id, spec, desired="ready", observed="stopped"
                 )
-        except Exception:
-            for spec in specs:
-                self._save_deployment(
-                    operation_id, spec, desired="ready", observed="unknown"
-                )
-            raise
+        except Exception as error:
+            failure = _as_operation_error(error)
+            problems, _ = self._roll_back(
+                operation_id, progress, "Restoring the deployments after a failed stop."
+            )
+            if problems:
+                raise OperationError(
+                    failure.code,
+                    f"{_sentences([failure.message])} The deployments could not be "
+                    f"restored: {_sentences(problems)}",
+                    failure.remediation,
+                ) from None
+            raise MaintenanceStopUndone(
+                failure.code,
+                f"{_sentences([failure.message])} The deployments serve again.",
+                failure.remediation,
+            ) from None
 
     def restore_after_maintenance(
         self, operation_id: str, specs: Sequence[DeploymentSpec]
@@ -279,7 +295,11 @@ class OperationOrchestrator:
             "restore_preflight_started",
             "Running the restored profiles' preflight checks.",
         )
-        self._require_preflight(specs)
+        try:
+            self._require_preflight(specs)
+        except PreflightFailed:
+            # One lost SSH answer must not leave the deployments down.
+            self._require_preflight(specs)
         placements = [(spec, require_canary_request(spec)) for spec in specs]
         started: list[_Rank] = []
         try:
@@ -610,19 +630,14 @@ class OperationOrchestrator:
             message="Stopping conflicting managed deployments on "
             f"{', '.join(node_ids)}.",
         )
-        progress.unstopped = sorted(ranks, key=_serving_first)
-        # A stop can take effect and then lose its SSH response.
-        progress.mutated = True
-        for rank in list(progress.unstopped):
-            progress.failed_stop = rank
-            _require_ok(
-                self._stop_gracefully(rank.spec, rank.assignment.node_id),
-                "Verify the named unit and stop it safely before starting "
-                "another model.",
-            )
-            progress.failed_stop = None
-            progress.unstopped.remove(rank)
-            self.heartbeat(operation_id)
+        self._stop_ranks(
+            operation_id,
+            ranks,
+            progress,
+            force=False,
+            remediation="Verify the named unit and stop it safely before starting "
+            "another model.",
+        )
 
     def _verify_released_before_start(
         self,
@@ -677,35 +692,11 @@ class OperationOrchestrator:
         original_error: OperationError,
     ) -> OperationRecord:
         """Stop the partial new deployment and restore the replaced ones."""
-        problems: list[str] = []
-        stopped = not progress.started
-        unrestored = list(progress.replaced)
-        try:
-            self.journal.advance(
-                operation_id,
-                phase=OperationPhase.ROLLING_BACK,
-                code="rollback_started",
-                message="Cleaning up partial deployment and restoring prior placement.",
-            )
-            self._stop_started_ranks(operation_id, progress.started, problems)
-            stopped = not problems
-            if progress.failed_stop is not None:
-                self._await_failed_stop(operation_id, progress.failed_stop)
-            for previous in progress.replaced:
-                try:
-                    self._restore_previous(operation_id, previous, progress.unstopped)
-                except OperationError as error:
-                    problems.append(error.message)
-                else:
-                    unrestored.remove(previous)
-        except Exception as error:
-            # Rollback must report any uncertainty, never hide it.
-            problems.append(_as_operation_error(error).message)
-
-        for previous in unrestored:
-            self._save_deployment(
-                operation_id, previous, desired="ready", observed="unknown"
-            )
+        problems, stopped = self._roll_back(
+            operation_id,
+            progress,
+            "Cleaning up partial deployment and restoring prior placement.",
+        )
         # A load can restart its own deployment, whose record is settled above.
         if spec.deployment_id not in {item.deployment_id for item in progress.replaced}:
             self._save_deployment(
@@ -739,6 +730,44 @@ class OperationOrchestrator:
                 **evidence,
             },
         )
+
+    def _roll_back(
+        self, operation_id: str, progress: _Progress, message: str
+    ) -> tuple[list[str], bool]:
+        """Stop the started ranks, then restore the replaced deployments.
+
+        Returns every problem, and whether the started ranks are proven stopped.
+        """
+        problems: list[str] = []
+        stopped = not progress.started
+        unrestored = list(progress.replaced)
+        try:
+            self.journal.advance(
+                operation_id,
+                phase=OperationPhase.ROLLING_BACK,
+                code="rollback_started",
+                message=message,
+            )
+            self._stop_started_ranks(operation_id, progress.started, problems)
+            stopped = not problems
+            if progress.failed_stop is not None:
+                self._await_failed_stop(operation_id, progress.failed_stop)
+            for previous in progress.replaced:
+                try:
+                    self._restore_previous(operation_id, previous, progress.unstopped)
+                except OperationError as error:
+                    problems.append(error.message)
+                else:
+                    unrestored.remove(previous)
+        except Exception as error:
+            # Rollback must report any uncertainty, never hide it.
+            problems.append(_as_operation_error(error).message)
+
+        for previous in unrestored:
+            self._save_deployment(
+                operation_id, previous, desired="ready", observed="unknown"
+            )
+        return problems, stopped
 
     def _await_failed_stop(self, operation_id: str, rank: _Rank) -> None:
         """Give a stop whose answer was lost its own timeout to take effect.
@@ -838,9 +867,7 @@ class OperationOrchestrator:
             code="stopping_deployment",
             message="Stopping serving roles before worker roles.",
         )
-        # A failed stop may have been partly applied, so it is not retry-safe.
-        progress.mutated = True
-        self._stop_ranks(operation_id, ranks)
+        self._stop_ranks(operation_id, ranks, progress)
         self.journal.advance(
             operation_id,
             phase=OperationPhase.VERIFYING_STOPPED,
@@ -990,13 +1017,31 @@ class OperationOrchestrator:
                 remediation,
             )
 
-    def _stop_ranks(self, operation_id: str, ranks: Iterable[_Rank]) -> None:
-        """Stop the serving ranks, then the workers."""
-        for spec, assignment in sorted(ranks, key=_serving_first):
+    def _stop_ranks(
+        self,
+        operation_id: str,
+        ranks: Iterable[_Rank],
+        progress: _Progress,
+        *,
+        force: bool = True,
+        remediation: str = "Inspect the named unit. Do not use broad process matching.",
+    ) -> None:
+        """Stop the serving ranks, then the workers; track them in ``progress``.
+
+        With ``force``, a graceful stop that fails is followed by a forced one.
+        """
+        stop = self._stop_escalating if force else self._stop_gracefully
+        progress.unstopped = sorted(ranks, key=_serving_first)
+        # A stop can take effect and then lose its SSH response.
+        progress.mutated = True
+        for rank in list(progress.unstopped):
+            progress.failed_stop = rank
             _require_ok(
-                self._stop_escalating(spec, assignment.node_id),
-                "Inspect the named unit. Do not use broad process matching.",
+                stop(rank.spec, rank.assignment.node_id),
+                remediation,
             )
+            progress.failed_stop = None
+            progress.unstopped.remove(rank)
             self.heartbeat(operation_id)
 
     def _stop_started_ranks(

@@ -241,24 +241,25 @@ sequenceDiagram
    `starting` when no boot job runs except `plymouth-quit-wait.service`: on a
    node without a display, gdm never takes over from the boot splash, so that
    job never ends while everything a model needs runs.
-9. Restore the stopped deployments: run their preflight again, start workers
+9. Restore the stopped deployments: run their preflight again, a second time if
+   it fails, because one lost SSH answer is enough for that. Start workers
    before heads, wait for identity, health and the exact alias, run each
    enabled completion canary, and commit `ready`.
 
 Helper runs are polled every 10 seconds. `update_progress` events carry each
-node's step and `node_back_online` its new kernel and driver. Nothing is
+node's step and `node_back_online` its new kernel and driver. Nothing else is
 retried:
 
 | Failure | Deployments | Final state |
 | --- | --- | --- |
 | a refusal in steps 1 to 4, or a relay or tunnel failure before the stop (`relay_tunnel_failed`, `relay_failed`) | untouched | `failed` |
 | a download that fails or cannot start on any node, or exceeds 4 hours | untouched | `failed`, `update_download_failed` or `update_timeout` |
-| a stop that cannot be proven | not restored; nothing installed | `needs-attention` |
+| an error during the stop, expected or not; nothing is installed | restored at once if their nodes are proven idle, otherwise recorded `unknown` | `failed` if they serve again, otherwise `needs-attention` |
 | an install that fails, cannot start or ends without a readable result on a node | restored; that node is not rebooted, the others are | `needs-attention`, `update_install_failed` |
 | a node refuses its reboot | restored; the other nodes are rebooted | `needs-attention`, `node_reboot_refused` |
 | install exceeds 2 hours, or a rebooted node is not back within 45 minutes | not restored | `needs-attention`, `update_timeout` or `node_reboot_timeout` |
 | restore fails | the ranks it started are stopped and verified; desired stays `ready` | `needs-attention`, `update_restore_failed` |
-| an unexpected error during the stop or the restore, such as a failed journal write | recorded `unknown`; ranks that run keep running | `needs-attention`, `internal_error` |
+| an unexpected error during the restore, such as a failed journal write | recorded `unknown`; ranks that run keep running | `needs-attention`, `internal_error` |
 
 When the deployments were not restored, load the previous profile once every
 node is back. Quitting the controller does not stop a helper run on the
