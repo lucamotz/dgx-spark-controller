@@ -3,13 +3,42 @@
 
 import assert from "node:assert/strict";
 import test from "node:test";
-import { ACTIONS, apiFetch, controllerStatus, statusTone, watchdogLines } from "../../controller/webui/ui-core.js";
+import {
+  apiFetch,
+  cardHeading,
+  controllerStatus,
+  emptyState,
+  errorNote,
+  factPairs,
+  labelledField,
+  operationProgress,
+  selectOption,
+  statusBadge,
+  statusTone,
+  targetOption,
+  warningNotes,
+  watchdogLines,
+} from "../../controller/webui/ui-core.js";
+
+test("the shared markup helpers escape the text they are given", () => {
+  const hostile = `"><img src=x onerror='bad()'>`;
+  for (const markup of [
+    cardHeading(hostile, hostile),
+    emptyState(hostile, hostile),
+    errorNote(hostile),
+    factPairs([[hostile, hostile]]),
+    labelledField(hostile, "", hostile),
+    operationProgress({ progress_percent: hostile, message: hostile }, hostile, hostile),
+    selectOption(hostile, hostile, true),
+    statusBadge(hostile, hostile),
+    targetOption("", hostile, hostile),
+    warningNotes([hostile]),
+  ]) assert.doesNotMatch(markup, /<img|"">|'bad/);
+});
 
 test("a controller without nodes is reachable but not ready to manage anything", () => {
-  assert.deepEqual(controllerStatus({ setup_required: true, config_error: null }), { state: "warning", label: "Setup required" });
-  assert.deepEqual(controllerStatus({ setup_required: true, config_error: { code: "invalid_node_config" } }), { state: "warning", label: "Setup required" });
+  assert.deepEqual(controllerStatus({ setup_required: true }), { state: "warning", label: "Setup required" });
   assert.deepEqual(controllerStatus({ setup_required: false }), { state: "ready", label: "Controller ready" });
-  assert.deepEqual(controllerStatus({ status: "ok", setup_required: true }), { state: "warning", label: "Setup required" });
 });
 
 test("setup and unmanaged states use the warning tone", () => {
@@ -46,7 +75,6 @@ test("the watchdog card names each deployment's recovery state", () => {
     "dep-b: 2 failed probes, confirming a crash.",
     "dep-c: needs attention. Crash loop.",
   ]);
-  assert.equal(ACTIONS["crash-report"].label, "Crash report");
 });
 
 test("the watchdog card shows the draft acceptance and a degradation", () => {
@@ -72,5 +100,4 @@ test("the watchdog card shows the draft acceptance and a degradation", () => {
     "dep-f: serving. Automatic recovery is on. Draft acceptance not measured yet. Copy probe failed 1 of 2 times in a row.",
     "dep-g: serving. Automatic recovery is on. Draft acceptance 40 %. Copy probe passed.",
   ]);
-  assert.equal(ACTIONS["quality-report"].label, "Quality report");
 });

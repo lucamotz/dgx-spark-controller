@@ -24,13 +24,11 @@ test("progress markup is escaped and clamped to the total", () => {
 });
 
 test("the delete confirmation says what a delete removes", () => {
-  const local = deleteConfirmation({ generated_profile_ids: [], placement: { node_ids: ["spark-a"] } }, false);
-  assert.match(local, /local draft only/);
-  const prepared = deleteConfirmation({ generated_profile_ids: ["g-qwen3-8b-00aa11"], placement: { node_ids: ["spark-a", "spark-b"] } }, false);
-  assert.match(prepared, /1 generated profile and its recipe directories/);
-  assert.match(prepared, /weights and the vLLM image stay/);
-  const purge = deleteConfirmation({ generated_profile_ids: ["g-qwen3-8b-00aa11"], placement: { node_ids: ["spark-a", "spark-b"] } }, true);
-  assert.match(purge, /removes the downloaded weights and the vLLM image on 2 nodes/);
+  const placement = { node_ids: ["spark-a", "spark-b"] };
+  const prepared = { generated_profile_ids: ["g-qwen3-8b-00aa11"], placement };
+  assert.match(deleteConfirmation({ generated_profile_ids: [], placement }, false), /local draft only/);
+  assert.match(deleteConfirmation(prepared, false), /1 generated profile and its recipe directories.*weights and the vLLM image stay/);
+  assert.match(deleteConfirmation(prepared, true), /removes the downloaded weights and the vLLM image on 2 nodes/);
 });
 
 test("an earlier prepare that could not clean up routes the delete through the nodes", () => {
