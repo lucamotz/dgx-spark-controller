@@ -182,6 +182,14 @@ class ConfigContractTests(unittest.TestCase):
                 (root / ".a-x1y2z3.json").write_text(leftover, encoding="utf-8")
                 self.assertEqual((load_profile(PROFILE_PATH),), load_profiles(root))
 
+    def test_a_missing_profile_directory_counts_as_empty(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / "missing"
+            link = Path(directory) / "link"
+            link.symlink_to(missing)
+            self.assertEqual((), load_profiles(missing, link, allow_empty=True))
+            self.assertEqual(1, len(load_profiles(missing, PROFILE_PATH.parent)))
+
     def test_a_profile_directory_that_cannot_be_listed_is_named(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory) / "profiles"
