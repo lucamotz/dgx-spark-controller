@@ -186,3 +186,22 @@ test("the progress of a scan does not interrupt typing or move the focus", async
   await progress();
   assert.equal(page.activeElement?.dataset.setupAction, "cancel-scan");
 });
+
+test("a scan that cannot be cancelled says why", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const root = openPage(`<section id="page-setup"></section>`).querySelector("#page-setup");
+  const scan = { id: "scan-1", state: "running", targets: ["192.0.2.0/24"], progress: { done: 1, total: 4 }, candidates: [], error: null };
+  answerWith({
+    "GET /setup": { setup_required: true, nodes_file_exists: false, default_targets: ["192.0.2.0/24"], default_ssh_user: "operator", ssh_keys: [] },
+    "POST /setup/scans": { scan },
+    "POST /setup/scans/scan-1/cancel": () => new Error("The scan does not exist."),
+  });
+  const toasts = [];
+  mountSetup(root, { toast: (message) => toasts.push(message) });
+  await refreshSetup();
+  root.querySelector(`[data-setup-action="scan"]`).click();
+  await settle();
+  root.querySelector(`[data-setup-action="cancel-scan"]`).click();
+  await settle();
+  assert.deepEqual(toasts, ["The scan does not exist. Try again."]);
+});

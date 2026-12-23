@@ -388,7 +388,7 @@ export function switchStopEntries(targetIds, nodes) {
   return [...entries.values()];
 }
 
-export function copyText(text) {
+export async function copyText(text) {
   if (navigator.clipboard?.writeText) return navigator.clipboard.writeText(text);
   const textarea = document.createElement("textarea");
   textarea.value = text;
@@ -397,9 +397,9 @@ export function copyText(text) {
   textarea.style.opacity = "0";
   document.body.append(textarea);
   textarea.select();
-  document.execCommand("copy");
+  const copied = document.execCommand("copy");
   textarea.remove();
-  return Promise.resolve();
+  if (!copied) throw new Error("The browser refused the copy command.");
 }
 
 export function trapModalFocus(modal, event) {

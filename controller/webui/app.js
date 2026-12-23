@@ -162,8 +162,12 @@ function toast(message, tone = "neutral") {
 }
 
 async function copyWithToast(text, message) {
-  await copyText(text);
-  toast(message, "success");
+  try {
+    await copyText(text);
+    toast(message, "success");
+  } catch {
+    toast("The browser did not allow copying. Select the text and copy it with the keyboard.", "danger");
+  }
 }
 
 function showModal(backdrop, dialog) {
