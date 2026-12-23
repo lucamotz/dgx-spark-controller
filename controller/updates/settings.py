@@ -212,8 +212,7 @@ class SettingsStore:
         except (OSError, ValueError) as error:
             raise SettingsError(
                 "invalid_update_settings",
-                "The settings file is not readable UTF-8 JSON. Save the settings to "
-                "replace it.",
+                "The settings file is not readable UTF-8 JSON.",
             ) from error
         if not isinstance(value, Mapping):
             raise SettingsError("invalid_update_settings", "Malformed settings file.")
