@@ -120,6 +120,32 @@ class OperationJournalTests(unittest.TestCase):
                 message="Not permitted.",
             )
 
+    def test_finished_operation_refuses_a_second_end_and_later_events(self) -> None:
+        operation = self._operation("finished")
+        self.journal.claim_operation(operation.id)
+        ended = self.journal.finish(
+            operation.id,
+            state=OperationState.FAILED,
+            code="failed",
+            message="Expected failure.",
+            result={"rollback": "restored"},
+            error_code="expected",
+        )
+        events = self.journal.events(operation.id)
+
+        with self.assertRaisesRegex(OperationError, "cannot move"):
+            self.journal.finish(
+                operation.id,
+                state=OperationState.FAILED,
+                code="failed_again",
+                message="Another failure.",
+            )
+        with self.assertRaisesRegex(OperationError, "cannot move"):
+            self.journal.advance(operation.id, code="note", message="Too late.")
+
+        self.assertEqual(ended, self.journal.get_operation(operation.id))
+        self.assertEqual(events, self.journal.events(operation.id))
+
     def test_saving_a_deployment_again_keeps_its_first_created_at(self) -> None:
         first = DeploymentRecord(
             id="dep-a",
