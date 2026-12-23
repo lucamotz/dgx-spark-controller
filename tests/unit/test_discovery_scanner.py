@@ -16,10 +16,12 @@ import threading
 import time
 import unittest
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 from unittest import mock
 
 from discovery_fakes import assert_discovery_error
+from harness import InlineExecutor
 
 from controller.discovery import probes, scanner
 from controller.discovery.mdns import MdnsService
@@ -225,6 +227,13 @@ class ExpandTargetsTests(unittest.TestCase):
             expand_targets([*four, "10.0.16.0/22"])
 
 
+class LateShutdownExecutor(ThreadPoolExecutor):
+    """Behave as on a busy machine: the workers empty the queue before a shutdown."""
+
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        super().shutdown(wait=True)
+
+
 class FakeNetwork:
     """Thread-safe scripted probes for ``scan``."""
 
@@ -268,7 +277,7 @@ class FakeNetwork:
             return {"data": [{"id": "mimo-v2.6-flash"}]}
         return None
 
-    def mdns_browse(self) -> list[MdnsService]:
+    def mdns_browse(self, *, cancel: threading.Event) -> list[MdnsService]:
         """Return one service that names .3 and an out-of-scope address."""
         return [
             MdnsService(
@@ -344,7 +353,7 @@ class ScanTests(unittest.TestCase):
             read_banner=lambda *args: None,
             reverse_dns=lambda address: "dgx-b" if address == "10.0.0.100" else None,
             http_get_json=lambda url, timeout: None,
-            mdns_browse=list,
+            mdns_browse=lambda cancel: [],
         )
         self.assertEqual(
             [c.address for c in results], ["10.0.0.100", "10.0.0.9", "10.0.0.10"]
@@ -376,31 +385,72 @@ class ScanTests(unittest.TestCase):
     def test_cancel_during_phase_one(self) -> None:
         fake = FakeNetwork()
         cancel = threading.Event()
+        fourth_started = threading.Event()
         reported: list[int] = []
         connect = fake.connect
 
         def blocking_connect(address: str, port: int, timeout: float) -> bool:
-            # Later probes wait for the cancel, so none can finish before it.
+            # The cancel comes while the fourth probe runs, so that is the last one.
             if len(fake.connects) >= 3:
-                cancel.wait(5)
+                fourth_started.set()
+                cancel.wait(30)
             return connect(address, port, timeout)
 
         def progress(done: int, total: int) -> None:
             reported.append(done)
             if done >= 3:
+                fourth_started.wait(30)
                 cancel.set()
 
-        results = scan(
-            [ipaddress.IPv4Network("192.168.1.0/24")],
-            workers=1,
-            cancel=cancel,
-            progress=progress,
-            **{**fake.kwargs(), "connect": blocking_connect},
-        )
+        with mock.patch.object(scanner, "ThreadPoolExecutor", LateShutdownExecutor):
+            results = scan(
+                [ipaddress.IPv4Network("192.168.1.0/24")],
+                workers=1,
+                cancel=cancel,
+                progress=progress,
+                **{**fake.kwargs(), "connect": blocking_connect},
+            )
         self.assertEqual(3, reported[-1])
-        self.assertLess(len(fake.connects), 10)
+        self.assertEqual(4, len(fake.connects))
         self.assertEqual(fake.banner_calls, [])
         self.assertTrue(all(c.ssh_banner is None for c in results))
+
+    def probes_until_cancel(self, last: str) -> list[str]:
+        """Cancel during the first probe of kind ``last``; return all that started."""
+        cancel = threading.Event()
+        started: list[str] = []
+
+        def recorded(kind: str, probe: Callable[..., Any]) -> Callable[..., Any]:
+            def run(*args: Any, **kwargs: Any) -> Any:
+                started.append(f"port {args[1]}" if kind == "port" else kind)
+                if started[-1] == last:
+                    cancel.set()
+                return probe(*args, **kwargs)
+
+            return run
+
+        fake = FakeNetwork()
+
+        def inline_pool(*_args: Any, **_kwargs: Any) -> InlineExecutor:
+            return InlineExecutor()  # so the order of the probes is fixed
+
+        with mock.patch.object(scanner, "ThreadPoolExecutor", inline_pool):
+            scan(
+                [NET],
+                cancel=cancel,
+                connect=recorded("port", fake.connect),
+                read_banner=recorded("banner", fake.read_banner),
+                reverse_dns=recorded("reverse DNS", fake.reverse_dns),
+                http_get_json=recorded("models", fake.http_get_json),
+                mdns_browse=recorded("mDNS", fake.mdns_browse),
+            )
+        return started
+
+    def test_no_probe_starts_after_a_cancel(self) -> None:
+        for last in ("mDNS", "port 22", "reverse DNS", "banner", "port 8000", "models"):
+            with self.subTest(last=last):
+                started = self.probes_until_cancel(last)
+                self.assertEqual((last, 1), (started[-1], started.count(last)))
 
     def test_slow_reverse_dns_and_mdns_are_bounded(self) -> None:
         release = threading.Event()
@@ -410,7 +460,7 @@ class ScanTests(unittest.TestCase):
             release.wait(10)
             return "spark-1a2b"
 
-        def stuck_mdns() -> list[MdnsService]:
+        def stuck_mdns(*, cancel: threading.Event) -> list[MdnsService]:
             release.wait(10)
             return []
 

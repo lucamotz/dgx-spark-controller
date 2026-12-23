@@ -22,7 +22,7 @@ import unicodedata
 from collections.abc import Callable, Collection, Iterable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
-from typing import Any
+from typing import Any, Protocol
 
 from controller.discovery import mdns
 from controller.discovery.network import (
@@ -82,8 +82,11 @@ ConnectFn = Callable[[str, int, float], bool]
 BannerFn = Callable[[str, int, float], str | bytes | None]
 ReverseDnsFn = Callable[[str], str | None]
 HttpGetJsonFn = Callable[[str, float], Any]
-MdnsBrowseFn = Callable[[], list[mdns.MdnsService]]
 ProgressFn = Callable[[int, int], None]
+
+
+class MdnsBrowseFn(Protocol):
+    def __call__(self, *, cancel: threading.Event) -> list[mdns.MdnsService]: ...
 
 
 @dataclass(frozen=True)
@@ -290,6 +293,21 @@ class _Probes:
     timeout: float
 
 
+def _unless_cancelled[**P, T](
+    cancel: threading.Event, probe: Callable[P, T], skipped: T
+) -> Callable[P, T]:
+    """Make ``probe`` return ``skipped`` at once when the scan is cancelled.
+
+    Only the main thread drops the queued probes. On a busy machine that can take
+    long, and until then the workers would start every probe in the queue.
+    """
+
+    def run(*args: P.args, **kwargs: P.kwargs) -> T:
+        return skipped if cancel.is_set() else probe(*args, **kwargs)
+
+    return run
+
+
 def _find_ssh_hosts(
     pool: ThreadPoolExecutor,
     hosts: Sequence[str],
@@ -361,9 +379,11 @@ def _collect_evidence(
     return evidence
 
 
-def _start_mdns_browse(browse: MdnsBrowseFn) -> Future[list[mdns.MdnsService]]:
+def _start_mdns_browse(
+    browse: MdnsBrowseFn, cancel: threading.Event
+) -> Future[list[mdns.MdnsService]]:
     pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="discovery-mdns")
-    services = pool.submit(browse)
+    services = pool.submit(browse, cancel=cancel)
     pool.shutdown(wait=False)
     return services
 
@@ -410,7 +430,7 @@ def scan(
 
     Hosts with an open port 22 are probed further; mDNS only adds names to them.
     ``progress`` is called from the calling thread after each port-22 probe. After
-    a cancel the candidates learned so far are returned.
+    a cancel no further probe starts and the candidates learned so far are returned.
     """
     _validate_scan_options(timeout, workers)
     cancel = cancel or threading.Event()
@@ -418,9 +438,15 @@ def scan(
     progress(0, len(hosts))
     if not hosts or cancel.is_set():
         return []
-    probes = _Probes(connect, read_banner, reverse_dns, http_get_json, float(timeout))
+    probes = _Probes(
+        _unless_cancelled(cancel, connect, False),
+        _unless_cancelled(cancel, read_banner, None),
+        _unless_cancelled(cancel, reverse_dns, None),
+        _unless_cancelled(cancel, http_get_json, None),
+        float(timeout),
+    )
     mdns_deadline = time.monotonic() + MDNS_WAIT_SECONDS
-    mdns_services = _start_mdns_browse(mdns_browse)
+    mdns_services = _start_mdns_browse(mdns_browse, cancel)
 
     pool = ThreadPoolExecutor(
         _worker_limit(workers), thread_name_prefix="discovery-scan"

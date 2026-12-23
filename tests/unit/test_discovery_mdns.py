@@ -5,6 +5,7 @@
 
 import socket
 import struct
+import threading
 import unittest
 from collections.abc import Callable
 
@@ -339,6 +340,20 @@ class BrowseTests(unittest.TestCase):
         self.assertEqual(len(services), 10)
         self.assertTrue(all(s.host is None and s.port is None for s in services))
         self.assertEqual(len(sock.sent), 1 + mdns.MAX_FOLLOWUP_QUERIES)
+
+    def test_no_query_is_sent_after_a_cancel(self) -> None:
+        cancel = threading.Event()
+
+        def cancel_then_answer(query_id: int) -> bytes:
+            cancel.set()
+            return answer_with(ptr(WORKSTATION, INSTANCE))(query_id)
+
+        sock = FakeSocket([cancel_then_answer])
+        browse([WORKSTATION], socket_factory=lambda: sock, cancel=cancel)
+        self.assertEqual(1, len(sock.sent))
+        unused = FakeSocket([])
+        self.assertEqual([], browse(socket_factory=lambda: unused, cancel=cancel))
+        self.assertEqual([], unused.sent)
 
     def test_socket_failures_return_empty_or_partial(self) -> None:
         """Creation/send errors give ``[]``; a receive error keeps prior results."""
