@@ -21,12 +21,14 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from controller.discovery.commands import Runner, run_captured
+from controller.discovery.network import DiscoveryError
 from controller.domain import DEFAULT_SSH_PORT
 from controller.transport.script_output import decode_b64, parse_fields
 from controller.transport.ssh import batch_options
 
 PROBE_TIMEOUT_SECONDS = 25.0
 LINK_CHECK_TIMEOUT_SECONDS = 30.0
+MAX_LINK_CHECK_PEERS = 256
 
 PROBE_SCRIPT = r"""set -u
 emit() { printf '%s=%s\n' "$1" "$(printf '%s' "$2" | base64 -w0)"; }
@@ -460,14 +462,18 @@ def interpret_probe(target: SSHTarget, stdout: str) -> NodeIdentity:
     return replace(identity, warnings=_onboarding_warnings(identity))
 
 
+# All pings run at once, so the number of peers does not matter for the timeout. Each
+# result is one short write, which cannot mix with another. A ping ends by itself after
+# two seconds, so nothing keeps running on the node when the SSH session is lost.
 LINK_SCRIPT_TEMPLATE = """set -u
 for peer in {peers}; do
   if ping -c 2 -W 1 "$peer" >/dev/null 2>&1; then
     printf 'LINK %s ok\\n' "$peer"
   else
     printf 'LINK %s failed\\n' "$peer"
-  fi
+  fi &
 done
+wait
 """
 
 
@@ -478,17 +484,28 @@ def check_cluster_links(
     known_hosts_options: Sequence[str],
     runner: Runner = subprocess.run,
 ) -> dict[str, bool]:
-    """Ping peer cluster addresses from ``target``; a failed check reads as no link."""
-    addresses = [str(ipaddress.IPv4Address(peer)) for peer in peers[:16]]
-    if not addresses:
+    """Ping peer cluster addresses from ``target``; a failed check reads as no link.
+
+    The peers are what other nodes reported. The limit keeps a faulty one from making
+    ``target`` start thousands of processes, possibly while it serves a model.
+    """
+    if len(peers) > MAX_LINK_CHECK_PEERS:
+        raise DiscoveryError(
+            "too_many_cluster_addresses",
+            f"The other nodes report {len(peers)} cluster addresses, but one check "
+            f"takes at most {MAX_LINK_CHECK_PEERS}.",
+            "Correct the network settings of the node that reports too many, then "
+            "identify it again.",
+        )
+    results = {str(ipaddress.IPv4Address(peer)): False for peer in peers}
+    if not results:
         return {}
-    results = dict.fromkeys(addresses, False)
     try:
         completed = run_captured(
             runner,
             ssh_argv(target, known_hosts_options),
             timeout=LINK_CHECK_TIMEOUT_SECONDS,
-            input=LINK_SCRIPT_TEMPLATE.format(peers=" ".join(addresses)),
+            input=LINK_SCRIPT_TEMPLATE.format(peers=" ".join(results)),
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return results
