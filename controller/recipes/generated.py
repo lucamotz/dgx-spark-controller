@@ -17,7 +17,7 @@ from typing import Any
 
 from controller.config import ConfigError, load_profile
 from controller.domain import ModelProfile, ProfileOrigin
-from controller.paths import list_json_files, write_private_json
+from controller.paths import is_listed, list_json_files, write_private_json
 from controller.recipes.render import PREPARE_ID_RE, is_generated_profile_id
 from controller.recipes.spec import RecipeDraft
 
@@ -66,17 +66,9 @@ def read_profiles(directory: Path) -> tuple[dict[Path, ModelProfile], list[Path]
         try:
             profiles[path] = load_profile(path)
         except (ConfigError, ValueError, OSError):
-            if _is_listed(path):
+            if is_listed(path):
                 unreadable.append(path)
     return profiles, unreadable
-
-
-def _is_listed(path: Path) -> bool:
-    """Whether ``path`` was not deleted; also true for a link to a missing file."""
-    try:
-        return path in list_json_files(path.parent)
-    except OSError:
-        return True
 
 
 class GeneratedProfileStore:

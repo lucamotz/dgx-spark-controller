@@ -48,7 +48,7 @@ from controller.domain import (
     ScriptRunner,
     SSHConfig,
 )
-from controller.paths import list_json_files
+from controller.paths import is_listed, list_json_files
 
 NODE_SCHEMA_VERSION = 1
 PROFILE_SCHEMA_VERSION = 1
@@ -929,7 +929,7 @@ def load_profiles(
         try:
             profile = load_profile(path)
         except ConfigError:
-            if path.exists(follow_symlinks=False):
+            if is_listed(path):
                 raise
             # Deleted since the listing, for example together with its recipe.
             continue
