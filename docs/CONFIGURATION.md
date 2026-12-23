@@ -323,5 +323,5 @@ routes only.
    [state and error catalog](STATE_AND_ERROR_CATALOG.md) when behaviour or
    vocabulary changes.
 4. If the recipe builder emits the key, update `controller/recipes/render.py`
-   and `tests/unit/test_recipes.py`.
+   and `tests/unit/test_recipe_render.py`.
 5. Run the offline checks in [Testing](TESTING.md).
