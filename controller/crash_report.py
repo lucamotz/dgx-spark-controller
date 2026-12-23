@@ -54,6 +54,7 @@ from controller.resources import (
     readable_lines,
     redact_secrets,
     safe_text,
+    unread_node_message,
 )
 from controller.transport.base import NodeObservation, NodeTransport, UnitState
 
@@ -319,15 +320,15 @@ class CrashReporter:
         }
         # A rank whose GPU needs a reset may hang its observation, and the
         # report stops nothing on it anyway.
-        unreachable = [
-            node_id
+        unread = [
+            unread_node_message(node_id, observation.message)
             for node_id, observation in observations.items()
             if not observation.reachable and node_id not in faults
         ]
-        if unreachable:
+        if unread:
             raise OperationError(
                 "node_unreachable",
-                f"Nodes are unreachable: {', '.join(unreachable)}.",
+                " ".join(unread),
                 "The watchdog reports again once every node answers.",
             )
         return _Case(operation, record, spec, observations, faults)
