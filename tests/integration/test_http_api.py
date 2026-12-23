@@ -164,11 +164,13 @@ class HTTPAPITests(HTTPTestCase):
             ("OPTIONS", "nodes", None, {}, (405, "method_not_allowed")),
             ("GET", "operations?limit=101", None, {}, (400, "invalid_limit")),
             ("GET", "operations?limit=1&limit=2", None, {}, (400, "invalid_query")),
+            # More digits than Python converts, here and in a body.
+            ("GET", f"operations?limit={'9' * 5000}", None, {}, (400, "invalid_limit")),
             ("POST", "recover", b"{}", {}, (415, "invalid_content_type")),
             ("POST", "recover", b"{", json_type, (400, "invalid_json")),
             ("POST", "recover", b"[]", json_type, (400, "invalid_json")),
-            # More digits than Python converts, and deeper than Python 3.12 parses.
             ("POST", "recover", b"9" * 5000, json_type, (400, "invalid_json")),
+            # Deeper than Python 3.12 and 3.13 parse, and 3.14 on a small stack.
             ("POST", "recover", b"[" * 50_000, json_type, (400, "invalid_json")),
             ("POST", "reconcile", b'{"a":1}', json_type, (400, "invalid_request")),
             (

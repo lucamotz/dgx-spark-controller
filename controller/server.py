@@ -571,14 +571,14 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 "The operation limit must be a positive integer.",
                 "Use a limit between 1 and 100.",
             )
-        value = int(raw)
-        if not 1 <= value <= 100:
+        # Python refuses to convert a number of more than 4300 digits.
+        if len(raw) > 10 or not 1 <= int(raw) <= 100:
             raise ApplicationError(
                 "invalid_limit",
                 "The operation limit must be between 1 and 100.",
                 "Use a bounded operation limit.",
             )
-        return value
+        return int(raw)
 
     def _json(self, status: HTTPStatus, value: Mapping[str, Any]) -> None:
         text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
