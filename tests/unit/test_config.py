@@ -33,7 +33,9 @@ def _json(path: Path):
 
 
 class ConfigContractTests(unittest.TestCase):
-    def assert_code(self, context, code):
+    def assert_rejected(self, parse, document, code=ErrorCode.CONFIG_INVALID_VALUE):
+        with self.assertRaises(ConfigError) as context:
+            parse(document)
         self.assertIs(context.exception.code, code)
 
     def test_every_committed_example_loads(self):
@@ -68,41 +70,37 @@ class ConfigContractTests(unittest.TestCase):
     def test_unknown_keys_are_rejected_at_root_and_nested_levels(self):
         node_data = _json(NODES_PATH)
         node_data["unexpected"] = True
-        with self.assertRaises(ConfigError) as context:
-            parse_nodes_document(node_data)
-        self.assert_code(context, ErrorCode.CONFIG_UNKNOWN_KEY)
+        self.assert_rejected(
+            parse_nodes_document, node_data, ErrorCode.CONFIG_UNKNOWN_KEY
+        )
 
         profile_data = _json(PROFILE_PATH)
         profile_data["runner"]["arbitrary_command"] = "rm -rf /"
-        with self.assertRaises(ConfigError) as context:
-            parse_profile_document(profile_data)
-        self.assert_code(context, ErrorCode.CONFIG_UNKNOWN_KEY)
+        self.assert_rejected(
+            parse_profile_document, profile_data, ErrorCode.CONFIG_UNKNOWN_KEY
+        )
 
     def test_missing_and_wrong_type_are_rejected(self):
         node_data = _json(NODES_PATH)
         del node_data["nodes"][0]["ssh"]
-        with self.assertRaises(ConfigError) as context:
-            parse_nodes_document(node_data)
-        self.assert_code(context, ErrorCode.CONFIG_MISSING_KEY)
+        self.assert_rejected(
+            parse_nodes_document, node_data, ErrorCode.CONFIG_MISSING_KEY
+        )
 
         profile_data = _json(PROFILE_PATH)
         profile_data["node_count"] = True
-        with self.assertRaises(ConfigError) as context:
-            parse_profile_document(profile_data)
-        self.assert_code(context, ErrorCode.CONFIG_INVALID_VALUE)
+        self.assert_rejected(parse_profile_document, profile_data)
 
     def test_schema_version_is_explicit_and_fail_closed(self):
         data = _json(PROFILE_PATH)
         data["schema_version"] = 2
-        with self.assertRaises(ConfigError) as context:
-            parse_profile_document(data)
-        self.assert_code(context, ErrorCode.CONFIG_SCHEMA_UNSUPPORTED)
+        self.assert_rejected(
+            parse_profile_document, data, ErrorCode.CONFIG_SCHEMA_UNSUPPORTED
+        )
 
         data = _json(NODES_PATH)
         del data["schema_version"]
-        with self.assertRaises(ConfigError) as context:
-            parse_nodes_document(data)
-        self.assert_code(context, ErrorCode.CONFIG_MISSING_KEY)
+        self.assert_rejected(parse_nodes_document, data, ErrorCode.CONFIG_MISSING_KEY)
 
     def test_local_images_are_fail_closed(self):
         self.assertEqual((), load_local_images(ROOT / "absent.json"))
@@ -119,19 +117,14 @@ class ConfigContractTests(unittest.TestCase):
         ):
             with self.subTest(change=change):
                 data = {"schema_version": 1, "images": [{**image, **change}]}
-                with self.assertRaises(ConfigError) as context:
-                    parse_local_images_document(data)
-                self.assert_code(context, code)
-        with self.assertRaises(ConfigError) as context:
-            parse_local_images_document({"schema_version": 1, "images": [image, image]})
-        self.assert_code(context, ErrorCode.DUPLICATE_ID)
+                self.assert_rejected(parse_local_images_document, data, code)
+        data = {"schema_version": 1, "images": [image, image]}
+        self.assert_rejected(parse_local_images_document, data, ErrorCode.DUPLICATE_ID)
 
     def test_duplicate_node_ids_are_rejected(self):
         data = _json(NODES_PATH)
         data["nodes"].append(copy.deepcopy(data["nodes"][0]))
-        with self.assertRaises(ConfigError) as context:
-            parse_nodes_document(data)
-        self.assert_code(context, ErrorCode.DUPLICATE_ID)
+        self.assert_rejected(parse_nodes_document, data, ErrorCode.DUPLICATE_ID)
 
     def test_profile_directory_rejects_duplicate_ids(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -140,9 +133,7 @@ class ConfigContractTests(unittest.TestCase):
             (root / "a.json").write_text(json.dumps(payload), encoding="utf-8")
             (root / "b.json").write_text(json.dumps(payload), encoding="utf-8")
 
-            with self.assertRaises(ConfigError) as context:
-                load_profiles(root)
-            self.assert_code(context, ErrorCode.DUPLICATE_ID)
+            self.assert_rejected(load_profiles, root, ErrorCode.DUPLICATE_ID)
 
     def test_optional_defaults_are_applied_in_one_parser_boundary(self):
         data = _json(PROFILE_PATH)
@@ -162,9 +153,7 @@ class ConfigContractTests(unittest.TestCase):
     def test_auto_recover_needs_a_positive_attempt_budget(self):
         data = _json(PROFILE_PATH)
         data["auto_recover"]["max_attempts"] = 0
-        with self.assertRaises(ConfigError) as context:
-            parse_profile_document(data)
-        self.assert_code(context, ErrorCode.CONFIG_INVALID_VALUE)
+        self.assert_rejected(parse_profile_document, data)
 
     def test_quality_watch_needs_a_floor_and_auto_recover_to_recover(self):
         for name, change in (
@@ -196,9 +185,7 @@ class ConfigContractTests(unittest.TestCase):
             with self.subTest(name):
                 data = _json(PROFILE_PATH)
                 data["quality_watch"].update(change)
-                with self.assertRaises(ConfigError) as context:
-                    parse_profile_document(data)
-                self.assert_code(context, ErrorCode.CONFIG_INVALID_VALUE)
+                self.assert_rejected(parse_profile_document, data)
 
     def test_always_enforced_checks_cannot_be_disabled(self):
         for section, key in (
@@ -216,16 +203,12 @@ class ConfigContractTests(unittest.TestCase):
             with self.subTest(key):
                 data = _json(PROFILE_PATH)
                 data[section][key] = False
-                with self.assertRaises(ConfigError) as context:
-                    parse_profile_document(data)
-                self.assert_code(context, ErrorCode.CONFIG_INVALID_VALUE)
+                self.assert_rejected(parse_profile_document, data)
 
     def test_safety_hash_requirement_cannot_be_disabled_in_runner(self):
         data = _json(PROFILE_PATH)
         data["runner"]["require_sha256"] = False
-        with self.assertRaises(ConfigError) as context:
-            parse_profile_document(data)
-        self.assert_code(context, ErrorCode.CONFIG_INVALID_VALUE)
+        self.assert_rejected(parse_profile_document, data)
 
 
 if __name__ == "__main__":
