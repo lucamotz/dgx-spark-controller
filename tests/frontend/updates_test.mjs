@@ -117,3 +117,19 @@ test("the directory shown after a save is the one that the next save sends", asy
   await settle();
   assert.equal(requests.at(-1)[1].directory, shown);
 });
+
+test("a driver version that a node did not report is unknown", async () => {
+  const root = openPage(`<section id="page-updates"></section>`).querySelector("#page-updates");
+  const versions = { kernel_before: "7.0.0-1018-nvidia", kernel_after: "7.0.0-1019-nvidia", driver_before: "", driver_after: "580.178.04" };
+  answerWith({
+    "GET /updates": {
+      nodes: [node], checking: false, checked_at: null, check_error: null, active_operation_id: null,
+      last_operation: { id: "op-1", state: "succeeded", updated_at: "2026-12-23T09:00:00Z", result: { nodes: [{ node_id: "spark-a", packages: 3, firmware: null, rebooted: true, ...versions }] } },
+      settings: { enabled: false, weekdays: ["sun"], time: "03:00", source: "online", directory: null },
+      settings_error: null, schedule_error: null, next_run_at: null, timezone: "CET",
+    },
+  });
+  mountUpdates(root, { state: { page: "updates" }, toast: assert.fail });
+  await refreshUpdates();
+  assert.match(root.textContent, /kernel 7\.0\.0-1018-nvidia → 7\.0\.0-1019-nvidia · driver unknown → 580\.178\.04/);
+});

@@ -216,13 +216,18 @@ function resultCount(value, noun) {
   return value === null ? `? ${noun}s` : countLabel(value, noun);
 }
 
+// The driver version is empty when nvidia-smi gave no answer.
+function versionChange(before, after) {
+  return `${before || "unknown"} → ${after || "unknown"}`;
+}
+
 function nodeResultText(result) {
   return [
     resultCount(result.packages, "package"),
     resultCount(result.firmware, "firmware update"),
     ...(result.rebooted ? ["rebooted"] : []),
-    `kernel ${result.kernel_before} → ${result.kernel_after}`,
-    `driver ${result.driver_before} → ${result.driver_after}`,
+    `kernel ${versionChange(result.kernel_before, result.kernel_after)}`,
+    `driver ${versionChange(result.driver_before, result.driver_after)}`,
   ].join(" · ");
 }
 
