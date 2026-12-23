@@ -58,15 +58,17 @@ On every node (DGX OS, or another GB10 system such as the ASUS Ascent GX10):
 
 The wizard proposes scan targets from your local private networks. A network
 larger than a /22 is narrowed to the /24 that contains your own address. You
-can edit the list (comma- or space-separated, up to eight targets) or add a
-host by address or name and skip the scan.
+can edit the list (comma- or space-separated, up to eight targets), clear it to
+scan all local private networks, or add a host by address or name and skip the
+scan.
 
 The scan is bounded and read-only:
 
 - Every target must lie inside 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16,
   100.64.0.0/10 or 169.254.0.0/16 and hold at most 1,024 addresses (a /22).
   Other targets are rejected with `scan_target_not_private` or
-  `scan_target_too_large`. VPN, container and virtual-machine interfaces are
+  `scan_target_too_large`, and more than eight targets with
+  `invalid_scan_target`. VPN, container and virtual-machine interfaces are
   not proposed.
 - It TCP-connects to port 22 on every address, skipping this computer's own
   addresses. For hosts that answer, it reads the SSH identification banner,

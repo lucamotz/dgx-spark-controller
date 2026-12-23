@@ -39,6 +39,7 @@ from controller.paths import AppPaths, write_private_json
 MODEL_ROOT_RE = re.compile(r"/[A-Za-z0-9._/-]{1,200}\Z")
 IDENTITY_TTL_SECONDS = 30 * 60
 SCAN_RETENTION_SECONDS = 60 * 60
+MAX_REQUESTED_TARGETS = 8
 SAVE_NODE_KEYS = frozenset(
     {
         "host",
@@ -495,7 +496,15 @@ def _parse_targets(requested: Any) -> list[ipaddress.IPv4Network]:
         raise DiscoveryError(
             "invalid_scan_target", "targets must be a list of CIDR strings."
         )
-    return [network.validate_scan_target(item) for item in requested[:8]]
+    if len(requested) > MAX_REQUESTED_TARGETS:
+        raise DiscoveryError(
+            "invalid_scan_target",
+            f"One scan takes at most {MAX_REQUESTED_TARGETS} targets, "
+            f"but {len(requested)} were requested.",
+            "Clear the list to scan all local networks, or remove some networks and "
+            "scan them separately.",
+        )
+    return [network.validate_scan_target(item) for item in requested]
 
 
 def _require_targets(

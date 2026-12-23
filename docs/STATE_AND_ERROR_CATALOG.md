@@ -215,7 +215,7 @@ An operation created while the controller shuts down is cancelled with event
 
 | Code | Meaning |
 | --- | --- |
-| `invalid_scan_target`, `no_scan_target` | a target is not an IPv4 network or address; no private local network was found |
+| `invalid_scan_target`, `no_scan_target` | a target is not an IPv4 network or address, or there are more than eight; no private local network was found |
 | `scan_target_not_private`, `scan_target_too_large` | outside the private ranges; more than 1,024 addresses |
 | `scan_in_progress`, `scan_not_found`, `scan_failed` | one scan at a time; unknown scan ID; unexpected scan failure |
 | `invalid_host`, `invalid_port` | host or port rejected before anything runs |

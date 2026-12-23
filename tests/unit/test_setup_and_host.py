@@ -19,6 +19,7 @@ from harness import wait_until
 
 from controller.config import load_nodes
 from controller.discovery.hostkeys import KnownHostEntry
+from controller.discovery.network import LocalNetwork
 from controller.discovery.setup import (
     FakeDiscoveryBackend,
     RealDiscoveryBackend,
@@ -98,11 +99,26 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
                 (["8.8.8.0/24"], "scan_target_not_private"),
                 (["10.0.0.0/8"], "scan_target_too_large"),
                 ("10.0.0.0/24", "invalid_scan_target"),
+                ([f"10.0.{i}.0/24" for i in range(9)], "invalid_scan_target"),
                 ([], "no_scan_target"),
             ):
                 with self.subTest(targets=targets), assert_discovery_error(self, code):
                     self.setup.start_scan({"targets": targets})
         local_networks.assert_not_called()
+
+    def test_scan_accepts_eight_targets(self) -> None:
+        targets = [f"10.0.{i}.0/24" for i in range(8)]
+        self.assertEqual(
+            targets, self.setup.start_scan({"targets": targets})["targets"]
+        )
+
+    def test_scan_without_targets_covers_more_than_eight_local_networks(self) -> None:
+        networks = [
+            LocalNetwork(f"en{i}", f"10.0.{i}.5", f"10.0.{i}.0/24") for i in range(9)
+        ]
+        with patch.object(self.setup.backend, "local_networks", return_value=networks):
+            scan = self.setup.start_scan({})
+        self.assertEqual([item.network for item in networks], scan["targets"])
 
     def test_scan_finds_the_fake_sparks(self) -> None:
         scan_id = self.setup.start_scan({})["id"]
