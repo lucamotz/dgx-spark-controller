@@ -1,26 +1,23 @@
 import {
+  bindClicks,
   countLabel,
   emptyState,
   escapeHTML,
   formatBytes,
-  firstDefined,
   isNodeOnline,
+  selectOption,
   stateBadge,
   statusBadge,
   statusLabel,
+  targetOption,
 } from "./ui-core.js";
-
-// A profile may pin its placement to named nodes; null means any node.
-function profilePlacement(profile) {
-  return profile.node_ids.length ? profile.node_ids : null;
-}
 
 // "Qwen/Qwen3-8B @ b968826d on vLLM 0.31.0" for a recipe-generated profile.
 export function profileProvenance(profile) {
   const { provenance } = profile;
   if (!provenance.hf_repo) return null;
   const revision = provenance.hf_revision ? ` @ ${provenance.hf_revision.slice(0, 8)}` : "";
-  const runtime = firstDefined(provenance.vllm_version, provenance.vllm_release);
+  const runtime = provenance.vllm_version || provenance.vllm_release;
   return `${provenance.hf_repo}${revision}${runtime ? ` on vLLM ${runtime}` : ""}`;
 }
 
@@ -58,6 +55,48 @@ function hasReadyNode(model, nodes) {
   return nodes.some((node) => isNodeOnline(node) && nodePresence(model, node) !== "missing");
 }
 
+function modelCard(profile, model, nodes, loaded) {
+  // A profile without node_ids may run on any node.
+  const placed = profile.node_ids.length ? nodes.filter((node) => profile.node_ids.includes(node.id)) : nodes;
+  const presence = placed.map((node) => {
+    const state = nodePresence(model, node);
+    return `<span class="presence-dot" data-state="${escapeHTML(state)}" title="${escapeHTML(node.name)}: ${escapeHTML(statusLabel(state))}">${escapeHTML(node.name)}</span>`;
+  }).join("");
+  const available = hasReadyNode(model, nodes);
+  const facts = [
+    ["Alias", profile.alias],
+    ["Format", model.format],
+    ["Quantization", model.quantization || "—"],
+    ["Context", profile.context_length || "—"],
+    ...profileMemoryFacts(profile),
+    ["Mode", profile.mode],
+  ];
+  return `
+    <article class="model-card">
+      <div class="model-card-top">
+        <div>
+          <div class="model-type">${escapeHTML(profile.backend)} / ${escapeHTML(profile.mode)}</div>
+          <h2>${escapeHTML(profile.name)}</h2>
+        </div>
+        <div class="model-card-badges">
+          ${loaded ? statusBadge("Loaded", "success") : ""}
+          ${stateBadge(profile.origin)}
+        </div>
+      </div>
+      <p class="model-card-description">${escapeHTML(profileDescription(profile))}</p>
+      <dl class="model-facts">
+        ${facts.map(([label, value]) => `<div class="model-fact"><dt>${escapeHTML(label)}</dt><dd title="${escapeHTML(value)}">${escapeHTML(value)}</dd></div>`).join("")}
+      </dl>
+      <div class="presence-row">
+        <span class="presence-label">Node presence</span>
+        <span class="presence-dots">${presence || `<span class="presence-label">No nodes registered</span>`}</span>
+      </div>
+      <div class="model-card-footer">
+        <button class="button button-primary" type="button" data-profile-load="${escapeHTML(profile.id)}" ${available ? "" : "disabled"} title="${available ? "Open the deployment review" : "No compatible node is currently observed"}">Load profile</button>
+      </div>
+    </article>`;
+}
+
 export function renderModelCatalog(root, state, filter, onLoad) {
   const { profiles, models, nodes } = state;
   const loaded = loadedProfileIds(state.deployments);
@@ -72,48 +111,8 @@ export function renderModelCatalog(root, state, filter, onLoad) {
     root.innerHTML = emptyState("No matching profiles", "Profiles appear here when the controller has an allowlisted launch recipe to show.");
     return;
   }
-  root.innerHTML = cards.map(({ profile, model }) => {
-    const placement = profilePlacement(profile);
-    const placed = placement ? nodes.filter((node) => placement.includes(node.id)) : nodes;
-    const presence = placed.map((node) => ({ node, state: nodePresence(model, node) }));
-    const available = hasReadyNode(model, nodes);
-    const profileId = profile.id;
-    const facts = [
-      ["Alias", profile.alias],
-      ["Format", model.format],
-      ["Quantization", model.quantization || "—"],
-      ["Context", profile.context_length || "—"],
-      ...profileMemoryFacts(profile),
-      ["Mode", profile.mode],
-    ];
-    return `
-      <article class="model-card">
-        <div class="model-card-top">
-          <div>
-            <div class="model-type">${escapeHTML(profile.backend)} / ${escapeHTML(profile.mode)}</div>
-            <h2>${escapeHTML(profile.name)}</h2>
-          </div>
-          <div class="model-card-badges">
-            ${loaded.has(profileId) ? statusBadge("Loaded", "success") : ""}
-            ${stateBadge(profile.origin)}
-          </div>
-        </div>
-        <p class="model-card-description">${escapeHTML(profileDescription(profile))}</p>
-        <dl class="model-facts">
-          ${facts.map(([label, value]) => `<div class="model-fact"><dt>${escapeHTML(label)}</dt><dd title="${escapeHTML(value)}">${escapeHTML(value)}</dd></div>`).join("")}
-        </dl>
-        <div class="presence-row">
-          <span class="presence-label">Node presence</span>
-          <span class="presence-dots">
-            ${presence.length ? presence.map(({ node, state }) => `<span class="presence-dot" data-state="${escapeHTML(state)}" title="${escapeHTML(node.name)}: ${escapeHTML(statusLabel(state))}">${escapeHTML(node.name)}</span>`).join("") : `<span class="presence-label">No nodes registered</span>`}
-          </span>
-        </div>
-        <div class="model-card-footer">
-          <button class="button button-primary" type="button" data-profile-load="${escapeHTML(profileId)}" ${available ? "" : "disabled"} title="${available ? "Open the deployment review" : "No compatible node is currently observed"}">Load profile</button>
-        </div>
-      </article>`;
-  }).join("");
-  root.querySelectorAll("[data-profile-load]").forEach((button) => button.addEventListener("click", () => onLoad(button.dataset.profileLoad)));
+  root.innerHTML = cards.map(({ profile, model }) => modelCard(profile, model, nodes, loaded.has(profile.id))).join("");
+  bindClicks(root, "[data-profile-load]", ({ dataset }) => onLoad(dataset.profileLoad));
 }
 
 export function profileNodeCount(profile) {
@@ -127,47 +126,45 @@ export function compatibleTargetNodes(state, profileId) {
   const profile = state.profiles.find((item) => item.id === profileId);
   const online = state.nodes.filter(isNodeOnline);
   if (!profile) return online;
-  const placement = profilePlacement(profile);
-  if (placement) {
-    const compatible = online.filter((node) => placement.includes(node.id));
-    return compatible.length ? compatible : online;
-  }
-  const model = profileModel(profile, state.models);
-  if (!model.nodes.length) return online;
-  const compatibleIds = new Set(model.nodes.map((item) => item.id));
-  const compatible = online.filter((node) => compatibleIds.has(node.id));
+  const nodeIds = profile.node_ids.length
+    ? profile.node_ids
+    : profileModel(profile, state.models).nodes.map((node) => node.id);
+  const compatible = online.filter((node) => nodeIds.includes(node.id));
   return compatible.length ? compatible : online;
 }
 
 export function conflictWarning(conflicts) {
-  const names = conflicts.map(({ node }) => node.name || node.id);
-  const outside = conflicts.filter((entry) => entry.outsideSelection).map(({ node }) => node.name || node.id);
-  const extra = outside.length
-    ? ` ${outside.join(", ")} ${outside.length === 1 ? "is" : "are"} not selected but ${outside.length === 1 ? "runs" : "run"} part of the same deployment, which cannot keep running on only some of its nodes.`
-    : "";
+  const names = conflicts.map(({ node }) => node.name);
+  const outside = conflicts.filter((entry) => entry.outsideSelection).map(({ node }) => node.name);
+  let extra = "";
+  if (outside.length === 1) {
+    extra = ` ${outside[0]} is not selected but runs part of the same deployment, which cannot keep running on only some of its nodes.`;
+  } else if (outside.length) {
+    extra = ` ${outside.join(", ")} are not selected but run part of the same deployment, which cannot keep running on only some of its nodes.`;
+  }
   return `This will stop the active model on ${names.join(", ")}.${extra} I have reviewed the affected placement and want to continue.`;
 }
 
 export function deployFormMarkup({ profiles, profileId, profile, requiredCount, targets, targetNodeIds, conflicts, conflictConfirmed }) {
-  const profileOptions = profiles.length
-    ? profiles.map((item) => `<option value="${escapeHTML(item.id)}" ${item.id === profileId ? "selected" : ""}>${escapeHTML(item.name)} · ${escapeHTML(item.mode)}</option>`).join("")
-    : "<option>No profiles available</option>";
-  const targetOptions = targets.length
-    ? targets.map((node) => `<label class="target-option"><input type="checkbox" name="target-node" value="${escapeHTML(node.id)}" ${targetNodeIds.includes(node.id) ? "checked" : ""} /><span class="target-copy"><span class="target-name">${escapeHTML(node.name)}</span><span class="target-detail">${escapeHTML(node.address)} · ${escapeHTML(statusLabel(node.state))}</span></span></label>`).join("")
-    : emptyState("", "No compatible online nodes are currently observed.");
+  const profileOptions = profiles.map((item) => selectOption(item.id, `${item.name} · ${item.mode}`, item.id === profileId)).join("");
+  const targetOptions = targets.map((node) => targetOption(
+    `<input type="checkbox" name="target-node" value="${escapeHTML(node.id)}" ${targetNodeIds.includes(node.id) ? "checked" : ""} />`,
+    node.name,
+    `${node.address} · ${statusLabel(node.state)}`,
+  )).join("");
   return `
     <div class="field-group">
       <label class="field-label" for="deploy-profile-select">Model profile</label>
       <select class="select-input" id="deploy-profile-select" ${profiles.length ? "" : "disabled"}>
-        ${profileOptions}
+        ${profileOptions || "<option>No profiles available</option>"}
       </select>
       <p class="field-help">Only reviewed or recipe-generated profiles appear here. The browser cannot edit scripts, paths, flags, or SSH commands.</p>
     </div>
     <div class="field-group">
       <span class="field-label">Target placement</span>
-      <p class="field-help">Select exactly ${requiredCount} compatible ${requiredCount === 1 ? "node" : "nodes"} for this profile.</p>
+      <p class="field-help">Select exactly ${countLabel(requiredCount, "compatible node")} for this profile.</p>
       <div class="target-list">
-        ${targetOptions}
+        ${targetOptions || emptyState("", "No compatible online nodes are currently observed.")}
       </div>
     </div>
     ${profile ? `<div class="impact-card"><h3>What will happen</h3><p>Preflight <strong>${escapeHTML(profile.name)}</strong>, verify files and runtime, stop conflicting managed deployments on every node they use after all gates pass, then wait for the expected endpoint alias before marking ready.</p></div>` : ""}

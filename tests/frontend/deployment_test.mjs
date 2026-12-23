@@ -61,6 +61,11 @@ test("the switch warning names nodes outside the selection", () => {
     conflictWarning(switchToSpark1),
     "This will stop the active model on Spark 1, Spark 2. Spark 2 is not selected but runs part of the same deployment, which cannot keep running on only some of its nodes. I have reviewed the affected placement and want to continue.",
   );
+  const entry = (name, outsideSelection) => ({ node: { name }, outsideSelection });
+  assert.equal(
+    conflictWarning([entry("A", false), entry("B", true), entry("C", true)]),
+    "This will stop the active model on A, B, C. B, C are not selected but run part of the same deployment, which cannot keep running on only some of its nodes. I have reviewed the affected placement and want to continue.",
+  );
 });
 
 test("the load form escapes its markup and starts unconfirmed", () => {

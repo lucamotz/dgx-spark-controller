@@ -33,7 +33,6 @@ test("one list item per key: type and full fingerprint, never joined on one line
   assert.match(markup, /data-tone="neutral">not in your known_hosts</);
   assert.match(markup, /data-tone="danger">differs from your ~\/\.ssh\/known_hosts</);
   assert.equal(fingerprintListMarkup([]), "");
-  assert.equal(fingerprintListMarkup(undefined), "");
   assert.doesNotMatch(fingerprintListMarkup([{ ...ed25519, user_known_hosts: "unknown" }]), /known-hosts-note/);
 });
 

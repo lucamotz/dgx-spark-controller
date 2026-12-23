@@ -58,26 +58,23 @@
 
         <section class="content-section" aria-labelledby="nodes-heading">
           <div class="section-heading">
-            <div>
-              <h2 id="nodes-heading">Spark nodes</h2>
+            <h2 id="nodes-heading">Spark nodes</h2>
+            <div class="monitoring-controls">
+              <span class="section-meta" id="node-count">—</span>
+              <span class="monitor-status" id="monitor-status" role="status">Connecting monitor</span>
+              <button class="button button-secondary" type="button" id="monitor-toggle" aria-pressed="false">Pause monitoring</button>
             </div>
-            <div class="monitoring-controls"><span class="section-meta" id="node-count">—</span><span class="monitor-status" id="monitor-status" role="status">Connecting monitor</span><button class="button button-secondary" type="button" id="monitor-toggle" aria-pressed="false">Pause monitoring</button></div>
           </div>
           <p class="monitoring-caption">Memory is shared by CPU and GPU. Metrics update about every 10 seconds while this overview is visible.</p>
           <div class="node-grid" id="node-grid"></div>
         </section>
 
         <section class="content-section" aria-label="Recent activity">
-          <div>
-            <div class="section-heading compact-heading">
-              <div>
-                <h2>Recent operations</h2>
-              </div>
-              <button class="text-button" type="button" data-page-link="operations">View all <span aria-hidden="true">→</span></button>
-            </div>
-            <div class="recent-operation-list" id="recent-operation-list"></div>
+          <div class="section-heading compact-heading">
+            <h2>Recent operations</h2>
+            <button class="text-button" type="button" data-page-link="operations">View all <span aria-hidden="true">→</span></button>
           </div>
-
+          <div class="recent-operation-list" id="recent-operation-list"></div>
         </section>
         <p class="dashboard-footnote">Closing the app leaves remote models running. Use Unload to stop a deployment.</p>
       </section>
@@ -131,13 +128,7 @@
             </div>
             <div class="operation-list" id="operation-list" aria-live="polite"></div>
           </section>
-          <aside class="operation-detail-panel" id="operation-detail" aria-live="polite">
-            <div class="empty-detail">
-              <span class="empty-detail-mark" aria-hidden="true">⌁</span>
-              <h2>Select an operation</h2>
-              <p>Progress, phase notes, and redacted log tails will appear here.</p>
-            </div>
-          </aside>
+          <aside class="operation-detail-panel" id="operation-detail" aria-live="polite"></aside>
         </div>
       </section>
 
