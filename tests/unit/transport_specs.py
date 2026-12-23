@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Deployment specs and cluster recipes shared by the managed SSH tests.
+"""Specs, cluster recipes and probe outputs shared by the managed SSH tests.
 
 ``tests/fixtures/remote_scripts/`` pins the scripts rendered from these values.
 Paths with a space or a quote prove that the scripts quote them.
@@ -18,6 +18,31 @@ from controller.transport.managed_ssh import ClusterScriptRecipe
 HEAD = NodeAssignment("spark-1", "head")
 WORKER = NodeAssignment("spark-2", "worker")
 SINGLE = NodeAssignment("spark-1")
+
+# What the two observation probes print when nothing runs on a node.
+NO_UNIT = "\n".join(
+    [
+        "UNIT=",
+        "ACTIVE=inactive",
+        "SUB=dead",
+        "PID=0",
+        "LEGACY_PID=0",
+        "HEALTH_CODE=000",
+        "MODELS_B64=",
+        "MEM_AVAILABLE=120000000000",
+        "FOREIGN_CONTAINERS=",
+        "HOST_GPU_PROCESSES=",
+    ]
+)
+NO_CONTAINER = "\n".join(
+    [
+        "CONTAINER_PRESENT=0",
+        "OWNER=",
+        "LAUNCHER_ACTIVE=inactive",
+        "LAUNCHER_SUB=dead",
+        "LAUNCHER_RESULT=",
+    ]
+)
 
 
 def cluster_recipe(**changes: Any) -> ClusterScriptRecipe:

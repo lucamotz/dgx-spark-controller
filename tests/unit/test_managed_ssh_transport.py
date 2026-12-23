@@ -9,13 +9,14 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from dataclasses import replace
 from pathlib import Path
 
 from harness import BashExecutor, install_stubs
 from transport_specs import (
     HEAD,
+    NO_CONTAINER,
     SINGLE,
     WORKER,
     cluster_recipe,
@@ -125,6 +126,9 @@ def _observation(*, managed=True, health=200, alias="example-model") -> str:
             "MEM_AVAILABLE=14000000000",
             "SWAP_TOTAL=17000000000",
             "SWAP_FREE=16500000000",
+            "FOREIGN_CONTAINERS=",
+            "HOST_GPU_PROCESSES=",
+            "FOREIGN_ENDPOINTS=",
             "UPTIME_SECONDS=1234",
         ]
     )
@@ -149,30 +153,30 @@ _VLLM_COMMAND = _vllm_command(
 def _cluster_output(
     *,
     command: str = _VLLM_COMMAND,
-    environment: list[str] | None = _CLUSTER_ENVIRONMENT,
+    environment: Sequence[str] = _CLUSTER_ENVIRONMENT,
     **fields: str,
 ) -> str:
     """Cluster probe output of a running, owned and healthy recipe container.
 
-    ``fields`` override single probe values; ``environment=None`` omits the
-    container environment entirely.
+    ``fields`` override single probe values.
     """
     values = {
         "CONTAINER_PRESENT": "1",
         "RUNNING": "true",
         "IMAGE": cluster_recipe().image_digest,
         "CMD_B64": _b64(command),
-        "ENV_B64": None if environment is None else _b64(json.dumps(environment)),
+        "ENV_B64": _b64(json.dumps(environment)),
         "OWNER": "dep-cluster-profile",
+        "LAUNCHER_ACTIVE": "active",
+        "LAUNCHER_SUB": "exited",
+        "LAUNCHER_RESULT": "success",
         "HEALTH_CODE": "200",
         "MODELS_B64": _models_b64("cluster-model"),
         "MEM_AVAILABLE": "20000000000",
         "SWAP_USED": "0",
         **fields,
     }
-    return "\n".join(
-        f"{key}={value}" for key, value in values.items() if value is not None
-    )
+    return "\n".join(f"{key}={value}" for key, value in values.items())
 
 
 def _exited_cluster_output(**changes) -> str:
@@ -184,9 +188,6 @@ def _exited_cluster_output(**changes) -> str:
             "CONTAINER_EXIT_CODE": "137",
             "HEALTH_CODE": "000",
             "MODELS_B64": "",
-            "LAUNCHER_ACTIVE": "active",
-            "LAUNCHER_SUB": "exited",
-            "LAUNCHER_RESULT": "success",
             **changes,
         }
     )
@@ -248,10 +249,25 @@ def _preflight_output(*passed: str, **fields: str) -> str:
     )
 
 
+def _with_field(output: str, key: str, value: str | None) -> str:
+    """Replace one ``KEY=`` line of a script's output; ``None`` removes it."""
+    lines = output.split("\n")
+    index = next(i for i, line in enumerate(lines) if line.startswith(f"{key}="))
+    lines[index : index + 1] = [] if value is None else [f"{key}={value}"]
+    return "\n".join(lines)
+
+
+def _unreadable_values(*, numbers=(), words=(), may_be_empty=()):
+    """Pair each required key with the values that must not count as an answer."""
+    yield from ((key, (None, "", "x", "inf", "nan", "-1", "0.5")) for key in numbers)
+    yield from ((key, (None, "")) for key in words)
+    yield from ((key, (None,)) for key in may_be_empty)
+
+
 def _run_with_stubs(bin_dir: Path, stubs: dict[str, str], script: str) -> str:
     """Run a remote script locally with ``stubs`` in place of the node's tools."""
     install_stubs(bin_dir, stubs)
-    executor = BashExecutor({"PATH": f"{bin_dir}:/usr/bin:/bin"})
+    executor = BashExecutor({"PATH": f"{bin_dir}:/usr/bin:/bin", "HOME": str(bin_dir)})
     return executor.run_script("spark-1", script, timeout_seconds=30).stdout
 
 
@@ -514,13 +530,36 @@ esac""",
                     executor = StubExecutor(
                         _preflight_output(SWAP_USED=str(swap_used)),
                         _idle_observation(),
-                        "CONTAINER_PRESENT=0",
+                        NO_CONTAINER,
                     )
                     checks = _cluster_transport(executor).preflight(
                         assignment.node_id, spec, assignment
                     )
                     swap = next(check for check in checks if check.name == "swap_bound")
                     self.assertEqual(swap_used == limit, swap.passed)
+
+    def test_preflight_refuses_swap_and_memory_it_cannot_read(self) -> None:
+        spec = replace(unit_spec(), minimum_free_memory_bytes=0)
+        for value in (None, "", "inf", "nan", "-1", "x"):
+            with self.subTest(value=value):
+                report = _with_field(
+                    _preflight_output(SWAP_USED="0"), "SWAP_USED", value
+                )
+                node = _with_field(_idle_observation(), "MEM_AVAILABLE", value)
+                transport, _ = _unit_transport(StubExecutor(report, node))
+                checks = {
+                    check.name: check
+                    for check in transport.preflight("spark-1", spec, SINGLE)
+                }
+                for name, key in (
+                    ("swap_bound", "SWAP_USED"),
+                    ("memory", "MEM_AVAILABLE"),
+                ):
+                    self.assertFalse(checks[name].passed)
+                    self.assertEqual(
+                        f"the node answered without a readable {key}",
+                        checks[name].message,
+                    )
 
     def test_start_and_stop_delegate_only_to_derived_named_unit(self) -> None:
         transport, runner = _unit_transport(StubExecutor())
@@ -601,7 +640,7 @@ esac""",
         recipe, spec = cluster_recipe(), cluster_spec()
         executor = StubExecutor(
             *("", "", "", "started"),
-            *(_idle_observation(), "CONTAINER_PRESENT=0"),
+            *(_idle_observation(), NO_CONTAINER),
             *("", "stopped", "", ""),
         )
         transport = _cluster_transport(executor, recipe)
@@ -656,6 +695,116 @@ esac""",
             self.assertFalse(marker.exists())
             self.assertFalse(legacy.exists())
             self.assertEqual("", run(read_owner))
+
+    def test_unreadable_unit_probe_is_neither_free_nor_ready(self) -> None:
+        for output in (_idle_observation(health=0, alias=""), _observation()):
+            for key, values in _unreadable_values(
+                numbers=("PID", "LEGACY_PID", "HEALTH_CODE", "MEM_AVAILABLE"),
+                words=("ACTIVE", "SUB"),
+                may_be_empty=(
+                    "UNIT",
+                    "MODELS_B64",
+                    "FOREIGN_CONTAINERS",
+                    "HOST_GPU_PROCESSES",
+                ),
+            ):
+                for value in values:
+                    with self.subTest(output[:40], key=key, value=value):
+                        broken = _with_field(output, key, value)
+                        transport, _ = _unit_transport(StubExecutor(broken))
+                        self.assert_not_observable(transport.observe("spark-1"), key)
+        transport, _ = _unit_transport(StubExecutor(""))
+        self.assert_not_observable(transport.observe("spark-1"), "UNIT")
+
+    def test_unreadable_cluster_probe_is_neither_free_nor_ready(self) -> None:
+        launcher = {
+            "words": ("CONTAINER_PRESENT", "LAUNCHER_ACTIVE", "LAUNCHER_SUB"),
+            "may_be_empty": ("OWNER", "LAUNCHER_RESULT"),
+        }
+        container = {
+            "numbers": ("HEALTH_CODE", "MEM_AVAILABLE"),
+            "words": (*launcher["words"], "RUNNING", "ENV_B64"),
+            "may_be_empty": (*launcher["may_be_empty"], "MODELS_B64"),
+        }
+        for output, keys in (
+            (NO_CONTAINER, launcher),
+            (_cluster_output(), container),
+            (_exited_cluster_output(), container),
+        ):
+            for key, values in _unreadable_values(**keys):
+                for value in values:
+                    with self.subTest(output[:40], key=key, value=value):
+                        observed = _observe_cluster(_with_field(output, key, value))
+                        self.assert_not_observable(observed, key)
+                        self.assertTrue(observed.facts["cluster_probe_failed"])
+        self.assertFalse(_observe_cluster("").reachable)
+
+    def assert_not_observable(self, observed: NodeObservation, key: str) -> None:
+        self.assertFalse(observed.reachable)
+        self.assertEqual(
+            f"the node answered without a readable {key}", observed.message
+        )
+        for deployment_id, alias in (
+            ("production", "example-model"),
+            ("dep-cluster-profile", "cluster-model"),
+        ):
+            self.assertFalse(observed.stopped_for(deployment_id, 0))
+            self.assertFalse(observed.ready_for(deployment_id, alias))
+
+    def test_unreadable_display_values_are_unknown_and_not_zero(self) -> None:
+        def observe_unit(output: str) -> NodeObservation:
+            return _unit_transport(StubExecutor(output))[0].observe("spark-1")
+
+        for observe, output, key, fact in (
+            (observe_unit, _idle_observation(), "MEM_TOTAL", "memory_total_bytes"),
+            (observe_unit, _idle_observation(), "SWAP_TOTAL", "swap_total_bytes"),
+            (observe_unit, _idle_observation(), "SWAP_TOTAL", "swap_used_bytes"),
+            (observe_unit, _idle_observation(), "SWAP_FREE", "swap_used_bytes"),
+            (observe_unit, _idle_observation(), "UPTIME_SECONDS", "uptime_seconds"),
+            (_observe_cluster, _cluster_output(), "SWAP_USED", "swap_used_bytes"),
+            (
+                _observe_cluster,
+                _exited_cluster_output(),
+                "CONTAINER_EXIT_CODE",
+                "container_exit_code",
+            ),
+        ):
+            for value in (None, "", "inf", "x"):
+                with self.subTest(key=key, fact=fact, value=value):
+                    observed = observe(_with_field(output, key, value))
+                    self.assertTrue(observed.reachable)
+                    self.assertIsNone(observed.facts[fact])
+
+    @unittest.skipUnless(shutil.which("bash"), "bash is required")
+    def test_observe_scripts_print_everything_that_an_idle_node_needs(self) -> None:
+        executor = StubExecutor(_idle_observation(), NO_CONTAINER)
+        _cluster_transport(executor).observe("spark-1")
+        for swap in (8, 0):
+            with self.subTest(swap=swap), tempfile.TemporaryDirectory() as directory:
+                meminfo = Path(directory) / "meminfo"
+                meminfo.write_text(
+                    "MemTotal: 125000000 kB\nMemAvailable: 120000000 kB\n"
+                    f"SwapTotal: {swap} kB\nSwapFree: {swap} kB\n"
+                )
+                # Without docker, nvidia-smi and a user manager.
+                stubs = {
+                    "awk": f"""for arg in "$@"; do last=$arg; done
+if [ "$last" = /proc/meminfo ]; then set -- "$1" {meminfo}; fi
+exec /usr/bin/awk "$@\"""",
+                    "curl": "for arg; do case $arg in *http_code*) printf 000 ;; "
+                    "esac; done; exit 7",
+                    "docker": "exit 1",
+                    "systemctl": "exit 1",
+                    "pgrep": "exit 1",
+                    "base64": _BASE64_STUB,
+                }
+                outputs = [
+                    _run_with_stubs(Path(directory), stubs, script)
+                    for script in executor.scripts
+                ]
+                observed = _cluster_transport(StubExecutor(*outputs)).observe("spark-1")
+                self.assertTrue(observed.stopped_for("production", 1), observed)
+                self.assertEqual(swap * 1024, observed.facts["swap_total_bytes"])
 
     def test_failed_cluster_probe_cannot_report_idle(self) -> None:
         idle = _idle_observation(health=0, alias="")
@@ -748,7 +897,7 @@ esac""",
         self,
     ) -> None:
         observed = _observe_cluster(
-            _cluster_output(environment=None, IMAGE_ID="sha256:" + "9" * 64),
+            _cluster_output(environment=[], IMAGE_ID="sha256:" + "9" * 64),
             _identity_recipe(
                 required_environment={
                     "VLLM_HEAD_IMAGE_ID": "sha256:" + "1" * 64,
@@ -782,7 +931,7 @@ esac""",
             RECIPE_COMMIT_B64=_b64("abc123"),
             SWAP_USED="0",
         )
-        executor = StubExecutor(preflight, _idle_observation(), "CONTAINER_PRESENT=0")
+        executor = StubExecutor(preflight, _idle_observation(), NO_CONTAINER)
 
         checks = _cluster_transport(executor).preflight("spark-1", cluster_spec(), HEAD)
 
@@ -802,7 +951,7 @@ esac""",
             RECIPE_COMMIT_B64=_b64("stale123"),
             SWAP_USED="0",
         )
-        executor = StubExecutor(preflight, _idle_observation(), "CONTAINER_PRESENT=0")
+        executor = StubExecutor(preflight, _idle_observation(), NO_CONTAINER)
 
         checks = _cluster_transport(executor).preflight(
             "spark-2", cluster_spec(), WORKER
@@ -884,7 +1033,7 @@ esac""",
     def test_cluster_recovery_rejects_mismatched_container_identity(self) -> None:
         mismatch = _cluster_output(
             command="[]",
-            environment=None,
+            environment=[],
             IMAGE="unreviewed/image:latest",
             OWNER="",
             HEALTH_CODE="000",
@@ -931,14 +1080,16 @@ esac""",
     def test_cluster_recovery_fails_closed_when_identity_probe_is_unreachable(
         self,
     ) -> None:
-        executor = StubExecutor(SSHExecutionError("simulated identity probe outage"))
-        transport = _cluster_transport(executor)
+        for answer in (SSHExecutionError("simulated identity probe outage"), ""):
+            with self.subTest(answer=answer):
+                executor = StubExecutor(answer)
+                transport = _cluster_transport(executor)
 
-        result = transport.recover(cluster_spec())
+                result = transport.recover(cluster_spec())
 
-        self.assertFalse(result.ok)
-        self.assertEqual("node_unreachable", result.code)
-        self.assertEqual(1, len(executor.scripts))
+                self.assertFalse(result.ok)
+                self.assertEqual("node_unreachable", result.code)
+                self.assertEqual(1, len(executor.scripts))
 
     def test_per_node_recipe_starts_and_stops_each_rank_on_its_own_node(self) -> None:
         executor = StubExecutor("", "", "started", "", "", "started", "", "stopped", "")
