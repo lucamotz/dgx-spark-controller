@@ -493,7 +493,8 @@ def settings_from_mapping(
         raise RecipeError("invalid_setting", f"Unknown recipe setting {unknown[0]!r}.")
     current = asdict(base or RecipeSettings())
     for key, item in value.items():
-        if key in NAME_SETTINGS and item in {"", None}:
+        # start.sh leaves an option out when its value is "none".
+        if key in NAME_SETTINGS and item in {"", "none", None}:
             item = None
         if (
             key == "gpu_memory_utilization"
