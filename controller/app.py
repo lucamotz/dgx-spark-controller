@@ -594,10 +594,8 @@ class ControllerApplication:
         proceed: Callable[[], bool],
     ) -> None:
         if refusal := self._recovery_refusal(spec, report, proceed):
-            self.journal.cancel_queued(
-                recover_id,
-                code="recovery_not_started",
-                message=f"{refusal} Nothing was stopped.",
+            self._finish_cancelled(
+                recover_id, "recovery_not_started", f"{refusal} Nothing was stopped."
             )
             return
         recovered = self.orchestrator.run(recover_id)
@@ -642,10 +640,10 @@ class ControllerApplication:
         require_idempotency_key(idempotency_key)
         self._require_public_id(operation_id, "operation")
         self._operation(operation_id)
-        record = self.journal.cancel_queued(
+        record = self._finish_cancelled(
             operation_id,
-            code="operation_cancelled",
-            message="Operation cancelled before any remote lifecycle work started.",
+            "operation_cancelled",
+            "Operation cancelled before any remote lifecycle work started.",
         )
         if not record.state.terminal:
             raise ApplicationError(
@@ -704,10 +702,10 @@ class ControllerApplication:
             ) from error
         if created and not self._schedule(operation.id, runner):
             # Never leave work queued that no worker will run.
-            self.journal.cancel_queued(
+            self._finish_cancelled(
                 operation.id,
-                code="queued_operation_interrupted",
-                message="The controller was shutting down, so nothing started.",
+                "queued_operation_interrupted",
+                "The controller was shutting down, so nothing started.",
             )
             raise ApplicationError(
                 "controller_shutting_down",
@@ -750,6 +748,12 @@ class ControllerApplication:
             finally:
                 with self._mutex:
                     self._scheduled_runs -= 1
+
+    def _finish_cancelled(
+        self, operation_id: str, code: str, message: str
+    ) -> OperationRecord:
+        """Cancel an operation that no worker has claimed; return any other as it is."""
+        return self.journal.cancel_queued(operation_id, code=code, message=message)
 
     def _fail_unfinished(
         self, operation_id: str, code: str, message: str, remediation: str
@@ -838,10 +842,10 @@ class ControllerApplication:
             for queued in self.journal.list_operations(states=[OperationState.QUEUED]):
                 if queued.action in RECIPE_ACTIONS:
                     continue
-                self.journal.cancel_queued(
+                self._finish_cancelled(
                     queued.id,
-                    code="queued_operation_interrupted",
-                    message="Controller restart cancelled work that had not started.",
+                    "queued_operation_interrupted",
+                    "Controller restart cancelled work that had not started.",
                 )
             self.refresh_observations()
         except Exception:
