@@ -317,17 +317,13 @@ class ResolveReleaseImageTests(unittest.TestCase):
         self.assertIsInstance(image, RuntimeImage)
         self.assertEqual([f"{TAG_URL}v0.31.0"], upstream.urls)
         self.assertEqual(
-            ("vllm/vllm-openai", "v0.31.0", "v0.31.0", "default"),
-            (image.repository, image.tag, image.release_tag, image.cuda_variant),
+            ("v0.31.0", "v0.31.0", "default"),
+            (image.tag, image.release_tag, image.cuda_variant),
         )
         self.assertEqual(
             (INDEX_V0310, ARM64_V0310), (image.index_digest, image.arm64_digest)
         )
         self.assertEqual(f"{IMAGE_REPOSITORY}@{ARM64_V0310}", image.reference)
-        self.assertEqual("2026-10-04T01:11:23.53217Z", image.last_updated)
-        data = image.to_dict()
-        self.assertEqual(json.loads(json.dumps(data)), data)
-        self.assertEqual(ARM64_V0310, data["arm64_digest"])
 
     def test_cuda_variant_selects_suffixed_tag(self):
         _, image = self._resolve(
@@ -451,13 +447,6 @@ class ResolveReleaseImageTests(unittest.TestCase):
                 self._resolve({f"{TAG_URL}v0.31.0": data})
             self.assertEqual("upstream_unavailable", context.exception.code)
 
-    def test_malformed_last_updated_is_dropped(self):
-        for value in (None, 5, "yesterday", "2026-10-04"):
-            data = dict(fixture("dockerhub_tag_v0.31.0.json"), last_updated=value)
-            with self.subTest(value=value):
-                _, image = self._resolve({f"{TAG_URL}v0.31.0": data})
-                self.assertIsNone(image.last_updated)
-
     def test_upstream_errors_propagate(self):
         for code in ("upstream_rate_limited", "upstream_unavailable"):
             upstream = RouteGetJson({f"{TAG_URL}v0.31.0": CatalogError(code, "x")})
@@ -467,7 +456,7 @@ class ResolveReleaseImageTests(unittest.TestCase):
 
     def test_junk_values_never_escape_as_python_errors(self):
         base = fixture("dockerhub_tag_v0.31.0.json")
-        for key in ("name", "digest", "images", "last_updated"):
+        for key in ("name", "digest", "images"):
             for junk in JUNK:
                 self._attempt(dict(base, **{key: copy.deepcopy(junk)}))
         for key in ("architecture", "os", "variant", "digest"):

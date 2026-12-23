@@ -87,18 +87,12 @@ class VllmRelease:
 class RuntimeImage:
     """A ``vllm/vllm-openai`` tag resolved to ``reference``, its arm64 manifest."""
 
-    repository: str
     tag: str
     release_tag: str
     cuda_variant: str
     index_digest: str
     arm64_digest: str
     reference: str
-    last_updated: str | None
-
-    def to_dict(self) -> dict[str, Any]:
-        """Every field, ready for JSON."""
-        return asdict(self)
 
 
 def _github_shape_error(detail: str) -> CatalogError:
@@ -385,14 +379,11 @@ def resolve_release_image(
     if not _is_digest(index_digest):
         raise _docker_shape_error("the tag digest is missing or malformed")
     arm64_digest = _arm64_digest(data.get("images"), docker_tag)
-    last_updated = data.get("last_updated")
     return RuntimeImage(
-        repository=IMAGE_REPOSITORY,
         tag=docker_tag,
         release_tag=release_tag,
         cuda_variant=cuda_variant,
         index_digest=index_digest,
         arm64_digest=arm64_digest,
         reference=f"{IMAGE_REPOSITORY}@{arm64_digest}",
-        last_updated=last_updated if _is_utc_timestamp(last_updated) else None,
     )
