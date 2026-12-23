@@ -381,6 +381,42 @@ class ManagedSSHTransportTests(unittest.TestCase):
             with self.subTest(body[:40]):
                 self.assertEqual(empty, observe(body))
 
+    def test_failed_unit_does_not_hide_a_workload(self) -> None:
+        failed = (
+            _idle_observation(health=0, alias="")
+            .replace("UNIT=", "UNIT=dgx-model-production.service")
+            .replace("ACTIVE=inactive", "ACTIVE=failed")
+            .replace("SUB=dead", "SUB=failed")
+        )
+        for key, value, workload in (
+            ("LEGACY_PID", "0", False),
+            ("LEGACY_PID", "99", True),
+            ("FOREIGN_CONTAINERS", " hand-started-vllm", True),
+            ("HOST_GPU_PROCESSES", " python3:4242", True),
+        ):
+            with self.subTest(key=key, value=value):
+                output = _with_field(failed, key, value)
+                transport, _ = _unit_transport(StubExecutor(output))
+
+                observed = transport.observe("spark-1")
+
+                self.assertFalse(observed.managed)
+                self.assertEqual(workload, observed.shows_workload)
+                self.assertEqual(not workload, observed.stopped_for("production", 0))
+                self.assertEqual(
+                    UnitState.RUNNING if workload else UnitState.FAILED,
+                    observed.unit_state,
+                )
+
+    def test_foreign_container_does_not_change_a_managed_unit(self) -> None:
+        output = _with_field(_observation(managed=True), "FOREIGN_CONTAINERS", " glm")
+        transport, _ = _unit_transport(StubExecutor(output))
+
+        observed = transport.observe("spark-1")
+
+        self.assertTrue(observed.ready_for("production", "example-model"))
+        self.assertEqual("", observed.message)
+
     def test_host_gpu_process_is_named_without_its_pid(self) -> None:
         output = (
             _idle_observation(alias="")

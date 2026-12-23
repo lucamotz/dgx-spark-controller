@@ -148,9 +148,7 @@ def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation
     deployment_id = _deployment_from_unit(unit)
     pid = required_int(fields, "PID")
     legacy_pid = required_int(fields, "LEGACY_PID")
-    state = _unit_state(
-        required_text(fields, "ACTIVE"), required_text(fields, "SUB"), legacy_pid
-    )
+    state = _unit_state(required_text(fields, "ACTIVE"), required_text(fields, "SUB"))
     aliases = _served_aliases(fields)
     managed = bool(
         unit
@@ -171,14 +169,16 @@ def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation
         ).split()
     )
     foreign_endpoints = _foreign_endpoints(fields.get("FOREIGN_ENDPOINTS", ""))
-    foreign_workload = not managed and bool(foreign_containers or host_gpu_processes)
-    if foreign_workload and state is UnitState.STOPPED:
-        # Report a GPU workload this controller did not start as a running
+    foreign_workload = not managed and bool(
+        legacy_pid or foreign_containers or host_gpu_processes
+    )
+    if foreign_workload and state in {UnitState.STOPPED, UnitState.FAILED}:
+        # Report a workload this controller did not start as a running
         # unmanaged process, so that every lifecycle gate refuses to start
-        # beside it or to stop it.
+        # beside it or to stop it. A failed unit must not hide it.
         state = UnitState.RUNNING
     message = ""
-    if legacy_pid and not managed:
+    if foreign_workload and legacy_pid:
         message = "unmanaged model process observed"
     elif foreign_workload:
         message = _foreign_workload_message(
@@ -441,7 +441,7 @@ def _launcher_only_observation(
     )
 
 
-def _unit_state(active: str, sub: str, legacy_pid: int) -> UnitState:
+def _unit_state(active: str, sub: str) -> UnitState:
     if active == "active" and sub == "running":
         return UnitState.RUNNING
     if active == "activating":
@@ -451,8 +451,6 @@ def _unit_state(active: str, sub: str, legacy_pid: int) -> UnitState:
         return UnitState.RUNNING
     if active == "failed":
         return UnitState.FAILED
-    if legacy_pid:
-        return UnitState.RUNNING
     return UnitState.STOPPED
 
 
