@@ -23,25 +23,15 @@ def start_parent_watchdog(
     server: Any,
     shutdown_started: threading.Event,
     *,
-    enabled: bool | None = None,
     getppid: Callable[[], int] = os.getppid,
     interval_seconds: float = 1.0,
 ) -> threading.Thread | None:
-    """Stop only the local service if its desktop-launcher parent disappears.
+    """Stop the local service, never a remote model, when the launcher is gone.
 
-    The launcher opts in through ``DGX_CONTROLLER_EXIT_WITH_PARENT=1``. Remote
-    inference is deliberately untouched; shutdown only ends the loopback HTTP
-    service and its local workers.
+    The launcher opts in through ``DGX_CONTROLLER_EXIT_WITH_PARENT=1``.
     """
-    requested = (
-        os.environ.get("DGX_CONTROLLER_EXIT_WITH_PARENT") == "1"
-        if enabled is None
-        else enabled
-    )
-    if not requested:
+    if os.environ.get("DGX_CONTROLLER_EXIT_WITH_PARENT") != "1":
         return None
-    if interval_seconds <= 0:
-        raise ValueError("parent watchdog interval must be positive")
     expected_parent = getppid()
     if expected_parent <= 1:
         return None
@@ -145,23 +135,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             target=server.shutdown, name="dgx-controller-shutdown", daemon=True
         ).start()
 
-    previous_handlers = {}
-    for name in ("SIGINT", "SIGTERM"):
-        signal_number = getattr(signal, name, None)
-        if signal_number is not None:
-            previous_handlers[signal_number] = signal.signal(
-                signal_number, request_shutdown
-            )
+    previous_handlers = {
+        number: signal.signal(number, request_shutdown)
+        for number in (signal.SIGINT, signal.SIGTERM)
+    }
     start_parent_watchdog(server, shutdown_started)
     if args.open_browser:
         webbrowser.open(f"http://{args.host}:{server.server_address[1]}/")
     try:
         server.serve_forever(poll_interval=0.2)
-    except KeyboardInterrupt:
-        request_shutdown(None, None)
     finally:
-        for signal_number, handler in previous_handlers.items():
-            signal.signal(signal_number, handler)
+        for number, handler in previous_handlers.items():
+            signal.signal(number, handler)
         server.server_close()
         # Local shutdown never unloads a remote model; interrupted lifecycle
         # work is resolved by startup reconciliation on the next run.

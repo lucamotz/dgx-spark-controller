@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Local-only stdlib HTTP server for the browser controller shell."""
+"""Loopback-only HTTP server: the API routes and the static browser UI."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from controller.app import (
 )
 from controller.catalog.http import CatalogError
 from controller.discovery.network import DiscoveryError
+from controller.errors import ControllerError
 from controller.host import ServiceHost
 from controller.operations import OperationRecord
 from controller.recipes.spec import RecipeError
@@ -76,8 +77,8 @@ CONTENT_SECURITY_POLICY = (
 WEB_ROOT = Path(__file__).with_name("webui")
 
 
-def is_local_bind_host(host: str) -> bool:
-    """Return whether ``host`` is an explicit loopback-only server bind."""
+def is_loopback_host(host: str) -> bool:
+    """Whether ``host`` is ``localhost`` or a loopback IP address."""
     if host.lower() == "localhost":
         return True
     try:
@@ -87,14 +88,12 @@ def is_local_bind_host(host: str) -> bool:
 
 
 class ControllerHTTPServer(ThreadingHTTPServer):
-    """Threaded local server carrying one application service instance."""
-
     allow_reuse_address = True
     daemon_threads = True
 
     def __init__(self, address: tuple[str, int], host: ServiceHost) -> None:
         bind_host, _port = address
-        if not is_local_bind_host(bind_host):
+        if not is_loopback_host(bind_host):
             raise ValueError("controller server may bind only to a loopback address")
         if ":" in bind_host:
             self.address_family = socket.AF_INET6
@@ -103,24 +102,12 @@ class ControllerHTTPServer(ThreadingHTTPServer):
 
 
 class ControllerRequestHandler(BaseHTTPRequestHandler):
-    """Small, explicit route dispatcher; no filesystem path is request-controlled."""
+    """Dispatches the fixed routes; a request never names a file path."""
 
     server: ControllerHTTPServer
     protocol_version = "HTTP/1.1"
 
-    def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler callback
-        self._dispatch()
-
-    def do_HEAD(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler callback
-        self._dispatch()
-
-    def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler callback
-        self._dispatch()
-
-    def do_DELETE(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler callback
-        self._dispatch()
-
-    def do_OPTIONS(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler callback
+    def do_OPTIONS(self) -> None:
         self._error(
             ApplicationError(
                 "method_not_allowed",
@@ -177,6 +164,8 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                     retryable=True,
                 )
             )
+
+    do_GET = do_HEAD = do_POST = do_DELETE = _dispatch
 
     def _api(
         self, path: str, query: Mapping[str, list[str]]
@@ -256,6 +245,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                         self._json_body(), idempotency_key=self._idempotency_key()
                     )
                 )
+            case ("DELETE", "deployments", deployment_id):
+                self._require_empty_body()
+                return _accepted(
+                    app.submit_unload(
+                        deployment_id, idempotency_key=self._idempotency_key()
+                    )
+                )
             case ("POST", "operations", operation_id, "cancel"):
                 self._require_empty_body()
                 return _accepted(
@@ -300,13 +296,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                         self._json_body(), idempotency_key=self._idempotency_key()
                     )
                 )
-            case ("DELETE", "deployments", deployment_id):
-                self._require_empty_body()
-                return _accepted(
-                    app.submit_unload(
-                        deployment_id, idempotency_key=self._idempotency_key()
-                    )
-                )
         raise _route_not_found()
 
     def _require_loopback_host(self) -> None:
@@ -315,11 +304,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         Any port is accepted, so an SSH tunnel to another local port works.
         """
         name = urlsplit(f"//{self.headers.get('Host') or ''}").hostname or ""
-        try:
-            loopback = name == "localhost" or ipaddress.ip_address(name).is_loopback
-        except ValueError:
-            loopback = False
-        if not loopback:
+        if not is_loopback_host(name):
             raise ApplicationError(
                 "invalid_host_header",
                 "The API answers only requests addressed to a loopback name.",
@@ -413,8 +398,6 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 self._require_empty_body()
                 recipes.delete_draft(draft_id)
                 return {"deleted": draft_id}, HTTPStatus.OK
-            # Both are journaled recipe operations: an identifier, an optional
-            # bounded flag for delete, and a required idempotency key.
             case ("POST", "recipes", draft_id, "prepare"):
                 self._require_empty_body()
                 operation = recipes.submit_prepare(
@@ -441,19 +424,17 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         )
 
     @staticmethod
-    def _service_error(
-        error: DiscoveryError | RecipeError | CatalogError,
-    ) -> ApplicationError:
-        code = error.code
+    def _service_error(error: ControllerError) -> ApplicationError:
+        """Give a setup, catalog or recipe error its HTTP status."""
         status = 400
-        if code in NOT_FOUND_CODES:
+        if error.code in NOT_FOUND_CODES:
             status = 404
-        elif code in CONFLICT_CODES:
+        elif error.code in CONFLICT_CODES:
             status = 409
-        elif isinstance(error, CatalogError) and code.startswith("upstream"):
+        elif isinstance(error, CatalogError) and error.code.startswith("upstream"):
             status = 502
         return ApplicationError(
-            code,
+            error.code,
             error.message,
             error.remediation or "Correct the request and try again.",
             status=status,
@@ -471,12 +452,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 "Restore the controller web UI files and restart the service.",
                 status=500,
             ) from None
-        self._send(
-            HTTPStatus.OK,
-            body,
-            CONTENT_TYPES.get(path.suffix, "application/octet-stream"),
-            cache_control="no-cache",
-        )
+        self._send(HTTPStatus.OK, body, CONTENT_TYPES[path.suffix], "no-cache")
 
     def _json_body(self) -> Mapping[str, Any]:
         self._require_json_content_type("Send a JSON object using application/json.")
@@ -595,38 +571,27 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return value
 
     def _json(self, status: HTTPStatus, value: Mapping[str, Any]) -> None:
-        body = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode(
-            "utf-8"
-        )
-        self._send(status, body, "application/json; charset=utf-8", no_store=True)
+        body = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+        self._send(status, body, "application/json; charset=utf-8", "no-store")
 
     def _error(self, error: ApplicationError) -> None:
         self._json(HTTPStatus(error.status), error.envelope())
 
     def _send(
-        self,
-        status: HTTPStatus,
-        body: bytes,
-        content_type: str,
-        *,
-        no_store: bool = False,
-        cache_control: str | None = None,
+        self, status: HTTPStatus, body: bytes, content_type: str, cache_control: str
     ) -> None:
         self.send_response(status.value)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Security-Policy", CONTENT_SECURITY_POLICY)
-        if no_store:
-            self.send_header("Cache-Control", "no-store")
-        elif cache_control:
-            self.send_header("Cache-Control", cache_control)
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
 
     def log_message(self, _format: str, *_args: object) -> None:
-        """Avoid writing request paths, headers, or remote details into local logs."""
+        """Keep request paths and headers out of the local log."""
 
 
 def _accepted(operation: Mapping[str, Any]) -> tuple[dict[str, Any], HTTPStatus]:
@@ -649,6 +614,6 @@ def create_server(
     port: int = 18876,
 ) -> ControllerHTTPServer:
     """Create, but do not start, a loopback-only HTTP server."""
-    if not 0 <= int(port) <= 65535:
+    if not 0 <= port <= 65535:
         raise ValueError("controller port must be between 0 and 65535")
-    return ControllerHTTPServer((host, int(port)), service)
+    return ControllerHTTPServer((host, port), service)

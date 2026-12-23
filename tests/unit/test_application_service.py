@@ -12,36 +12,29 @@ import unittest
 from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from harness import wait_until
 
-from controller.app import ApplicationError, ControllerApplication, safe_text
+from controller.app import ApplicationError, ControllerApplication
 from controller.config import load_nodes, load_profiles
-from controller.domain import Backend, DeploymentMode, NodeSelector
+from controller.domain import Backend, DeploymentMode, ModelProfile, NodeSelector
 from controller.host import ServiceHost
 from controller.main import start_parent_watchdog
-from controller.operations import OperationAction, OperationPhase
+from controller.operations import DeploymentRecord, OperationAction, OperationPhase
 from controller.paths import AppPaths
 from controller.persistence import OperationJournal
-from controller.projection import ProjectionError, project_deployment
-from controller.resources import safe_result
+from controller.projection import project_deployment
+from controller.resources import safe_result, safe_text
 from controller.transport.base import NodeObservation, UnitState
 from controller.transport.fake import FakeNode, FakeNodeTransport
 from controller.transport.managed_ssh import ManagedSSHTransport
 
-ROOT = Path(__file__).resolve().parents[2]
-NODES = load_nodes(ROOT / "config" / "examples" / "nodes.cluster.example.json")
-PROFILES = load_profiles(ROOT / "config" / "examples" / "profiles")
-MIMO_PROFILE = next(
-    profile
-    for profile in PROFILES
-    if profile.profile_id == "mimo-v26-flash-rl-bf16-884736-c2-shared-vllm"
-)
-MIMO_LOAD = {
-    "profile_id": MIMO_PROFILE.profile_id,
-    "node_ids": [node.node_id for node in NODES],
-}
+EXAMPLES = Path(__file__).resolve().parents[2] / "config" / "examples"
+NODES = load_nodes(EXAMPLES / "nodes.cluster.example.json")
+FIRST, SECOND = (node.node_id for node in NODES)
+(MIMO_PROFILE,) = load_profiles(EXAMPLES / "profiles")
+MIMO_LOAD = {"profile_id": MIMO_PROFILE.profile_id, "node_ids": [FIRST, SECOND]}
 SINGLE_PROFILE = replace(
     MIMO_PROFILE,
     profile_id="single-node",
@@ -49,7 +42,7 @@ SINGLE_PROFILE = replace(
     backend=Backend.LLAMA_CPP,
     deployment_mode=DeploymentMode.INDEPENDENT,
     node_count=1,
-    node_selector=NodeSelector(allowed_node_ids=frozenset({NODES[0].node_id})),
+    node_selector=NodeSelector(allowed_node_ids=frozenset({FIRST})),
     artifact=replace(MIMO_PROFILE.artifact, size_bytes=8 * 1024**3),
     readiness=replace(MIMO_PROFILE.readiness, expected_alias="single-alias"),
 )
@@ -58,62 +51,57 @@ TERMINAL_STATES = {"succeeded", "failed", "cancelled", "needs-attention"}
 
 class ControllerApplicationTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.build(MIMO_PROFILE)
+
+    def build(self, *profiles: ModelProfile) -> None:
         self.journal = OperationJournal()
         self.transport = FakeNodeTransport(
             {
                 node.node_id: FakeNode(
-                    node.node_id, baseline_free_memory_bytes=128 * 1024 * 1024 * 1024
+                    node.node_id, baseline_free_memory_bytes=128 * 1024**3
                 )
                 for node in NODES
             }
         )
         self.app = ControllerApplication(
             nodes=NODES,
-            profiles=PROFILES,
+            profiles=profiles,
             journal=self.journal,
             transport=self.transport,
             start_reconciliation=False,
+            owns_journal=False,
         )
-
-    def tearDown(self) -> None:
-        self.app.close()
+        self.addCleanup(self.journal.close)
+        self.addCleanup(self.app.close)
 
     def test_unobserved_node_is_unknown_and_failure_is_offline(self) -> None:
-        node_id = NODES[0].node_id
-        self.assertEqual("unknown", self.app.get_node(node_id)["state"])
-        self.assertIsNone(self.app.get_node(node_id)["last_refresh_at"])
-        self.transport.node(node_id).reachable = False
-        self.app.refresh_observations((node_id,))
-        self.assertEqual("offline", self.app.get_node(node_id)["state"])
+        self.assertEqual("unknown", self.app.get_node(FIRST)["state"])
+        self.assertIsNone(self.app.get_node(FIRST)["last_refresh_at"])
+        self.transport.node(FIRST).reachable = False
+        self.app.refresh_observations((FIRST,))
+        self.assertEqual("offline", self.app.get_node(FIRST)["state"])
 
-    def test_desktop_parent_watchdog_stops_only_the_local_server(self) -> None:
-        class Server:
-            def __init__(self) -> None:
-                self.called = threading.Event()
-
-            def shutdown(self) -> None:
-                self.called.set()
-
-        server = Server()
+    def test_service_stops_when_the_launcher_that_opted_in_is_gone(self) -> None:
+        stopped = threading.Event()
+        server = Mock(shutdown=stopped.set)
         shutdown_started = threading.Event()
         parent = [4321]
-        thread = start_parent_watchdog(
-            server,
-            shutdown_started,
-            enabled=True,
-            getppid=lambda: parent[0],
-            interval_seconds=0.001,
-        )
-        self.assertIsNotNone(thread)
+        for opted_in in ("0", "1"):
+            with patch.dict("os.environ", DGX_CONTROLLER_EXIT_WITH_PARENT=opted_in):
+                thread = start_parent_watchdog(
+                    server,
+                    shutdown_started,
+                    getppid=lambda: parent[0],
+                    interval_seconds=0.001,
+                )
+            self.assertEqual(opted_in == "1", thread is not None)
+        self.assertFalse(stopped.is_set())
         parent[0] = 1
-        self.assertTrue(server.called.wait(1))
+        self.assertTrue(stopped.wait(1))
+        # A later SIGTERM must not start a second shutdown.
         self.assertTrue(shutdown_started.is_set())
         thread.join(timeout=1)
         self.assertFalse(thread.is_alive())
-
-        self.assertIsNone(
-            start_parent_watchdog(server, threading.Event(), enabled=False)
-        )
 
     def test_projection_only_uses_reviewed_configuration_and_preserves_alias(
         self,
@@ -148,40 +136,28 @@ class ControllerApplicationTests(unittest.TestCase):
     def test_switch_refreshes_the_node_it_stopped_outside_the_new_placement(
         self,
     ) -> None:
-        self.app.close()
-        self.app = ControllerApplication(
-            nodes=NODES,
-            profiles=(MIMO_PROFILE, SINGLE_PROFILE),
-            journal=OperationJournal(),
-            transport=self.transport,
-            start_reconciliation=False,
-        )
-        first, second = (node.node_id for node in NODES)
-        pair = self.app.submit_load(MIMO_LOAD, idempotency_key="load-pair")
-        self.assertEqual("succeeded", self._wait_terminal(pair["id"])["state"])
+        self.build(MIMO_PROFILE, SINGLE_PROFILE)
+        self._load_mimo()
 
         switch = self.app.submit_load(
-            {"profile_id": SINGLE_PROFILE.profile_id, "node_ids": [first]},
+            {"profile_id": SINGLE_PROFILE.profile_id, "node_ids": [FIRST]},
             idempotency_key="switch-to-one",
         )
 
         self.assertEqual("succeeded", self._wait_terminal(switch["id"])["state"])
-        self._wait_until(lambda: self.app.get_node(second)["state"] == "idle")
+        self._wait_until(lambda: self.app.get_node(SECOND)["state"] == "idle")
 
     def test_each_model_record_names_the_profile_it_describes(self) -> None:
         # Profiles that share weights share a model id; the UI tells them apart
         # by profile id.
+        self.build(MIMO_PROFILE, SINGLE_PROFILE)
         self.assertEqual(
-            sorted(profile.profile_id for profile in PROFILES),
-            sorted(model["profile_id"] for model in self.app.list_models()),
+            [MIMO_PROFILE.profile_id, SINGLE_PROFILE.profile_id],
+            [model["profile_id"] for model in self.app.list_models()],
         )
 
     def test_reviewed_profile_reports_weights_but_no_recipe_reservation(self) -> None:
-        profile = next(
-            item
-            for item in self.app.list_profiles()
-            if item["id"] == MIMO_PROFILE.profile_id
-        )
+        (profile,) = self.app.list_profiles()
 
         self.assertEqual(
             MIMO_PROFILE.artifact.size_bytes
@@ -221,9 +197,9 @@ class ControllerApplicationTests(unittest.TestCase):
         )
 
     def test_invalid_duplicate_placement_is_rejected_before_journaling(self) -> None:
-        with self.assertRaises(ProjectionError) as raised:
-            project_deployment(
-                MIMO_PROFILE, (NODES[0], NODES[0]), deployment_id="dep-duplicate"
+        with self.assertRaises(ApplicationError) as raised:
+            self.app.submit_load(
+                {**MIMO_LOAD, "node_ids": [FIRST, FIRST]}, idempotency_key="duplicate"
             )
 
         self.assertEqual("invalid_placement", raised.exception.code)
@@ -248,15 +224,13 @@ class ControllerApplicationTests(unittest.TestCase):
         self.assertEqual("invalid_request", raised.exception.code)
         self.assertEqual([], self.journal.list_operations())
 
-        first = self.app.submit_load(MIMO_LOAD, idempotency_key="load-reviewed")
-        replay = self.app.submit_load(MIMO_LOAD, idempotency_key="load-reviewed")
+        loaded = self._load_mimo()
+        replay = self.app.submit_load(MIMO_LOAD, idempotency_key="load")
 
-        self.assertEqual(first["id"], replay["id"])
-        operation = self._wait_terminal(first["id"])
-        self.assertEqual("succeeded", operation["state"])
+        self.assertEqual(loaded["id"], replay["id"])
+        self.assertEqual(1, len(self.journal.list_operations()))
         self.assertEqual(
-            MIMO_PROFILE.api_alias,
-            self.transport.observe(NODES[0].node_id).served_aliases[0],
+            MIMO_PROFILE.api_alias, self.transport.observe(FIRST).served_aliases[0]
         )
         deployment = self.app.list_deployments()[0]
         self.assertEqual("ready", deployment["state"])
@@ -267,8 +241,7 @@ class ControllerApplicationTests(unittest.TestCase):
         )
 
     def test_unload_reuses_existing_operation_for_idempotency_key(self) -> None:
-        load = self.app.submit_load(MIMO_LOAD, idempotency_key="load-before-unload")
-        self._wait_terminal(load["id"])
+        self._load_mimo()
         deployment_id = self.app.list_deployments()[0]["id"]
 
         first = self.app.submit_unload(deployment_id, idempotency_key="unload-reviewed")
@@ -279,8 +252,8 @@ class ControllerApplicationTests(unittest.TestCase):
         self.assertEqual(first["id"], replay["id"])
         self.assertEqual("succeeded", self._wait_terminal(first["id"])["state"])
         self.assertEqual("stopped", self.app.list_deployments()[0]["state"])
-        self._wait_until(lambda: self.app.get_node(NODES[0].node_id)["state"] == "idle")
-        node = self.app.get_node(NODES[0].node_id)
+        self._wait_until(lambda: self.app.get_node(FIRST)["state"] == "idle")
+        node = self.app.get_node(FIRST)
         self.assertIsNone(node["active_model_alias"])
         self.assertIsNone(node["deployment"])
 
@@ -294,28 +267,48 @@ class ControllerApplicationTests(unittest.TestCase):
         self.assertIn("ready_deployments", operation["result"])
 
     def test_finished_reconcile_leaves_a_fresh_node_view(self) -> None:
-        node_id = NODES[0].node_id
         self.app.refresh_observations()
         self.transport.seed_deployment(
-            node_id, deployment_id="foreign", alias="foreign", managed=False
+            FIRST, deployment_id="foreign", alias="foreign", managed=False
         )
 
         submitted = self.app.submit_reconcile(idempotency_key="reconcile-fresh")
         self._wait_terminal(submitted["id"])
 
-        self.assertEqual("unmanaged", self.app.get_node(node_id)["state"])
+        self.assertEqual("unmanaged", self.app.get_node(FIRST)["state"])
+
+    def test_a_bug_in_a_runner_ends_its_operation_as_failed(self) -> None:
+        def claim_and_fail(operation_id: str) -> None:
+            self.journal.claim_operation(operation_id)
+            raise RuntimeError("bug")
+
+        for name, bug in (("queued", RuntimeError("bug")), ("running", claim_and_fail)):
+            with (
+                self.subTest(name),
+                patch.object(self.app.orchestrator, "run", side_effect=bug),
+            ):
+                submitted = self.app.submit_load(MIMO_LOAD, idempotency_key=name)
+                operation = self._wait_terminal(submitted["id"])
+                self.assertEqual("failed", operation["state"])
+                self.assertEqual(
+                    "application_worker_failed", operation["error"]["code"]
+                )
+
+    def test_closed_application_cancels_what_it_cannot_run(self) -> None:
+        self.app.close()
+
+        with self.assertRaises(ApplicationError) as raised:
+            self.app.submit_load(MIMO_LOAD, idempotency_key="late")
+
+        self.assertEqual("controller_shutting_down", raised.exception.code)
+        (record,) = self.journal.list_operations()
+        self.assertEqual("cancelled", record.state.value)
 
     def test_unrecognized_runtime_is_not_assigned_historical_deployment(self) -> None:
-        spec = project_deployment(MIMO_PROFILE, NODES, deployment_id="dep-history")
-        queued, _ = self.app.orchestrator.submit_load(
-            spec, idempotency_key="load-history"
-        )
-        loaded = self.app.orchestrator.run(queued.id)
-        self.assertEqual("succeeded", loaded.state.value)
-        record = self.journal.get_deployment(spec.deployment_id)
+        record = self._load_on_this_thread()
         self.journal.save_deployment(replace(record, observed_state="unknown"))
         observed = NodeObservation(
-            NODES[0].node_id,
+            FIRST,
             True,
             1,
             unit_state=UnitState.RUNNING,
@@ -324,26 +317,19 @@ class ControllerApplicationTests(unittest.TestCase):
             endpoint_healthy=True,
         )
         with patch.object(self.transport, "observe", return_value=observed):
-            self.app.refresh_observations((NODES[0].node_id,))
-        node = self.app.get_node(NODES[0].node_id)
+            self.app.refresh_observations((FIRST,))
+        node = self.app.get_node(FIRST)
         self.assertIsNone(node["deployment"])
         self.assertEqual("unmanaged", node["state"])
         self.assertEqual(MIMO_PROFILE.api_alias, node["active_model_alias"])
 
     def test_observed_deployment_wins_over_newer_historical_record(self) -> None:
-        spec = project_deployment(MIMO_PROFILE, NODES, deployment_id="dep-current")
-        queued, _ = self.app.orchestrator.submit_load(
-            spec, idempotency_key="load-current"
-        )
-        self.app.orchestrator.run(queued.id)
-        record = self.journal.get_deployment(spec.deployment_id)
+        record = self._load_on_this_thread()
         self.journal.save_deployment(
             replace(record, id="dep-history", observed_state="unknown")
         )
         self.app.refresh_observations()
-        self.assertEqual(
-            spec.deployment_id, self.app.get_node(NODES[0].node_id)["deployment"]["id"]
-        )
+        self.assertEqual(record.id, self.app.get_node(FIRST)["deployment"]["id"])
 
     def test_recover_resets_only_the_reviewed_cluster_placement(self) -> None:
         deployment_id = "dep-" + MIMO_PROFILE.profile_id
@@ -381,7 +367,7 @@ class ControllerApplicationTests(unittest.TestCase):
                 action=OperationAction.RECONCILE,
                 idempotency_key="started-at-regression",
                 request={},
-                node_ids=(NODES[0].node_id,),
+                node_ids=(FIRST,),
             )
             self.assertIsNone(self.app.get_operation(queued.id)["started_at"])
 
@@ -418,17 +404,31 @@ class ControllerApplicationTests(unittest.TestCase):
             host = ServiceHost(
                 paths=AppPaths(home / "config", home / "data", home / "logs").ensure(),
                 mode="live",
-                nodes_path=ROOT / "config" / "examples" / "nodes.cluster.example.json",
-                profile_dirs=(ROOT / "config" / "examples" / "profiles",),
+                nodes_path=EXAMPLES / "nodes.cluster.example.json",
+                profile_dirs=(EXAMPLES / "profiles",),
                 start_reconciliation=False,
             )
             try:
                 app = host.app
                 self.assertIsNotNone(app)
                 self.assertIsInstance(app.transport, ManagedSSHTransport)
-                self.assertEqual(NODES[0].node_id, app.list_nodes()[0]["id"])
+                self.assertEqual(FIRST, app.list_nodes()[0]["id"])
             finally:
                 host.close()
+
+    def _load_mimo(self) -> dict:
+        submitted = self.app.submit_load(MIMO_LOAD, idempotency_key="load")
+        operation = self._wait_terminal(submitted["id"])
+        self.assertEqual("succeeded", operation["state"])
+        return operation
+
+    def _load_on_this_thread(self) -> DeploymentRecord:
+        """Load without the worker, whose later node refresh would race the test."""
+        spec = project_deployment(MIMO_PROFILE, NODES, deployment_id="dep-current")
+        queued, _ = self.app.orchestrator.submit_load(spec, idempotency_key="load")
+        loaded = self.app.orchestrator.run(queued.id)
+        self.assertEqual("succeeded", loaded.state.value)
+        return self.journal.get_deployment(spec.deployment_id)
 
     def _wait_terminal(self, operation_id: str) -> dict:
         # The worker refreshes the node view only after the operation turns

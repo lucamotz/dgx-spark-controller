@@ -34,34 +34,29 @@ from controller.server import create_server
 @patch("controller.discovery.sshkeys.find_key_candidates", fake_keys)
 class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
     def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory()
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
         self.host = ServiceHost(
-            paths=temporary_paths(self.directory.name),
+            paths=temporary_paths(directory.name),
             mode="fake",
             catalog=fixture_catalog(),
             recipe_poll_interval_seconds=0,
         )
-        self.server = create_server(self.host, host="127.0.0.1", port=0)
-        self.thread = threading.Thread(
-            target=self.server.serve_forever,
-            kwargs={"poll_interval": 0.01},
-            daemon=True,
+        self.addCleanup(self.host.close)
+        server = create_server(self.host, port=0)
+        self.port = server.server_address[1]
+        thread = threading.Thread(
+            target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
         )
-        self.thread.start()
-
-    def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2)
-        self.host.close()
-        self.directory.cleanup()
+        thread.start()
+        self.addCleanup(thread.join, 2)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
 
     def request(
         self, method: str, path: str, body: dict | None = None
     ) -> tuple[int, dict]:
-        connection = http.client.HTTPConnection(
-            "127.0.0.1", self.server.server_address[1], timeout=5
-        )
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
         key = re.sub(r"[^A-Za-z0-9._:-]", "-", f"test-{method}-{path}")
         headers = {"Idempotency-Key": key}
         payload = None
