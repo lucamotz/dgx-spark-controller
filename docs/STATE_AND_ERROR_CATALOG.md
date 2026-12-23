@@ -224,8 +224,8 @@ report owns the deployment. `POST /api/v1/watchdog` answers
 `controller_shutting_down`, `invalid_host_header` (a non-loopback `Host`
 header), `internal_error` and
 `static_asset_missing`. HTTP status mapping is in [API.md](API.md#errors).
-An operation created while the controller shuts down is cancelled with event
-`queued_operation_interrupted`.
+A lifecycle operation that is queued or created while the controller shuts
+down is cancelled with event `queued_operation_interrupted`.
 
 A load or recover whose nodes the profile does not admit is refused with
 `invalid_placement` (wrong number of nodes, or one twice; a load that names more

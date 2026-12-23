@@ -17,6 +17,7 @@ from catalog_fakes import QWEN_LINK, fixture_catalog
 from discovery_fakes import assert_discovery_error
 from harness import wait_until
 
+from controller.app import ApplicationError
 from controller.config import load_nodes
 from controller.discovery.hostkeys import KnownHostEntry
 from controller.discovery.network import LocalNetwork
@@ -484,6 +485,20 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
         self.host.request_reload()
         self.assertIsNone(self.host.app)
         self.assertIsNotNone(self.host.status()["config_error"])
+
+    def test_shutdown_refuses_lifecycle_work_before_it_waits_for_threads(self) -> None:
+        self.onboard(self.host.setup)
+        app = self.host.app
+        close_updates = self.host.updates.close
+
+        def submit_then_close() -> None:
+            with self.assertRaises(ApplicationError) as raised:
+                app.submit_reconcile(idempotency_key="late")
+            self.assertEqual("controller_shutting_down", raised.exception.code)
+            close_updates()
+
+        with patch.object(self.host.updates, "close", submit_then_close):
+            self.host.close()
 
     def test_restart_hands_a_running_prepare_to_the_recipe_service(self) -> None:
         self.onboard(self.host.setup)

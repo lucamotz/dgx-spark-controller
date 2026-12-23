@@ -191,10 +191,11 @@ class ServiceHost:
             self._closed = True
             app, self._app = self._app, None
         self.recipes.close(wait=False)
-        self.updates.close()
-        self.watchdog.close()
+        # Before the threads, which take seconds: no queued work may start then.
         if app is not None:
             app.close()
+        self.updates.close()
+        self.watchdog.close()
         self.journal.close()
 
     def _build(self, *, start_reconciliation: bool) -> None:

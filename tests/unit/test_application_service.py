@@ -342,6 +342,30 @@ class ControllerApplicationTests(unittest.TestCase):
             release.set()
             self._wait_until(self.app.close_if_idle)
 
+    def test_shutdown_cancels_what_waits_behind_a_running_operation(self) -> None:
+        deployment = self._load_on_this_thread()
+        running, closing = threading.Event(), threading.Event()
+        self.addCleanup(closing.set)
+        observe = self.transport.observe
+
+        def observe_during_the_shutdown(node_id: str) -> NodeObservation:
+            running.set()
+            closing.wait(10)
+            return observe(node_id)
+
+        with patch.object(self.transport, "observe", observe_during_the_shutdown):
+            first = self.app.submit_reconcile(idempotency_key="reconcile")
+            self.assertTrue(running.wait(5))
+            waiting = self.app.submit_unload(deployment.id, idempotency_key="unload")
+            shutdown = threading.Thread(target=self.app.close)
+            shutdown.start()
+            self._wait_until(lambda: self.app._closed)
+            closing.set()
+            shutdown.join(5)
+        self.assertEqual("succeeded", self.app.get_operation(first["id"])["state"])
+        self.assertEqual("cancelled", self.app.get_operation(waiting["id"])["state"])
+        self.assertEqual("ready", self.app.list_deployments()[0]["state"])
+
     def test_closed_application_cancels_what_it_cannot_run(self) -> None:
         self.app.close()
 

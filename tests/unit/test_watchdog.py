@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import threading
 import unittest
 from concurrent.futures import Executor
 from dataclasses import replace
@@ -118,6 +119,7 @@ class WatchdogTestCase(unittest.TestCase):
             quality_watch=quality or QualityWatch(),
         )
         self.journal = OperationJournal()
+        self.addCleanup(self.journal.close)
         self.transport = FakeNodeTransport(
             {
                 node.node_id: FakeNode(
@@ -140,6 +142,7 @@ class WatchdogTestCase(unittest.TestCase):
             journal=self.journal,
             transport=self.transport,
             start_reconciliation=False,
+            owns_journal=False,
             crash_reports_dir=self.home / "logs" / "crash-reports",
         )
         self.addCleanup(app.close)
@@ -178,6 +181,22 @@ class WatchdogTestCase(unittest.TestCase):
     def confirm(self) -> OperationRecord:
         self.tick(CONFIRM_PROBES)
         return self.latest(CRASH_REPORT)
+
+    def recover_while_closing(self, step: str) -> None:
+        """Start the due recovery and close the controller during ``step``."""
+        run = getattr(self.transport, step)
+        shutdown = threading.Thread(target=self.app.close)
+
+        def close_then_run(*args: object) -> object:
+            if shutdown.ident is None:
+                shutdown.start()
+                wait_until(self, lambda: self.app._closed)
+            return run(*args)
+
+        with mock.patch.object(self.transport, step, close_then_run):
+            self.watchdog.tick()
+            wait_until(self, lambda: shutdown.ident is not None)
+            shutdown.join(5)
 
     def serve(self, *node_ids: str, managed: bool = True) -> None:
         """Run the deployment's ranks without the controller's help."""
@@ -584,6 +603,25 @@ class CrashDetectionTests(WatchdogTestCase):
             [OperationState.FAILED],
             [report.state for report in self.operations(CRASH_REPORT)],
         )
+
+    def test_a_shutdown_ends_a_recovery_and_the_next_start_repeats_it(self) -> None:
+        for step, recovery in (
+            # While it checks the nodes, and while it resets them.
+            ("observe", (OperationState.CANCELLED, "recovery_not_started")),
+            ("recover", (OperationState.SUCCEEDED, "recovery_succeeded")),
+        ):
+            with self.subTest(step):
+                self.build(AutoRecovery(enabled=True, backoff_s=0))
+                self.crash()
+                self.recover_while_closing(step)
+
+                ended = self.latest(RECOVER)
+                self.assertEqual(recovery, (ended.state, self.outcome(ended)))
+                self.assertEqual(1, len(self.operations(LOAD)))
+
+                self.app = self.application(self.profile)
+                self.tick(3)
+                self.assertEqual("ready", self.deployment().observed_state)
 
     def test_an_unreachable_node_holds_back_the_next_report(self) -> None:
         self.build(AUTO_RECOVER)
