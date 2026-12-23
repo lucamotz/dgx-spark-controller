@@ -91,7 +91,7 @@ carry `schedule`.
 | Code | Meaning | Recovery |
 | --- | --- | --- |
 | `config-file-not-found` | JSON file or directory unavailable | restore the file; never guess defaults |
-| `config-invalid-json` | JSON cannot be decoded | fix the syntax |
+| `config-invalid-json` | the file is not UTF-8 text or not valid JSON | save it as UTF-8, or fix the syntax |
 | `config-schema-unsupported` | unsupported `schema_version` | migrate explicitly |
 | `config-unknown-key` | fail-closed key rejection | remove the key, or implement it with tests and docs |
 | `config-missing-key` | required key absent | add the field |
