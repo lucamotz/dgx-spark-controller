@@ -392,6 +392,8 @@ class ControllerApplication:
     ) -> dict[str, Any]:
         require_idempotency_key(idempotency_key)
         self._require_public_id(deployment_id, "deployment")
+        # The orchestrator refuses this with a KeyError, which ``_submit`` does
+        # not translate.
         if self.journal.get_deployment(deployment_id) is None:
             raise ApplicationError(
                 "deployment_not_found",
@@ -554,9 +556,9 @@ class ControllerApplication:
     ) -> dict[str, Any]:
         """Queue the recovery attempt a crash or quality report scheduled.
 
-        One worker run recovers the baseline, unless that is refused by now,
-        and then, if ``proceed()`` still holds, loads the same profile on the
-        same nodes.
+        One worker run recovers the baseline, unless the recovery is refused by
+        then. Only if that succeeds and ``proceed()`` still holds, it loads the
+        same profile on the same nodes.
         """
         report = self._operation(report_id)
         record = self.journal.get_deployment(str(report.request["deployment_id"]))
@@ -601,7 +603,7 @@ class ControllerApplication:
         report: OperationRecord,
         proceed: Callable[[], bool],
     ) -> str | None:
-        """Why the recovery ``report`` scheduled must not start any more."""
+        """Observe the nodes again and say why the recovery must not start, if so."""
         record = self.journal.get_deployment(spec.deployment_id)
         assert record is not None
         observations = self.refresh_observations(spec.node_ids)
@@ -926,7 +928,7 @@ class ControllerApplication:
         return profile
 
     def _configured_endpoint(self, node: NodeConfig) -> str | None:
-        """The endpoint of the first profile the node admits, independent ones first."""
+        """The endpoint of the first profile that admits the node, independent first."""
         profiles = sorted(
             self.profiles.values(),
             key=lambda item: item.deployment_mode is not DeploymentMode.INDEPENDENT,

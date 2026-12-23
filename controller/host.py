@@ -3,11 +3,11 @@
 
 """Process-level owner of the controller services.
 
-Without a ``nodes.json`` the host serves only setup, catalog and recipes. It
-rebuilds the lifecycle application when onboarding saves nodes or a recipe
-registers a profile, but only while no lifecycle operation is queued or
-running, and never repeats the startup reconciliation, which would take an
-operation of this process for interrupted work.
+Without a valid ``nodes.json`` the host runs in setup mode and serves only setup,
+catalog and recipes. It rebuilds the lifecycle application when onboarding saves
+nodes or a recipe registers a profile, but only while no lifecycle operation is
+queued or running, and never repeats the startup reconciliation, which would
+take an operation of this process for interrupted work.
 """
 
 from __future__ import annotations

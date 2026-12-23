@@ -51,7 +51,10 @@ class NodeTelemetry:
 
 
 class TelemetryCache:
-    """Shares one sample per node and interval across all browser tabs."""
+    """Shares one sample per node and interval across all browser tabs.
+
+    Only a request samples a node, so idle dashboards cause no remote work.
+    """
 
     def __init__(
         self,
