@@ -71,10 +71,14 @@ def _runs_rank(observation: NodeObservation, spec: DeploymentSpec) -> bool:
     )
 
 
+def _launch_failed(observation: NodeObservation, spec: DeploymentSpec) -> bool:
+    return bool(observation.evidence_of(spec.deployment_id).get("launcher_failed"))
+
+
 def _require_no_failed_launch(
     observation: NodeObservation, spec: DeploymentSpec
 ) -> None:
-    if observation.evidence_of(spec.deployment_id).get("launcher_failed"):
+    if _launch_failed(observation, spec):
         raise VerificationFailed(
             "cluster_launcher_failed",
             f"The reviewed cluster launcher failed on node {observation.node_id}.",
@@ -239,26 +243,22 @@ class PlacementVerifier:
         The command can still be on its way, so an idle node proves nothing before
         the stop timeout is over. A launch that failed raises.
         """
-
-        def appears(observation: NodeObservation) -> bool:
-            _require_no_failed_launch(observation, spec)
-            return _runs_rank(observation, spec)
-
         try:
-            self._wait_until(
+            observation = self._wait_until(
                 operation_id,
                 node_id,
-                appears,
+                lambda observation: (
+                    _runs_rank(observation, spec) or _launch_failed(observation, spec)
+                ),
                 timeout_seconds=spec.stop_timeout_seconds,
                 poll_seconds=self._poll_interval_seconds,
                 timeout_error=VerificationFailed(
                     "start_not_observed", f"No rank appeared on {node_id}."
                 ),
             )
-        except VerificationFailed as error:
-            if error.code == "cluster_launcher_failed":
-                raise
+        except VerificationFailed:
             return False
+        _require_no_failed_launch(observation, spec)
         return True
 
     def _wait_for_restart(

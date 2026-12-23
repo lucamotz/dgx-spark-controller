@@ -968,6 +968,26 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
                 self.transport.node("node-a").fail_stop = False
                 self.unload("single")
 
+    def test_a_killed_restore_does_not_leave_the_deployment_stopped(self) -> None:
+        start = self.transport.start
+
+        def kill_the_restore(node_id, spec, assignment):
+            if spec.deployment_id == "single":
+                return CommandResult(False, "simulated start failure", "start_failed")
+            start(node_id, spec, assignment)
+            raise KeyboardInterrupt
+
+        with (
+            patch.object(self.transport, "start", kill_the_restore),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.load(self.single)
+        for node in self.transport.nodes.values():
+            node.reachable = False
+        self.reconcile()
+
+        self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+
     def test_unproven_stop_leaves_the_replaced_deployment_unknown(self) -> None:
         def lose_the_node(node_id, *_args, **_options):
             self.transport.node(node_id).reachable = False
