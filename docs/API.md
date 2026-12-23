@@ -718,6 +718,7 @@ operation is queued or running.
 `POST /api/v1/updates/run` accepts `{}` or `{"confirmation": true}`, needs
 an `Idempotency-Key`, and queues an `update` of every configured node. It
 answers `409 update_check_running` while a check runs, `409
+helper_install_running` while the helper is being installed, `409
 update_in_progress` with the `operation_id` of the queued or running update
 (a replay with that operation's key returns it instead), and `409
 updates_unavailable` in a controller built without update support. A
@@ -766,7 +767,7 @@ Status codes:
 | `403` | `invalid_host_header` (a non-loopback `Host` header) |
 | `404` | `route_not_found`, `node_not_found`, `profile_not_found`, `deployment_not_found`, `operation_not_found`, `scan_not_found`, `recipe_not_found`, `model_not_found`, `not_found` |
 | `405` | `method_not_allowed` |
-| `409` | `setup_required`, `idempotency_conflict`, `operation_not_cancellable`, `recovery_not_supported`, `scan_in_progress`, `host_key_mismatch`, `node_not_identified`, `recipe_busy`, `recipe_prepared`, `profile_in_use`, `update_in_progress`, `update_check_running`, `updates_unavailable` |
+| `409` | `setup_required`, `idempotency_conflict`, `operation_not_cancellable`, `recovery_not_supported`, `scan_in_progress`, `host_key_mismatch`, `node_not_identified`, `recipe_busy`, `recipe_prepared`, `profile_in_use`, `update_in_progress`, `update_check_running`, `helper_install_running`, `updates_unavailable` |
 | `413` | `request_too_large` |
 | `415` | `invalid_content_type` |
 | `500` | `internal_error`, `static_asset_missing` |
