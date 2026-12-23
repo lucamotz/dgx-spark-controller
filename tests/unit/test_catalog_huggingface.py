@@ -3,7 +3,6 @@
 
 """Offline tests for Hugging Face link parsing, pinned metadata and fit estimates."""
 
-import copy
 import dataclasses
 import json
 import re
@@ -13,7 +12,9 @@ from catalog_fakes import (
     JUNK,
     RouteGetJson,
     RoutePrefix,
+    expect_error,
     fixture,
+    model_routes,
     safetensors_prefix,
 )
 
@@ -47,21 +48,25 @@ MOE_SHARD_BYTES = (64 * 1024**2, 1_000_000)
 MOE_SHARDS = [f"{MOE_ROOT}/model-0000{index}-of-00002.safetensors" for index in (1, 2)]
 
 
-def _model_routes(model_fixture, config_fixture=None):
-    model = fixture(model_fixture)
-    repo, sha = model["id"], model["sha"]
-    routes = {f"https://huggingface.co/api/models/{repo}?blobs=true": model}
-    if config_fixture is not None:
-        routes[f"https://huggingface.co/{repo}/resolve/{sha}/config.json"] = fixture(
-            config_fixture
-        )
-    return routes
+def _recorded_info(name, *, has_config=True):
+    """The metadata of the repository whose Hub responses are recorded as ``name``."""
+    model = fixture(f"hf_model_{name}.json")
+    config = fixture(f"hf_config_{name}.json") if has_config else None
+    hub = RouteGetJson(model_routes(model, config))
+    return fetch_model_info(HFReference(model["id"], None), get_json=hub)
 
 
-def _qwen_hub(**overrides):
-    routes = _model_routes("hf_model_qwen3_8b.json", "hf_config_qwen3_8b.json")
-    routes.update(overrides)
-    return RouteGetJson(routes)
+def _qwen_hub(overrides=None):
+    """The Hub with Qwen/Qwen3-8B; ``overrides`` maps URLs to other responses."""
+    model = fixture("hf_model_qwen3_8b.json")
+    config = fixture("hf_config_qwen3_8b.json")
+    return RouteGetJson({**model_routes(model, config), **(overrides or {})})
+
+
+def _qwen_info(overrides=None, *, token=None):
+    return fetch_model_info(
+        HFReference("Qwen/Qwen3-8B", None), token=token, get_json=_qwen_hub(overrides)
+    )
 
 
 def _moe_hub():
@@ -79,12 +84,7 @@ def _moe_hub():
         ],
     }
     config = {"num_experts": 8, "engram_layer_ids": [1]}
-    return RouteGetJson(
-        {
-            "https://huggingface.co/api/models/Org/MoE?blobs=true": model,
-            f"{MOE_ROOT}/config.json": config,
-        }
-    )
+    return RouteGetJson(model_routes(model, config))
 
 
 def _raw_prefix(header: bytes) -> bytes:
@@ -119,66 +119,52 @@ def _info(**changes):
 
 class ParseLinkTests(unittest.TestCase):
     def test_accepted_links(self):
-        cases = [
-            ("https://huggingface.co/Qwen/Qwen3-8B", "Qwen/Qwen3-8B", None),
-            ("http://huggingface.co/Qwen/Qwen3-8B", "Qwen/Qwen3-8B", None),
-            ("https://huggingface.co/Qwen/Qwen3-8B/", "Qwen/Qwen3-8B", None),
-            (
+        qwen_links = {
+            None: [
+                "https://huggingface.co/Qwen/Qwen3-8B",
+                "http://huggingface.co/Qwen/Qwen3-8B",
+                "https://huggingface.co/Qwen/Qwen3-8B/",
                 "https://huggingface.co/Qwen/Qwen3-8B?library=transformers",
+                "https://huggingface.co/Qwen/Qwen3-8B#model-card",
+                "  https://huggingface.co/Qwen/Qwen3-8B \n",
+                "HTTPS://HuggingFace.co/Qwen/Qwen3-8B",
+                "https://www.huggingface.co/Qwen/Qwen3-8B",
+                "https://hf.co/Qwen/Qwen3-8B",
+                "huggingface.co/Qwen/Qwen3-8B",
                 "Qwen/Qwen3-8B",
-                None,
-            ),
-            ("https://huggingface.co/Qwen/Qwen3-8B#model-card", "Qwen/Qwen3-8B", None),
-            ("  https://huggingface.co/Qwen/Qwen3-8B \n", "Qwen/Qwen3-8B", None),
-            ("HTTPS://HuggingFace.co/Qwen/Qwen3-8B", "Qwen/Qwen3-8B", None),
-            ("https://www.huggingface.co/Qwen/Qwen3-8B", "Qwen/Qwen3-8B", None),
-            ("https://hf.co/Qwen/Qwen3-8B", "Qwen/Qwen3-8B", None),
-            ("huggingface.co/Qwen/Qwen3-8B", "Qwen/Qwen3-8B", None),
-            ("hf.co/openai/gpt-oss-120b", "openai/gpt-oss-120b", None),
-            ("https://huggingface.co/Qwen/Qwen3-8B/tree/main", "Qwen/Qwen3-8B", "main"),
-            (
-                "https://huggingface.co/Qwen/Qwen3-8B/tree/v1.0/subdir/deeper",
-                "Qwen/Qwen3-8B",
-                "v1.0",
-            ),
-            (
-                "https://huggingface.co/Qwen/Qwen3-8B/tree/refs%2Fpr%2F1",
-                "Qwen/Qwen3-8B",
-                "refs/pr/1",
-            ),
-            (
+            ],
+            "main": [
+                "https://huggingface.co/Qwen/Qwen3-8B/tree/main",
                 "https://huggingface.co/Qwen/Qwen3-8B/blob/main/config.json",
-                "Qwen/Qwen3-8B",
-                "main",
-            ),
-            (
-                "https://hf.co/Qwen/Qwen3-8B/resolve/dev/model.safetensors?download=1",
-                "Qwen/Qwen3-8B",
-                "dev",
-            ),
-            (
+                "Qwen/Qwen3-8B@main",
+            ],
+            "v1.0": ["https://huggingface.co/Qwen/Qwen3-8B/tree/v1.0/subdir/deeper"],
+            "refs/pr/1": [
+                "https://huggingface.co/Qwen/Qwen3-8B/tree/refs%2Fpr%2F1",
+                "Qwen/Qwen3-8B@refs/pr/1",
+            ],
+            "dev": [
+                "https://hf.co/Qwen/Qwen3-8B/resolve/dev/model.safetensors?download=1"
+            ],
+            QWEN_SHA: [
                 f"https://huggingface.co/Qwen/Qwen3-8B/commit/{QWEN_SHA}",
-                "Qwen/Qwen3-8B",
-                QWEN_SHA,
-            ),
-            (
-                "https://huggingface.co/Qwen/Qwen3-8B/commit/B968826",
-                "Qwen/Qwen3-8B",
-                "b968826",
-            ),
-            ("https://huggingface.co/Qwen%2DLab/Qwen3-8B", "Qwen-Lab/Qwen3-8B", None),
-            ("Qwen/Qwen3-8B", "Qwen/Qwen3-8B", None),
-            ("Qwen/Qwen3-8B@main", "Qwen/Qwen3-8B", "main"),
-            ("Qwen/Qwen3-8B@refs/pr/1", "Qwen/Qwen3-8B", "refs/pr/1"),
-            (
-                f"meta-llama/Llama-3.1-8B-Instruct@{QWEN_SHA}",
-                "meta-llama/Llama-3.1-8B-Instruct",
-                QWEN_SHA,
-            ),
-            ("a/b", "a/b", None),
-            ("org_1/name.v2_final", "org_1/name.v2_final", None),
-            ("o/" + "n" * 96, "o/" + "n" * 96, None),
+                f"Qwen/Qwen3-8B@{QWEN_SHA}",
+            ],
+            "b968826": ["https://huggingface.co/Qwen/Qwen3-8B/commit/B968826"],
+        }
+        other_repositories = [
+            ("hf.co/openai/gpt-oss-120b", "openai/gpt-oss-120b"),
+            ("https://huggingface.co/Qwen%2DLab/Qwen3-8B", "Qwen-Lab/Qwen3-8B"),
+            ("meta-llama/Llama-3.1-8B-Instruct", "meta-llama/Llama-3.1-8B-Instruct"),
+            ("a/b", "a/b"),
+            ("org_1/name.v2_final", "org_1/name.v2_final"),
+            ("o/" + "n" * 96, "o/" + "n" * 96),
         ]
+        cases = [
+            (text, "Qwen/Qwen3-8B", revision)
+            for revision, links in qwen_links.items()
+            for text in links
+        ] + [(text, repo_id, None) for text, repo_id in other_repositories]
         for text, repo_id, revision in cases:
             with self.subTest(text=text):
                 self.assertEqual(HFReference(repo_id, revision), parse_hf_link(text))
@@ -271,18 +257,18 @@ class ParseLinkTests(unittest.TestCase):
             "Qwen/name;ls",
         ]
         for text in rejected:
-            with self.subTest(text=text), self.assertRaises(CatalogError) as context:
+            with (
+                self.subTest(text=text),
+                expect_error(self, "invalid_model_link") as context,
+            ):
                 parse_hf_link(text)
-            self.assertEqual("invalid_model_link", context.exception.code)
             self.assertTrue(context.exception.remediation)
 
     def test_dataset_and_space_errors_are_specific(self):
-        with self.assertRaises(CatalogError) as context:
-            parse_hf_link("https://huggingface.co/datasets/org/name")
-        self.assertIn("Dataset", context.exception.message)
-        with self.assertRaises(CatalogError) as context:
-            parse_hf_link("https://hf.co/spaces/org/name")
-        self.assertIn("Space", context.exception.message)
+        for section, named in (("datasets", "Dataset"), ("spaces", "Space")):
+            with expect_error(self, "invalid_model_link") as context:
+                parse_hf_link(f"https://hf.co/{section}/org/name")
+            self.assertIn(named, context.exception.message)
 
 
 class FetchModelInfoTests(unittest.TestCase):
@@ -366,9 +352,8 @@ class FetchModelInfoTests(unittest.TestCase):
         model = fixture("hf_model_qwen3_8b.json")
         other = "f" * 40
         hub = RouteGetJson({QWEN_REVISION_API.format(other): model})
-        with self.assertRaises(CatalogError) as context:
+        with expect_error(self, "upstream_unavailable"):
             fetch_model_info(HFReference("Qwen/Qwen3-8B", other), get_json=hub)
-        self.assertEqual("upstream_unavailable", context.exception.code)
 
     def test_case_redirect_uses_canonical_id_and_rename_warns(self):
         model = fixture("hf_model_qwen3_8b.json")
@@ -389,23 +374,16 @@ class FetchModelInfoTests(unittest.TestCase):
         )
         info = fetch_model_info(parse_hf_link("Old/Name"), get_json=hub)
         self.assertEqual("Qwen/Qwen3-8B", info.repo_id)
-        self.assertTrue(
-            any(
-                "redirected Old/Name to Qwen/Qwen3-8B" in warning
-                for warning in info.warnings
-            )
-        )
+        self.assertIn("redirected Old/Name to Qwen/Qwen3-8B", " ".join(info.warnings))
 
     def test_gated_model_without_config_access_still_returns_info(self):
-        routes = _model_routes("hf_model_llama31_8b_instruct.json")
-        sha = "0e9e39f249a16976918f6564b8830bc894c89659"
-        repo_url = "https://huggingface.co/meta-llama/Llama-3.1-8B-Instruct"
-        routes[f"{repo_url}/resolve/{sha}/config.json"] = CatalogError(
+        model = fixture("hf_model_llama31_8b_instruct.json")
+        denied = CatalogError(
             "upstream_unauthorized", "denied", status=401, upstream_code="GatedRepo"
         )
         info = fetch_model_info(
-            parse_hf_link("meta-llama/Llama-3.1-8B-Instruct"),
-            get_json=RouteGetJson(routes),
+            HFReference(model["id"], None),
+            get_json=RouteGetJson(model_routes(model, denied)),
         )
         self.assertTrue(info.gated)
         self.assertIsNone(info.max_position_embeddings)
@@ -422,12 +400,9 @@ class FetchModelInfoTests(unittest.TestCase):
         self.assertIn("original/", joined)
 
     def test_non_gated_config_refusal_is_model_gated(self):
-        hub = _qwen_hub(
-            **{QWEN_CONFIG: CatalogError("upstream_unauthorized", "denied", status=403)}
-        )
-        with self.assertRaises(CatalogError) as context:
-            fetch_model_info(HFReference("Qwen/Qwen3-8B", None), get_json=hub)
-        self.assertEqual("model_gated", context.exception.code)
+        denied = CatalogError("upstream_unauthorized", "denied", status=403)
+        with expect_error(self, "model_gated") as context:
+            _qwen_info({QWEN_CONFIG: denied})
         self.assertIn("hf auth login", context.exception.remediation)
 
     def test_config_failures(self):
@@ -445,29 +420,15 @@ class FetchModelInfoTests(unittest.TestCase):
         for value, code in cases:
             with (
                 self.subTest(code=code, value=type(value).__name__),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, code),
             ):
-                fetch_model_info(
-                    HFReference("Qwen/Qwen3-8B", None),
-                    get_json=_qwen_hub(**{QWEN_CONFIG: value}),
-                )
-            self.assertEqual(code, context.exception.code)
-        info = fetch_model_info(
-            HFReference("Qwen/Qwen3-8B", None),
-            get_json=_qwen_hub(
-                **{QWEN_CONFIG: CatalogError("host_not_allowed", "cdn")}
-            ),
-        )
+                _qwen_info({QWEN_CONFIG: value})
+        info = _qwen_info({QWEN_CONFIG: CatalogError("host_not_allowed", "cdn")})
         self.assertIsNone(info.max_position_embeddings)
-        self.assertTrue(any("CDN" in warning for warning in info.warnings))
+        self.assertIn("CDN", " ".join(info.warnings))
 
     def test_gpt_oss_quantization_and_nested_duplicates(self):
-        hub = RouteGetJson(
-            _model_routes("hf_model_gpt_oss_120b.json", "hf_config_gpt_oss_120b.json")
-        )
-        info = fetch_model_info(
-            parse_hf_link("https://huggingface.co/openai/gpt-oss-120b"), get_json=hub
-        )
+        info = _recorded_info("gpt_oss_120b")
         self.assertEqual("mxfp4", info.quantization)
         self.assertEqual(131072, info.max_position_embeddings)
         self.assertEqual(15, len(info.weight_files))
@@ -485,34 +446,18 @@ class FetchModelInfoTests(unittest.TestCase):
         self.assertFalse(info.requires_remote_code)
 
     def test_gguf_only_repository(self):
-        hub = RouteGetJson(_model_routes("hf_model_qwen3_8b_gguf.json"))
-        info = fetch_model_info(parse_hf_link("Qwen/Qwen3-8B-GGUF"), get_json=hub)
-        self.assertEqual(
-            1, len(hub.calls)
-        )  # No config.json is listed, so none is fetched.
+        # It lists no config.json, so a request for one would fail the test.
+        info = _recorded_info("qwen3_8b_gguf", has_config=False)
         self.assertEqual("gguf", info.weight_format)
         self.assertEqual(5, len(info.weight_files))
         self.assertEqual(40960, info.max_position_embeddings)
         self.assertEqual(8190735360, info.parameter_count)
         self.assertEqual((), info.architectures)
-        self.assertTrue(any("GGUF-only" in warning for warning in info.warnings))
-        self.assertTrue(
-            any(
-                "several alternative quantizations" in warning
-                for warning in info.warnings
-            )
-        )
+        self.assertIn("GGUF-only", " ".join(info.warnings))
+        self.assertIn("several alternative quantizations", " ".join(info.warnings))
 
     def test_mistral_consolidated_duplicate_is_excluded(self):
-        hub = RouteGetJson(
-            _model_routes(
-                "hf_model_mistral_7b_instruct_v03.json",
-                "hf_config_mistral_7b_instruct_v03.json",
-            )
-        )
-        info = fetch_model_info(
-            parse_hf_link("mistralai/Mistral-7B-Instruct-v0.3"), get_json=hub
-        )
+        info = _recorded_info("mistral_7b_instruct_v03")
         self.assertEqual(
             [f"model-0000{index}-of-00003.safetensors" for index in range(1, 4)],
             [item.name for item in info.weight_files],
@@ -521,18 +466,10 @@ class FetchModelInfoTests(unittest.TestCase):
         self.assertEqual(32768, info.max_position_embeddings)
         self.assertIsNone(info.pipeline_tag)
         self.assertEqual("vllm", info.library_name)
-        self.assertTrue(any("consolidated" in warning for warning in info.warnings))
+        self.assertIn("consolidated", " ".join(info.warnings))
 
     def test_kimi_remote_code_fp8_and_custom_license(self):
-        hub = RouteGetJson(
-            _model_routes(
-                "hf_model_kimi_k2_instruct.json", "hf_config_kimi_k2_instruct.json"
-            )
-        )
-        info = fetch_model_info(
-            parse_hf_link("https://huggingface.co/moonshotai/Kimi-K2-Instruct"),
-            get_json=hub,
-        )
+        info = _recorded_info("kimi_k2_instruct")
         self.assertTrue(info.requires_remote_code)
         self.assertIs(True, info.to_dict()["requires_remote_code"])
         self.assertEqual(
@@ -554,21 +491,12 @@ class FetchModelInfoTests(unittest.TestCase):
     def test_requires_remote_code_from_either_config_source(self):
         model = fixture("hf_model_qwen3_8b.json")
         model["config"]["auto_map"] = {"AutoConfig": "configuration_x.XConfig"}
-        info = fetch_model_info(
-            HFReference("Qwen/Qwen3-8B", None),
-            get_json=RouteGetJson(
-                {QWEN_API: model, QWEN_CONFIG: fixture("hf_config_qwen3_8b.json")}
-            ),
-        )
-        self.assertTrue(info.requires_remote_code)
+        self.assertTrue(_qwen_info({QWEN_API: model}).requires_remote_code)
         config = fixture("hf_config_qwen3_8b.json")
         config["auto_map"] = {}
-        info = fetch_model_info(
-            HFReference("Qwen/Qwen3-8B", None),
-            get_json=_qwen_hub(**{QWEN_CONFIG: config}),
-        )
+        info = _qwen_info({QWEN_CONFIG: config})
         self.assertTrue(info.requires_remote_code)
-        self.assertTrue(any("auto_map" in warning for warning in info.warnings))
+        self.assertIn("auto_map", " ".join(info.warnings))
 
     def test_config_fallbacks_for_context_dtype_and_quantization(self):
         cases = [
@@ -593,21 +521,15 @@ class FetchModelInfoTests(unittest.TestCase):
         ]
         for config, context_length, dtype in cases:
             with self.subTest(config=config):
-                info = fetch_model_info(
-                    HFReference("Qwen/Qwen3-8B", None),
-                    get_json=_qwen_hub(**{QWEN_CONFIG: config}),
-                )
+                info = _qwen_info({QWEN_CONFIG: config})
                 self.assertEqual(context_length, info.max_position_embeddings)
                 self.assertEqual(dtype, info.torch_dtype)
-        info = fetch_model_info(
-            HFReference("Qwen/Qwen3-8B", None),
-            get_json=_qwen_hub(
-                **{
-                    QWEN_CONFIG: {
-                        "compression_config": {"quant_method": "Compressed-Tensors"}
-                    }
+        info = _qwen_info(
+            {
+                QWEN_CONFIG: {
+                    "compression_config": {"quant_method": "Compressed-Tensors"}
                 }
-            ),
+            }
         )
         self.assertEqual("compressed-tensors", info.quantization)
 
@@ -621,10 +543,7 @@ class FetchModelInfoTests(unittest.TestCase):
                 "num_key_value_heads": "eight",
             },
         }
-        info = fetch_model_info(
-            HFReference("Qwen/Qwen3-8B", None),
-            get_json=_qwen_hub(**{QWEN_CONFIG: config}),
-        )
+        info = _qwen_info({QWEN_CONFIG: config})
         self.assertEqual(
             (384, 64, None), (info.routed_experts, info.attention_heads, info.kv_heads)
         )
@@ -639,75 +558,37 @@ class FetchModelInfoTests(unittest.TestCase):
             ({"engram_layer_ids": 2}, None, True),
         ):
             with self.subTest(config=config):
-                info = fetch_model_info(
-                    HFReference("Qwen/Qwen3-8B", None),
-                    get_json=_qwen_hub(**{QWEN_CONFIG: config}),
-                )
+                info = _qwen_info({QWEN_CONFIG: config})
                 self.assertEqual(expected, info.engram_layers)
                 self.assertEqual(
                     malformed, "engram_layer_ids" in " ".join(info.warnings)
                 )
 
     def test_model_api_error_mapping(self):
+        # Upstream code, HTTP status and error token; revision and token; result.
+        unauthorized = "upstream_unauthorized"
         cases = [
-            (CatalogError("not_found", "x", status=404), None, None, "model_not_found"),
-            (
-                CatalogError(
-                    "not_found", "x", status=404, upstream_code="RevisionNotFound"
-                ),
-                "nope",
-                None,
-                "model_not_found",
-            ),
-            (
-                CatalogError("upstream_unauthorized", "x", status=401),
-                None,
-                None,
-                "model_not_found",
-            ),
-            (
-                CatalogError("upstream_unauthorized", "x", status=401),
-                None,
-                SECRET,
-                "model_gated",
-            ),
-            (
-                CatalogError(
-                    "upstream_unauthorized", "x", status=401, upstream_code="GatedRepo"
-                ),
-                None,
-                None,
-                "model_gated",
-            ),
-            (
-                CatalogError("upstream_unauthorized", "x", status=403),
-                None,
-                None,
-                "model_gated",
-            ),
-            (
-                CatalogError("upstream_rate_limited", "x", status=429),
-                None,
-                None,
-                "upstream_rate_limited",
-            ),
-            (
-                CatalogError("upstream_unavailable", "x"),
-                None,
-                None,
-                "upstream_unavailable",
-            ),
-            (CatalogError("response_too_large", "x"), None, None, "response_too_large"),
+            ("not_found", 404, None, None, None, "model_not_found"),
+            ("not_found", 404, "RevisionNotFound", "nope", None, "model_not_found"),
+            (unauthorized, 401, None, None, None, "model_not_found"),
+            (unauthorized, 401, None, None, SECRET, "model_gated"),
+            (unauthorized, 401, "GatedRepo", None, None, "model_gated"),
+            (unauthorized, 403, None, None, None, "model_gated"),
+            ("upstream_rate_limited", 429, None, None, None, "upstream_rate_limited"),
+            ("upstream_unavailable", None, None, None, None, "upstream_unavailable"),
+            ("response_too_large", None, None, None, None, "response_too_large"),
         ]
-        for error, revision, token, code in cases:
+        for upstream, status, error_token, revision, token, code in cases:
+            error = CatalogError(
+                upstream, "x", status=status, upstream_code=error_token
+            )
             ref = HFReference("Qwen/Qwen3-8B", revision)
             url = QWEN_API if revision is None else QWEN_REVISION_API.format(revision)
             with (
-                self.subTest(code=error.code, status=error.status, token=bool(token)),
-                self.assertRaises(CatalogError) as context,
+                self.subTest(upstream, status=status, token=bool(token)),
+                expect_error(self, code) as context,
             ):
                 fetch_model_info(ref, token=token, get_json=RouteGetJson({url: error}))
-            self.assertEqual(code, context.exception.code)
             rendered = str(context.exception) + context.exception.remediation
             self.assertNotIn(SECRET, rendered)
             if revision:
@@ -717,13 +598,8 @@ class FetchModelInfoTests(unittest.TestCase):
                 self.assertIn("HF_TOKEN", context.exception.remediation)
 
     def test_malformed_token_is_rejected_without_echo(self):
-        with self.assertRaises(CatalogError) as context:
-            fetch_model_info(
-                HFReference("Qwen/Qwen3-8B", None),
-                token=f"{SECRET}\nX: y",
-                get_json=_qwen_hub(),
-            )
-        self.assertEqual("invalid_token", context.exception.code)
+        with expect_error(self, "invalid_token") as context:
+            _qwen_info(token=f"{SECRET}\nX: y")
         self.assertNotIn(SECRET, str(context.exception))
 
     def test_unusable_required_shapes_are_upstream_unavailable(self):
@@ -770,22 +646,14 @@ class FetchModelInfoTests(unittest.TestCase):
         }
         for label, change in mutations.items():
             body = [] if label == "list" else mutate(change)
-            with self.subTest(label=label), self.assertRaises(CatalogError) as context:
-                fetch_model_info(
-                    HFReference("Qwen/Qwen3-8B", None),
-                    get_json=_qwen_hub(**{QWEN_API: body}),
-                )
-            self.assertEqual("upstream_unavailable", context.exception.code)
+            with self.subTest(label=label), expect_error(self, "upstream_unavailable"):
+                _qwen_info({QWEN_API: body})
 
     def test_disabled_repository_is_not_found(self):
         model = fixture("hf_model_qwen3_8b.json")
         model["disabled"] = True
-        with self.assertRaises(CatalogError) as context:
-            fetch_model_info(
-                HFReference("Qwen/Qwen3-8B", None),
-                get_json=_qwen_hub(**{QWEN_API: model}),
-            )
-        self.assertEqual("model_not_found", context.exception.code)
+        with expect_error(self, "model_not_found"):
+            _qwen_info({QWEN_API: model})
 
     def test_malformed_optional_fields_are_ignored_with_warning(self):
         model = fixture("hf_model_qwen3_8b.json")
@@ -802,18 +670,14 @@ class FetchModelInfoTests(unittest.TestCase):
             torch_dtype="bfloat16; rm",
             quantization_config={"quant_method": "../../x"},
         )
-        info = fetch_model_info(
-            HFReference("Qwen/Qwen3-8B", None),
-            get_json=_qwen_hub(**{QWEN_API: model, QWEN_CONFIG: config}),
-        )
+        info = _qwen_info({QWEN_API: model, QWEN_CONFIG: config})
         self.assertEqual(
             (None, None, None, None),
             (info.pipeline_tag, info.library_name, info.license, info.parameter_count),
         )
         self.assertEqual(("Qwen3ForCausalLM",), info.architectures)
-        self.assertEqual(
-            "qwen3", info.model_type
-        )  # Falls back to the Hub's embedded config.
+        # Falls back to the Hub's embedded config.
+        self.assertEqual("qwen3", info.model_type)
         self.assertIsNone(info.torch_dtype)
         self.assertIsNone(info.quantization)
         warning = [
@@ -849,36 +713,26 @@ class FetchModelInfoTests(unittest.TestCase):
             "auto_map",
             "max_seq_len",
         ]
-        attempts = 0
-        for key in top_keys:
-            for junk in JUNK:
-                model = fixture("hf_model_qwen3_8b.json")
-                model[key] = copy.deepcopy(junk)
-                attempts += self._attempt({QWEN_API: model})
-        for key in config_keys:
-            for junk in JUNK:
-                config = fixture("hf_config_qwen3_8b.json")
-                config[key] = copy.deepcopy(junk)
-                attempts += self._attempt({QWEN_CONFIG: config})
+        model = fixture("hf_model_qwen3_8b.json")
+        config = fixture("hf_config_qwen3_8b.json")
         for junk in JUNK:
-            attempts += self._attempt({QWEN_API: copy.deepcopy(junk)})
-            attempts += self._attempt({QWEN_CONFIG: copy.deepcopy(junk)})
-            model = fixture("hf_model_qwen3_8b.json")
-            model["siblings"][0] = copy.deepcopy(junk)
-            attempts += self._attempt({QWEN_API: model})
-        self.assertGreater(attempts, 300)
+            for key in top_keys:
+                self._attempt({QWEN_API: {**model, key: junk}})
+            for key in config_keys:
+                self._attempt({QWEN_CONFIG: {**config, key: junk}})
+            files = [junk, *model["siblings"][1:]]
+            self._attempt({QWEN_API: {**model, "siblings": files}})
+            self._attempt({QWEN_API: junk})
+            self._attempt({QWEN_CONFIG: junk})
 
     def _attempt(self, overrides):
         try:
-            info = fetch_model_info(
-                HFReference("Qwen/Qwen3-8B", None), get_json=_qwen_hub(**overrides)
-            )
+            info = _qwen_info(overrides)
         except CatalogError:
-            return 1
+            return
         json.dumps(info.to_dict())
         estimate_fit(info, 1)
         self.assertRegex(default_served_alias(info), r"^[a-z0-9][a-z0-9._-]{0,63}$")
-        return 1
 
 
 class TensorSplitTests(unittest.TestCase):
@@ -935,9 +789,7 @@ class TensorSplitTests(unittest.TestCase):
         )
 
     def test_a_dense_model_needs_no_headers(self):
-        info = fetch_model_info(
-            HFReference("Qwen/Qwen3-8B", None), get_json=_qwen_hub()
-        )
+        info = _qwen_info()
         self.assertIs(info, fetch_tensor_split(info, get_prefix=RoutePrefix({})))
 
     def test_unreadable_or_unmatched_headers_fail_closed(self):
@@ -1145,10 +997,9 @@ class EstimateFitTests(unittest.TestCase):
         ):
             with (
                 self.subTest(node_count=node_count, placement=placement),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "invalid_fit_parameters"),
             ):
                 estimate_fit(_info(), node_count, placement)  # type: ignore[arg-type]
-            self.assertEqual("invalid_fit_parameters", context.exception.code)
 
 
 class NamingTests(unittest.TestCase):

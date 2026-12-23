@@ -13,6 +13,8 @@ import urllib.response
 from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import patch
 
+from catalog_fakes import expect_error
+
 from controller.catalog import http as catalog_http
 from controller.catalog.http import (
     ALLOWED_HOSTS,
@@ -136,9 +138,8 @@ class CheckUrlTests(unittest.TestCase):
             "https://huggingface.co\\@evil.example/",
         ]
         for url in rejected:
-            with self.subTest(url=url), self.assertRaises(CatalogError) as context:
+            with self.subTest(url=url), expect_error(self, "host_not_allowed"):
                 check_url(url)
-            self.assertEqual("host_not_allowed", context.exception.code)
 
 
 class GetJsonTests(unittest.TestCase):
@@ -178,17 +179,15 @@ class GetJsonTests(unittest.TestCase):
             "a" * 8, get_json(HF_URL, max_bytes=len(exact), opener=FakeOpener(response))
         )
         self.assertEqual([len(exact) + 1], response.read_sizes)
-        with self.assertRaises(CatalogError) as context:
+        with expect_error(self, "response_too_large"):
             get_json(
                 HF_URL, max_bytes=len(exact) - 1, opener=FakeOpener(FakeResponse(exact))
             )
-        self.assertEqual("response_too_large", context.exception.code)
 
     def test_declared_oversized_body_is_rejected_before_reading(self):
         response = FakeResponse(b"{}", headers={"Content-Length": str(10**12)})
-        with self.assertRaises(CatalogError) as context:
+        with expect_error(self, "response_too_large"):
             get_json(HF_URL, max_bytes=1024, opener=FakeOpener(response))
-        self.assertEqual("response_too_large", context.exception.code)
         self.assertEqual([], response.read_sizes)
 
     def test_unusable_bodies_are_upstream_unavailable(self):
@@ -206,27 +205,23 @@ class GetJsonTests(unittest.TestCase):
         for body in bodies:
             with (
                 self.subTest(body=body[:20]),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "upstream_unavailable"),
             ):
                 get_json(HF_URL, opener=FakeOpener(FakeResponse(body)))
-            self.assertEqual("upstream_unavailable", context.exception.code)
 
     def test_unexpected_status_or_final_url_fails_closed(self):
-        with self.assertRaises(CatalogError) as context:
+        with expect_error(self, "upstream_unavailable"):
             get_json(HF_URL, opener=FakeOpener(FakeResponse(b"{}", status=204)))
-        self.assertEqual("upstream_unavailable", context.exception.code)
-        with self.assertRaises(CatalogError) as context:
+        with expect_error(self, "host_not_allowed"):
             get_json(
                 HF_URL,
                 opener=FakeOpener(FakeResponse(b"{}", url="https://evil.example/x")),
             )
-        self.assertEqual("host_not_allowed", context.exception.code)
 
     def test_disallowed_url_never_reaches_the_opener(self):
         opener = FakeOpener(FakeResponse())
-        with self.assertRaises(CatalogError) as context:
+        with expect_error(self, "host_not_allowed"):
             get_json("https://evil.example/api", opener=opener)
-        self.assertEqual("host_not_allowed", context.exception.code)
         self.assertEqual([], opener.requests)
 
     def test_http_status_mapping(self):
@@ -244,31 +239,20 @@ class GetJsonTests(unittest.TestCase):
         for status, headers, code in cases:
             with (
                 self.subTest(status=status, headers=headers),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, code) as context,
             ):
                 get_json(HF_URL, opener=FakeOpener(error=_http_error(status, headers)))
-            self.assertEqual(code, context.exception.code)
             self.assertEqual(status, context.exception.status)
 
     def test_upstream_error_code_is_sanitized(self):
-        with self.assertRaises(CatalogError) as context:
-            get_json(
-                HF_URL,
-                opener=FakeOpener(
-                    error=_http_error(401, {"X-Error-Code": "GatedRepo"})
-                ),
-            )
-        self.assertEqual("GatedRepo", context.exception.upstream_code)
-        with self.assertRaises(CatalogError) as context:
-            get_json(
-                HF_URL,
-                opener=FakeOpener(
-                    error=_http_error(
-                        401, {"X-Error-Code": "<script>alert(1)</script>"}
-                    )
-                ),
-            )
-        self.assertIsNone(context.exception.upstream_code)
+        for value, upstream_code in (
+            ("GatedRepo", "GatedRepo"),
+            ("<script>alert(1)</script>", None),
+        ):
+            error = _http_error(401, {"X-Error-Code": value})
+            with expect_error(self, "upstream_unauthorized") as context:
+                get_json(HF_URL, opener=FakeOpener(error=error))
+            self.assertEqual(upstream_code, context.exception.upstream_code)
 
     def test_transport_failures_are_upstream_unavailable(self):
         errors = [
@@ -282,10 +266,9 @@ class GetJsonTests(unittest.TestCase):
         for error in errors:
             with (
                 self.subTest(error=type(error).__name__),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "upstream_unavailable"),
             ):
                 get_json(HF_URL, opener=FakeOpener(error=error))
-            self.assertEqual("upstream_unavailable", context.exception.code)
         for error in (
             http.client.IncompleteRead(b"{"),
             TimeoutError("slow body"),
@@ -293,10 +276,9 @@ class GetJsonTests(unittest.TestCase):
         ):
             with (
                 self.subTest(read_error=type(error).__name__),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "upstream_unavailable"),
             ):
                 get_json(HF_URL, opener=FakeOpener(FakeResponse(read_error=error)))
-            self.assertEqual("upstream_unavailable", context.exception.code)
 
     def test_header_values_never_appear_in_errors(self):
         failures = [
@@ -332,10 +314,9 @@ class GetJsonTests(unittest.TestCase):
         ):
             with (
                 self.subTest(headers=type(headers).__name__),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "invalid_request") as context,
             ):
                 get_json(HF_URL, headers=headers, opener=FakeOpener(FakeResponse()))
-            self.assertEqual("invalid_request", context.exception.code)
             self.assertNotIn(SECRET, str(context.exception))
 
     def test_argument_validation(self):
@@ -366,10 +347,9 @@ class GetJsonTests(unittest.TestCase):
         ):
             with (
                 self.subTest(token=repr(token)[:20]),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "invalid_token") as context,
             ):
                 bearer_header(token, service="Hugging Face", env_name="HF_TOKEN")
-            self.assertEqual("invalid_token", context.exception.code)
             self.assertNotIn(
                 SECRET, str(context.exception) + context.exception.remediation
             )
@@ -416,10 +396,9 @@ class RedirectTests(unittest.TestCase):
             )
             with (
                 self.subTest(location=location),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "host_not_allowed"),
             ):
                 call()
-            self.assertEqual("host_not_allowed", context.exception.code)
             self.assertEqual([HF_URL], [url for url, _ in handler.requests])
 
     def test_cross_host_redirect_drops_authorization(self):
@@ -436,9 +415,8 @@ class RedirectTests(unittest.TestCase):
 
     def test_redirect_loops_are_bounded(self):
         _, call = self._get({HF_URL: (302, {"Location": HF_URL}, b"")})
-        with self.assertRaises(CatalogError) as context:
+        with expect_error(self, "upstream_unavailable"):
             call()
-        self.assertEqual("upstream_unavailable", context.exception.code)
         hops = {
             f"https://huggingface.co/hop/{index}": (
                 302,
@@ -463,19 +441,9 @@ class RedirectTests(unittest.TestCase):
         )
 
     def test_handler_is_used_by_default_opener(self):
-        opener = build_opener()
-        self.assertTrue(
-            any(
-                isinstance(handler, AllowlistRedirectHandler)
-                for handler in opener.handlers
-            )
-        )
-        self.assertFalse(
-            any(
-                isinstance(handler, urllib.request.HTTPHandler)
-                for handler in opener.handlers
-            )
-        )
+        handlers = {type(handler) for handler in build_opener().handlers}
+        self.assertIn(AllowlistRedirectHandler, handlers)
+        self.assertNotIn(urllib.request.HTTPHandler, handlers)
 
 
 class HFFilePrefixTests(unittest.TestCase):
@@ -508,7 +476,7 @@ class HFFilePrefixTests(unittest.TestCase):
             "no content": (204, {}, b""),
         }
         for label, (status, headers, body) in cases.items():
-            with self.subTest(label), self.assertRaises(CatalogError) as context:
+            with self.subTest(label), expect_error(self, "upstream_unavailable"):
                 get_hf_file_prefix(
                     FILE_URL,
                     8,
@@ -516,8 +484,7 @@ class HFFilePrefixTests(unittest.TestCase):
                         FakeResponse(body, status=status, headers=headers, url=CDN_URL)
                     ),
                 )
-            self.assertEqual("upstream_unavailable", context.exception.code)
-        with self.assertRaises(CatalogError) as context:
+        with expect_error(self, "host_not_allowed"):
             get_hf_file_prefix(
                 FILE_URL,
                 8,
@@ -525,7 +492,6 @@ class HFFilePrefixTests(unittest.TestCase):
                     FakeResponse(b"12345678", url="https://evil.example/x")
                 ),
             )
-        self.assertEqual("host_not_allowed", context.exception.code)
 
     def test_only_huggingface_co_urls_are_requested(self):
         for url in (
@@ -535,9 +501,8 @@ class HFFilePrefixTests(unittest.TestCase):
             "http://huggingface.co/x",
         ):
             opener = FakeOpener(FakeResponse(b"12345678"))
-            with self.subTest(url=url), self.assertRaises(CatalogError) as context:
+            with self.subTest(url=url), expect_error(self, "host_not_allowed"):
                 get_hf_file_prefix(url, 8, opener=opener)
-            self.assertEqual("host_not_allowed", context.exception.code)
             self.assertEqual([], opener.requests)
 
     def test_argument_validation(self):
@@ -596,10 +561,9 @@ class HFFilePrefixRedirectTests(unittest.TestCase):
             handler = FakeHTTPSHandler({FILE_URL: (302, {"Location": location}, b"")})
             with (
                 self.subTest(location=location),
-                self.assertRaises(CatalogError) as context,
+                expect_error(self, "host_not_allowed"),
             ):
                 self._fetch(handler)
-            self.assertEqual("host_not_allowed", context.exception.code)
             self.assertEqual([FILE_URL], [url for url, _ in handler.requests])
 
 
