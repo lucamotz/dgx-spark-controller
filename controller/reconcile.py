@@ -107,7 +107,9 @@ class Reconciler:
                 # A switch superseded it, so it is no longer wanted either.
                 self._save_observed(deployment, "stopped", desired_state="stopped")
                 stopped.append(deployment.id)
-            elif status == "stopped":
+            elif status == "stopped" or _still_stopped(
+                deployment, observations, known_by_node
+            ):
                 self._save_observed(deployment, "stopped")
                 stopped.append(deployment.id)
             else:
@@ -254,15 +256,47 @@ def _was_replaced(
             return False
         if not observation.shows_workload:
             continue
-        if (
-            not observation.managed
-            or not observation.deployment_id
-            or observation.deployment_id == spec.deployment_id
-            or observation.deployment_id not in known_by_node.get(node_id, set())
-        ):
+        if not _runs_another(spec.deployment_id, node_id, observation, known_by_node):
             return False
         replacement_seen = True
     return replacement_seen
+
+
+def _still_stopped(
+    deployment: DeploymentRecord,
+    observations: Mapping[str, NodeObservation | None],
+    known_by_node: Mapping[str, set[str]],
+) -> bool:
+    """Whether a deployment recorded ``stopped`` shows up on no observed node.
+
+    A node that is switched off or no longer configured says nothing about it.
+    """
+    if deployment.observed_state != "stopped":
+        return False
+    for node_id in deployment.node_ids:
+        observation = observations.get(node_id)
+        if (
+            observation is not None
+            and observation.reachable
+            and observation.shows_workload
+            and not _runs_another(deployment.id, node_id, observation, known_by_node)
+        ):
+            return False
+    return True
+
+
+def _runs_another(
+    deployment_id: str,
+    node_id: str,
+    observation: NodeObservation,
+    known_by_node: Mapping[str, set[str]],
+) -> bool:
+    """Whether the workload on a node is proven to be another known deployment."""
+    return (
+        observation.managed
+        and observation.deployment_id != deployment_id
+        and observation.deployment_id in known_by_node.get(node_id, set())
+    )
 
 
 def _known_deployments_by_node(

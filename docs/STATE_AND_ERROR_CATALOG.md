@@ -103,8 +103,8 @@ carry `schedule`.
 
 Operations and transport results use these snake_case codes:
 `preflight_failed`, `readiness_timeout`, `completion_canary_failed`,
-`memory_release_unverified`, `node_unreachable`, `operation_locked`,
-`unmanaged_conflict`, `unknown_managed_conflict`,
+`memory_release_unverified`, `node_unreachable`, `node_not_configured`,
+`operation_locked`, `unmanaged_conflict`, `unknown_managed_conflict`,
 `partial_cluster_conflict`, `ownership_mismatch`, `unmanaged_deployment`,
 `unknown_deployment`, `rollback_incomplete`, `operation_interrupted`,
 `application_worker_failed`, `reconcile_failed`, `recovery_not_supported` and
@@ -141,6 +141,8 @@ load fails before any mutation. `partial_cluster_conflict` means the replaced
 deployment cannot be stopped everywhere: a node outside the placement is owned
 by a different managed deployment, or is no longer configured.
 `unmanaged_conflict` applies to those extra nodes as well.
+`node_not_configured` means a node of the deployment to unload is no longer
+configured. Nothing was stopped; add the node again and retry.
 
 `application_worker_failed` means that an operation broke off and could not
 record its own end. It is `needs-attention` if a load, unload, recovery or

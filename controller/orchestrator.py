@@ -965,9 +965,17 @@ class OperationOrchestrator:
             raise PreflightFailed(failures)
 
     def _observe_reachable(self, node_ids: Sequence[str]) -> dict[str, NodeObservation]:
-        observations = {
-            node_id: self.transport.observe(node_id) for node_id in node_ids
-        }
+        observations: dict[str, NodeObservation] = {}
+        for node_id in node_ids:
+            try:
+                observations[node_id] = self.transport.observe(node_id)
+            except KeyError as error:
+                raise OperationError(
+                    "node_not_configured",
+                    f"Node {node_id} is no longer configured, so nothing can be "
+                    "proven about it.",
+                    "Add the node to the configuration again, then retry.",
+                ) from error
         _require_reachable(observations)
         return observations
 
