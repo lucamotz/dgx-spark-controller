@@ -233,7 +233,7 @@ class UpdateService:
                     }
                 )
         del password
-        self._probe(ops, node_ids)
+        self._probe(ops, node_ids or app.nodes)
         return {"results": results, "updates": self.overview()}
 
     def _require_ready(self) -> tuple[ControllerApplication, UpdateNodeOps]:
@@ -280,20 +280,19 @@ class UpdateService:
 
     def _start_probe(self) -> None:
         threading.Thread(
-            target=self._probe, name="dgx-update-probe", daemon=True
+            target=self._probe_every_node, name="dgx-update-probe", daemon=True
         ).start()
 
+    def _probe_every_node(self) -> None:
+        app, ops = self._app(), self._node_ops()
+        if app is not None and ops is not None:
+            self._probe(ops, app.nodes)
+
     def _probe(
-        self,
-        ops: UpdateNodeOps | None = None,
-        node_ids: Iterable[str] | None = None,
+        self, ops: UpdateNodeOps, node_ids: Iterable[str]
     ) -> dict[str, NodeFacts]:
-        """Refresh the nodes' facts, by default those of every node."""
-        ops = ops or self._node_ops()
-        app = self._app()
-        if ops is None or app is None:
-            return {}
-        facts = {node_id: ops.facts(node_id) for node_id in node_ids or app.nodes}
+        """Refresh the nodes' facts."""
+        facts = {node_id: ops.facts(node_id) for node_id in node_ids}
         with self._mutex:
             self._facts.update(facts)
         return facts
