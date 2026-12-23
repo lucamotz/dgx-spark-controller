@@ -4,9 +4,9 @@
 """Host-level update service behind the Updates page.
 
 It owns the saved settings, the latest node update status, the one-time
-helper install, and the scheduler thread that starts an ``update`` operation
-when a slot is due. The operation itself runs on the lifecycle worker of the
-current :class:`~controller.app.ControllerApplication`.
+helper install, and the scheduler thread. The ``update`` operation itself runs
+on the lifecycle worker of the current
+:class:`~controller.app.ControllerApplication`.
 """
 
 from __future__ import annotations
@@ -20,10 +20,8 @@ from typing import Any
 from controller.app import ApplicationError, ControllerApplication
 from controller.operations import OperationAction, OperationState, utc_now
 from controller.resources import safe_text
+from controller.updates.node_reports import NodeFacts, UpdateCheck, UpdateNodeError
 from controller.updates.nodeops import (
-    NodeFacts,
-    UpdateCheck,
-    UpdateNodeError,
     UpdateNodeOps,
     helper_sha256,
     relay_hosts,
@@ -93,9 +91,7 @@ class UpdateService:
             target=self._schedule_loop, name="dgx-update-schedule", daemon=True
         )
         self._thread.start()
-        threading.Thread(
-            target=self._probe, name="dgx-update-probe", daemon=True
-        ).start()
+        self._start_probe()
 
     def close(self) -> None:
         self._stop.set()
@@ -106,7 +102,7 @@ class UpdateService:
         app = self._app()
         settings = self.settings()
         next_run = settings.next_run(self._now())
-        active, last = self._operations(app)
+        active, last = _update_operation_ids(app)
         if app and last and active is None and last != self._settled_update:
             self._settled_update = last
             record = app.journal.get_operation(last)
@@ -115,9 +111,7 @@ class UpdateService:
             if record is not None and record.state is not OperationState.FAILED:
                 with self._mutex:
                     self._checks, self._checked_at = {}, None
-                threading.Thread(
-                    target=self._probe, name="dgx-update-probe", daemon=True
-                ).start()
+                self._start_probe()
         with self._mutex:
             nodes = [
                 self._node_row(node_id, node.display_name)
@@ -164,12 +158,7 @@ class UpdateService:
         """Queue an update unless a check holds the nodes' relay port."""
         app = self._app()
         if app is None:
-            raise ApplicationError(
-                "setup_required",
-                "No nodes are configured yet.",
-                "Open Setup to connect your DGX Spark nodes.",
-                status=409,
-            )
+            raise _setup_required()
         if self._checking:
             raise ApplicationError(
                 "update_check_running",
@@ -195,6 +184,7 @@ class UpdateService:
         return self.overview()
 
     def install_helper(self, body: Mapping[str, Any]) -> dict[str, Any]:
+        """Install the helper on the given nodes, or on every node that lacks it."""
         app, ops = self._require_ready()
         if set(body) - {"password", "node_ids"}:
             raise ApplicationError(
@@ -249,13 +239,8 @@ class UpdateService:
     def _require_ready(self) -> tuple[ControllerApplication, UpdateNodeOps]:
         app, ops = self._app(), self._node_ops()
         if app is None or ops is None:
-            raise ApplicationError(
-                "setup_required",
-                "No nodes are configured yet.",
-                "Open Setup to connect your DGX Spark nodes.",
-                status=409,
-            )
-        active, _last = self._operations(app)
+            raise _setup_required()
+        active, _last = _update_operation_ids(app)
         if active:
             raise ApplicationError(
                 "update_in_progress",
@@ -266,61 +251,44 @@ class UpdateService:
             )
         return app, ops
 
-    @staticmethod
-    def _operations(
-        app: ControllerApplication | None,
-    ) -> tuple[str | None, str | None]:
-        """The active update operation and the newest update operation."""
-        if app is None:
-            return None, None
-        updates = [
-            record
-            for record in app.journal.list_operations()
-            if record.action is OperationAction.UPDATE
-        ]
-        active = next(
-            (
-                record.id
-                for record in updates
-                if record.state in {OperationState.QUEUED, OperationState.RUNNING}
-            ),
-            None,
-        )
-        return active, updates[0].id if updates else None
-
     def _node_row(self, node_id: str, display_name: str) -> dict[str, Any]:
-        facts = self._facts.get(node_id)
+        facts = self._facts.get(node_id) or NodeFacts(node_id, reachable=False)
         check = self._checks.get(node_id)
-        run = facts.run if facts else None
         return {
             "node_id": node_id,
             "display_name": display_name,
-            "reachable": bool(facts and facts.reachable),
-            "helper": facts.helper if facts else "unreachable",
-            "message": safe_text(facts.message, fallback="") if facts else "",
-            "os_version": facts.os_version if facts else "",
-            "dgx_version": facts.dgx_version if facts else "",
-            "kernel": facts.kernel if facts else "",
-            "driver": facts.driver if facts else "",
+            "reachable": facts.reachable,
+            "helper": facts.helper,
+            "message": safe_text(facts.message, fallback=""),
+            "os_version": facts.os_version,
+            "dgx_version": facts.dgx_version,
+            "kernel": facts.kernel,
+            "driver": facts.driver,
             "packages": check.packages if check else None,
             "firmware": check.firmware if check else None,
             "reboot_required": check.reboot_required if check else None,
             "checked": check is not None,
             "run": {
-                "state": run.state,
-                "mode": run.mode,
-                "step": run.step,
-                "failed_step": run.failed_step,
+                "state": facts.run.state,
+                "mode": facts.run.mode,
+                "step": facts.run.step,
+                "failed_step": facts.run.failed_step,
             }
-            if run
+            if facts.run
             else None,
         }
+
+    def _start_probe(self) -> None:
+        threading.Thread(
+            target=self._probe, name="dgx-update-probe", daemon=True
+        ).start()
 
     def _probe(
         self,
         ops: UpdateNodeOps | None = None,
         node_ids: Iterable[str] | None = None,
     ) -> dict[str, NodeFacts]:
+        """Refresh the nodes' facts, by default those of every node."""
         ops = ops or self._node_ops()
         app = self._app()
         if ops is None or app is None:
@@ -380,3 +348,27 @@ class UpdateService:
             logger.warning("scheduled update not started: %s", failure.code)
         with self._mutex:
             self._schedule_error = error
+
+
+def _setup_required() -> ApplicationError:
+    return ApplicationError(
+        "setup_required",
+        "No nodes are configured yet.",
+        "Open Setup to connect your DGX Spark nodes.",
+        status=409,
+    )
+
+
+def _update_operation_ids(
+    app: ControllerApplication | None,
+) -> tuple[str | None, str | None]:
+    """The active update operation and the newest one."""
+    if app is None:
+        return None, None
+    updates = [
+        record
+        for record in app.journal.list_operations()
+        if record.action is OperationAction.UPDATE
+    ]
+    active = [record.id for record in updates if not record.state.terminal]
+    return next(iter(active), None), updates[0].id if updates else None

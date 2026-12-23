@@ -3,16 +3,13 @@
 
 """Update schedule and download source, chosen in the browser.
 
-The settings live in ``<data>/update-settings.json`` (mode ``0600``, written
-atomically). Unknown keys fail closed. A schedule runs on the selected
-weekdays at one local wall-clock time of the controller host; a slot is
-started at most once (its idempotency key names it) and only while the
-controller is running within :data:`GRACE` after it.
+A schedule runs on the selected weekdays at one local wall-clock time of the
+controller host; a slot is started at most once (its idempotency key names it)
+and only while the controller is running within :data:`GRACE` after it.
 
-The download source is either the Internet, reached by the controller's
-update relay, or a directory on the controller host. The directory is the
-one browser-supplied path in the controller: it is only ever read, by the
-relay, below its resolved location, and never reaches a remote command.
+The directory of an offline download source is the one browser-supplied path
+in the controller: it is only ever read, by the relay, below its resolved
+location, and never reaches a remote command.
 """
 
 from __future__ import annotations
@@ -30,25 +27,14 @@ from typing import Any
 from controller.errors import ControllerError
 from controller.operations import utc_now
 from controller.paths import write_private_json
-from controller.updates.relay import RelaySource
+from controller.updates.relay import SOURCE_KINDS, RelaySource
 
 SCHEMA_VERSION = 1
 WEEKDAYS = ("mon", "tue", "wed", "thu", "fri", "sat", "sun")
-SOURCES = ("online", "directory")
 GRACE = timedelta(hours=1)
 _TIME_RE = re.compile(r"([01][0-9]|2[0-3]):([0-5][0-9])\Z")
-_KEYS = frozenset(
-    {
-        "schema_version",
-        "enabled",
-        "weekdays",
-        "time",
-        "source",
-        "directory",
-        "updated_at",
-    }
-)
 _REQUEST_KEYS = frozenset({"enabled", "weekdays", "time", "source", "directory"})
+_KEYS = _REQUEST_KEYS | {"schema_version", "updated_at"}
 
 
 class SettingsError(ControllerError, ValueError):
@@ -73,7 +59,7 @@ class UpdateSettings:
             raise SettingsError("invalid_schedule", "Each weekday may appear once.")
         if not _TIME_RE.fullmatch(self.time):
             raise SettingsError("invalid_schedule", "The time must be HH:MM.")
-        if self.source not in SOURCES:
+        if self.source not in SOURCE_KINDS:
             raise SettingsError("invalid_update_source", "Unknown update source.")
         if (self.source == "directory") != bool(self.directory):
             raise SettingsError(
@@ -121,15 +107,11 @@ class UpdateSettings:
             return RelaySource("directory", Path(self.directory))
         return RelaySource("online")
 
-    def _clock(self) -> wall_time:
-        hours, minutes = self.time.split(":")
-        return wall_time(int(hours), int(minutes))
-
     def _slot(self, day: date) -> datetime | None:
         if WEEKDAYS[day.weekday()] not in self.weekdays:
             return None
         # A naive local wall-clock time, made aware in the host's zone.
-        return datetime.combine(day, self._clock()).astimezone()
+        return datetime.combine(day, wall_time.fromisoformat(self.time)).astimezone()
 
     def next_run(self, now: datetime) -> datetime | None:
         """The first slot after ``now`` (aware), or ``None`` when disabled."""
@@ -144,8 +126,8 @@ class UpdateSettings:
     def due_slot(self, now: datetime) -> datetime | None:
         """The latest slot at or before ``now`` that may still start.
 
-        A slot is due within :data:`GRACE` after its time, and only if the
-        schedule was saved before it, so saving never starts a past slot.
+        The schedule must have been saved before it, so saving never starts a
+        past slot.
         """
         if not self.enabled:
             return None

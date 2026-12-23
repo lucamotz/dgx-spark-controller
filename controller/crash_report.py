@@ -5,34 +5,19 @@
 
 The watchdog (:mod:`controller.watchdog`) submits a crash report when a
 deployment the controller last left serving fails its readiness probes, or
-when one of its own recovery attempts ends without serving. Under the
-deployment's leases it:
+when one of its own recovery attempts ends without serving, and a quality
+report on evidence of degraded output (:mod:`controller.quality_watch`). Under
+the deployment's leases a report:
 
-1. Observes every rank again and reads its kernel log for GPU faults since
-   the operation the report follows began, like the watchdog. A rank with
-   such a fault is not ready. A deployment that is ready again is recorded
-   ``ready`` and watched as before; an unreachable node fails the report, so
-   the watchdog tries again later, unless its GPU shows a fault.
-2. Writes a support bundle with each rank's observed state, container status
-   and exit code, last log lines and kernel GPU faults, and the serving
-   rank's metrics, before anything is stopped.
+1. Observes every rank again and reads its kernel log for GPU faults. A crash
+   report ends here when every rank is ready again.
+2. Writes a support bundle with each rank's state, logs and kernel GPU faults
+   and the serving rank's metrics, before anything is stopped.
 3. Records the deployment ``failed``, still desired ``ready``, and decides
-   whether the watchdog may start a recovery attempt. That needs positive
-   evidence of a crash: at least one rank where nothing runs any more, and on
-   every other rank only this deployment's own process. A GPU fault, a
-   foreign or unrecognized workload, or an endpoint that fails while every
-   rank still runs, ends the report ``needs-attention``, as do a profile
-   without ``auto_recover``, another revision of the profile in the catalog,
-   a placement the profile no longer admits, or a spent attempt budget.
-   Otherwise the report succeeds with the attempt number and the time from
-   which the attempt may start.
-
-A quality report follows a profile's ``quality_watch`` instead: the serving
-rank's draft acceptance stayed below its floor, or its copy probes failed,
-while every rank passed readiness. It runs the same steps without waiting
-for a rank to fail, and schedules a recovery only when the profile enables
-``quality_watch.recover`` and no rank runs a workload the controller cannot
-prove is the deployment's, ``hold_s`` after the report at the earliest.
+   whether the watchdog may start a recovery attempt, and from when. Without
+   positive evidence of a crash (or an opt-in to recover degraded output), or
+   with anything on a node the controller cannot identify, it ends
+   ``needs-attention``.
 
 A report never starts or stops a process.
 """
@@ -47,7 +32,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from controller.domain import ModelProfile, NodeConfig, QualityWatch
+from controller.domain import AutoRecovery, ModelProfile, NodeConfig
 from controller.operations import (
     DeploymentRecord,
     DeploymentSpec,
@@ -63,6 +48,7 @@ from controller.orchestrator import OperationOrchestrator
 from controller.paths import write_private_json
 from controller.persistence import OperationJournal
 from controller.projection import ProjectionError, validate_placement
+from controller.quality_watch import describe_degradation, still_degraded
 from controller.resources import (
     operation_deployment_id,
     readable_lines,
@@ -120,11 +106,19 @@ def rank_problem(
     return "expected model alias missing"
 
 
-def gpu_fault(lines: Sequence[str]) -> str:
-    """The GPU fault kernel log lines show, such as ``GPU fault (Xid 154)``.
+def rank_problems(
+    spec: DeploymentSpec, observations: Mapping[str, NodeObservation]
+) -> dict[str, str]:
+    """Each rank that fails readiness, by node, with the reason."""
+    return {
+        assignment.node_id: problem
+        for assignment in spec.assignments
+        if (problem := rank_problem(observations[assignment.node_id], assignment, spec))
+    }
 
-    Empty when they show none, as from a kernel log that could not be read.
-    """
+
+def gpu_fault(lines: Sequence[str]) -> str:
+    """Name the GPU fault in kernel log lines, such as ``GPU fault (Xid 154)``."""
     kinds = dict.fromkeys(
         f"Xid {match[1]}" if match[1] else match[2]
         for line in lines
@@ -139,9 +133,9 @@ def gpu_faults(
     """Each node's GPU fault in its kernel log since ``after`` was created.
 
     ``after`` is the operation a deployment's current state follows. The
-    watchdog and every report read from its start, so that their windows
-    overlap and a fault stays visible until a report records it, also after
-    a restart. Only the current boot is read: a reboot resets the GPU.
+    watchdog and every report read from its start, so a fault stays visible
+    until a report records it, also after a restart. Only the current boot is
+    read: a reboot resets the GPU.
     """
     since = int(datetime.fromisoformat(after.created_at).timestamp())
     return {
@@ -181,8 +175,7 @@ def only_own_workload(
 ) -> bool:
     """Whether every node answers and runs nothing but this deployment.
 
-    Only then may the watchdog stop a degraded deployment through baseline
-    recovery.
+    Without that proof the watchdog stops nothing.
     """
     return all(
         observation.reachable for observation in observations.values()
@@ -194,41 +187,42 @@ def crash_proven(
 ) -> bool:
     """Whether a rank is gone and the others run only this deployment.
 
-    Only then may the watchdog stop what is left through baseline recovery.
+    Without that proof the watchdog does not stop what a crash left.
     """
     return only_own_workload(deployment_id, observations) and not all(
         observation.shows_workload for observation in observations.values()
     )
 
 
-def degradation(request: Mapping[str, Any]) -> str:
-    """What tripped a quality report: low windows or failed copy probes."""
-    if "copy_failures" in request:
-        failures = request["copy_failures"]
-        copied = ", ".join(
-            f"{failure['matched_lines']} of {failure['lines']}" for failure in failures
-        )
-        return (
-            f"failed {len(failures)} copy probes in a row (lines copied exactly: "
-            f"{copied})"
-        )
-    windows = request["windows"]
-    rates = ", ".join(f"{window['acceptance_percent']:g} %" for window in windows)
-    count = "1 window" if len(windows) == 1 else f"{len(windows)} windows in a row"
-    return (
-        f"had a draft acceptance below {request['min_acceptance_percent']} % "
-        f"for {count} ({rates})"
-    )
-
-
 @dataclass(frozen=True)
-class _Decision:
-    state: OperationState
-    code: str
-    message: str
-    error_code: str | None = None
-    remediation: str | None = None
-    schedule: dict[str, Any] | None = None
+class _Case:
+    """What a report found when it observed its deployment."""
+
+    operation: OperationRecord
+    record: DeploymentRecord
+    spec: DeploymentSpec
+    observations: Mapping[str, NodeObservation]
+    faults: Mapping[str, str]
+
+    @property
+    def is_quality(self) -> bool:
+        return self.operation.action is OperationAction.QUALITY_REPORT
+
+    @property
+    def symptom(self) -> str:
+        if self.is_quality:
+            return describe_degradation(self.operation.request)
+        return "stopped serving"
+
+    @property
+    def problems(self) -> dict[str, str]:
+        return {**rank_problems(self.spec, self.observations), **self.faults}
+
+    @property
+    def every_rank_runs(self) -> bool:
+        return all(
+            observation.shows_workload for observation in self.observations.values()
+        )
 
 
 class CrashReporter:
@@ -263,45 +257,57 @@ class CrashReporter:
             ):
                 return self._report(operation)
         except OperationError as error:
-            return self.journal.finish(
-                operation_id,
-                state=OperationState.FAILED,
-                code="operation_failed",
-                message=error.message,
-                error_code=error.code,
-                remediation=error.remediation,
-            )
+            return self.journal.finish_with_error(operation_id, error)
 
     def _report(self, operation: OperationRecord) -> OperationRecord:
-        operation_id = operation.id
         # Deployment records are never deleted, and the watchdog reports only
         # known ones.
         record = self.journal.get_deployment(str(operation.request["deployment_id"]))
         assert record is not None
-        spec = DeploymentSpec.from_dict(record.spec)
-        quality = operation.action is OperationAction.QUALITY_REPORT
         if record.owning_operation_id != operation.request["after_operation_id"]:
+            quality = operation.action is OperationAction.QUALITY_REPORT
             return self.journal.finish(
-                operation_id,
+                operation.id,
                 state=OperationState.CANCELLED,
                 code="quality_report_superseded"
                 if quality
                 else "crash_report_superseded",
                 message="Another operation changed the deployment before the "
                 "report ran. Nothing was changed.",
-                result={"deployment_id": spec.deployment_id}
-                if quality
-                else {"deployment_id": spec.deployment_id, "crashed": False},
+                result=_nothing_found(operation, record),
             )
-        self._advance(
-            operation_id,
-            OperationPhase.REFRESHING,
-            "refreshing_nodes",
-            f"Observing every rank of {spec.deployment_id}.",
+        case = self._observe(operation, record)
+        if case.is_quality:
+            watch = self._profiles[record.profile_id].quality_watch
+            if not case.faults and not still_degraded(watch, operation.request):
+                return self._finish_ready(
+                    case,
+                    "degradation_not_confirmed",
+                    "The profile's quality watch no longer counts the evidence on "
+                    f"{record.id} as degraded.",
+                )
+        elif not case.problems:
+            if self._is_flapping(record.id):
+                return self._finish_flapping(case)
+            return self._finish_ready(
+                case,
+                "crash_not_confirmed",
+                f"Every rank of {record.id} is ready again.",
+            )
+        ranks, bundle = self._collect_diagnostics(case)
+        return self._record_failure(case, ranks, bundle)
+
+    def _observe(self, operation: OperationRecord, record: DeploymentRecord) -> _Case:
+        """Observe every rank; refuse when one that shows no GPU fault is gone."""
+        self.journal.advance(
+            operation.id,
+            phase=OperationPhase.REFRESHING,
+            code="refreshing_nodes",
+            message=f"Observing every rank of {record.id}.",
         )
+        spec = DeploymentSpec.from_dict(record.spec)
         observations = {
-            assignment.node_id: self.transport.observe(assignment.node_id)
-            for assignment in spec.assignments
+            node_id: self.transport.observe(node_id) for node_id in spec.node_ids
         }
         after = self.journal.get_operation(str(operation.request["after_operation_id"]))
         assert after is not None
@@ -323,72 +329,68 @@ class CrashReporter:
                 f"Nodes are unreachable: {', '.join(unreachable)}.",
                 "The watchdog reports again once every node answers.",
             )
-        if (
-            quality
-            and not faults
-            and not _still_degraded(
-                self._profiles[record.profile_id].quality_watch, operation.request
-            )
-        ):
-            self._save(record, "ready", operation_id)
-            return self.journal.finish(
-                operation_id,
-                state=OperationState.SUCCEEDED,
-                code="degradation_not_confirmed",
-                message="The profile's quality watch no longer counts the evidence "
-                f"on {spec.deployment_id} as degraded. Nothing was stopped.",
-                result={"deployment_id": spec.deployment_id},
-            )
-        problems = {
-            assignment.node_id: problem
-            for assignment in spec.assignments
-            if (
-                problem := faults.get(assignment.node_id)
-                or rank_problem(observations[assignment.node_id], assignment, spec)
-            )
-        }
-        if not problems and not quality:
-            self._save(record, "ready", operation_id)
-            if self._flapping(record):
-                return self.journal.finish(
-                    operation_id,
-                    state=OperationState.NEEDS_ATTENTION,
-                    code="operation_needs_attention",
-                    message=f"{record.id} failed its readiness probes "
-                    f"{FLAPPING_REPORTS} times within an hour but was ready "
-                    "whenever a report checked, so the watchdog stopped watching it.",
-                    result={"deployment_id": spec.deployment_id, "crashed": False},
-                    error_code="deployment_flapping",
-                    remediation="Check the endpoint's health under load, then load "
-                    "the profile again to resume watching.",
-                )
-            return self.journal.finish(
-                operation_id,
-                state=OperationState.SUCCEEDED,
-                code="crash_not_confirmed",
-                message=f"Every rank of {spec.deployment_id} is ready again. "
-                "Nothing was stopped.",
-                result={"deployment_id": spec.deployment_id, "crashed": False},
-            )
-        self._advance(
-            operation_id,
-            OperationPhase.RECONCILING,
-            "collecting_diagnostics",
-            "Collecting each rank's container state, last log lines and kernel "
+        return _Case(operation, record, spec, observations, faults)
+
+    def _finish_ready(self, case: _Case, code: str, message: str) -> OperationRecord:
+        self._save(case, "ready")
+        return self.journal.finish(
+            case.operation.id,
+            state=OperationState.SUCCEEDED,
+            code=code,
+            message=f"{message} Nothing was stopped.",
+            result=_nothing_found(case.operation, case.record),
+        )
+
+    def _finish_flapping(self, case: _Case) -> OperationRecord:
+        self._save(case, "ready")
+        return self.journal.finish_with_error(
+            case.operation.id,
+            OperationError(
+                "deployment_flapping",
+                f"{case.record.id} failed its readiness probes {FLAPPING_REPORTS} "
+                "times within an hour but was ready whenever a report checked, so "
+                "the watchdog stopped watching it.",
+                "Check the endpoint's health under load, then load the profile "
+                "again to resume watching.",
+            ),
+            needs_attention=True,
+            result=_nothing_found(case.operation, case.record),
+        )
+
+    def _is_flapping(self, deployment_id: str) -> bool:
+        """Whether earlier reports found the deployment ready often enough."""
+        cutoff = utc_now(-3600)
+        earlier = [
+            other
+            for other in self.journal.list_operations()
+            if other.action is OperationAction.CRASH_REPORT
+            and other.state is OperationState.SUCCEEDED
+            and other.created_at >= cutoff
+            and other.request.get("deployment_id") == deployment_id
+            and other.result
+            and other.result.get("crashed") is False
+        ]
+        return len(earlier) >= FLAPPING_REPORTS - 1
+
+    def _collect_diagnostics(
+        self, case: _Case
+    ) -> tuple[list[dict[str, Any]], str | None]:
+        """Journal and bundle every rank's evidence before anything is stopped."""
+        self.journal.advance(
+            case.operation.id,
+            phase=OperationPhase.RECONCILING,
+            code="collecting_diagnostics",
+            message="Collecting each rank's container state, last log lines and kernel "
             "faults, and the serving rank's metrics, before anything is stopped.",
         )
+        problems = case.problems
         ranks = [
-            self._diagnose(
-                spec,
-                assignment,
-                observations[assignment.node_id],
-                problems.get(assignment.node_id, ""),
-            )
-            for assignment in spec.assignments
+            self._diagnose(case, assignment, problems.get(assignment.node_id, ""))
+            for assignment in case.spec.assignments
         ]
         for rank in ranks:
             self.orchestrator.note(
-                operation_id,
+                case.operation.id,
                 "rank_diagnostics",
                 _rank_note(rank),
                 {
@@ -396,55 +398,20 @@ class CrashReporter:
                     for key in ("node_id", "container_status", "exit_code")
                 },
             )
-        serving = next(item for item in spec.assignments if not item.is_worker)
-        metrics = self.transport.metrics(serving.node_id, spec)
-        bundle = self._write_bundle(operation, record, spec, ranks, metrics)
-        decision = self._decide(operation, record, spec, observations, faults)
-        self._advance(
-            operation_id,
-            OperationPhase.COMMITTING,
-            "recording_degradation" if quality else "recording_crash",
-            f"Recording {spec.deployment_id} failed and still desired ready.",
-        )
-        self._save(record, "failed", operation_id)
-        result: dict[str, Any] = {
-            "deployment_id": spec.deployment_id,
-            "ranks": [
-                {key: rank[key] for key in ("node_id", "role", "problem", "exit_code")}
-                for rank in ranks
-            ],
-            "support_bundle": bundle,
-        }
-        if not quality:
-            result["crashed"] = True
-        if decision.schedule is not None:
-            result["auto_recovery"] = decision.schedule
-        return self.journal.finish(
-            operation_id,
-            state=decision.state,
-            code=decision.code,
-            message=decision.message,
-            result=result,
-            error_code=decision.error_code,
-            remediation=decision.remediation,
-        )
+        serving = next(item for item in case.spec.assignments if not item.is_worker)
+        metrics = self.transport.metrics(serving.node_id, case.spec)
+        return ranks, self._write_bundle(case, ranks, metrics)
 
     def _diagnose(
-        self,
-        spec: DeploymentSpec,
-        assignment: NodeAssignment,
-        observation: NodeObservation,
-        problem: str,
+        self, case: _Case, assignment: NodeAssignment, problem: str
     ) -> dict[str, Any]:
+        node_id = assignment.node_id
+        observation = case.observations[node_id]
         facts = observation.facts
-        lines = self.transport.logs(
-            assignment.node_id, spec.deployment_id, limit=LOG_LINES
-        ).lines
-        faults = self.transport.kernel_faults(
-            assignment.node_id, KERNEL_FAULT_LINES
-        ).lines
+        lines = self.transport.logs(node_id, case.record.id, limit=LOG_LINES).lines
+        faults = self.transport.kernel_faults(node_id, KERNEL_FAULT_LINES).lines
         return {
-            "node_id": assignment.node_id,
+            "node_id": node_id,
             "role": assignment.role,
             "problem": problem,
             "unit_state": observation.unit_state.value,
@@ -457,103 +424,116 @@ class CrashReporter:
             "container_status": facts.get("container_status"),
             "exit_code": facts.get("container_exit_code"),
             "message": redact_secrets(observation.message),
-            "log_tail": [
-                redact_secrets(line)[:_LOG_LINE_CHARS] for line in lines[-LOG_LINES:]
-            ],
-            "kernel_faults": [
-                redact_secrets(line)[:_LOG_LINE_CHARS]
-                for line in faults[-KERNEL_FAULT_LINES:]
-            ],
+            "log_tail": _bundle_lines(lines[-LOG_LINES:]),
+            "kernel_faults": _bundle_lines(faults[-KERNEL_FAULT_LINES:]),
         }
 
     def _write_bundle(
         self,
-        operation: OperationRecord,
-        record: DeploymentRecord,
-        spec: DeploymentSpec,
+        case: _Case,
         ranks: list[dict[str, Any]],
         metrics: tuple[str, ...] | None,
     ) -> str | None:
         """Write the support bundle; return its path below the log directory."""
         if self._bundle_dir is None:
             return None
-        path = self._bundle_dir / f"{operation.id}.json"
+        path = self._bundle_dir / f"{case.operation.id}.json"
         bundle = {
             "schema_version": 1,
-            "operation_id": operation.id,
-            "action": operation.action.value,
+            "operation_id": case.operation.id,
+            "action": case.operation.action.value,
             "created_at": utc_now(),
-            "deployment_id": record.id,
-            "profile_id": record.profile_id,
-            "profile_revision": spec.profile.get("revision"),
-            "trigger": dict(operation.request),
+            "deployment_id": case.record.id,
+            "profile_id": case.record.profile_id,
+            "profile_revision": case.spec.profile.get("revision"),
+            "trigger": dict(case.operation.request),
             "ranks": ranks,
-            "metrics": None
-            if metrics is None
-            else [redact_secrets(line)[:_LOG_LINE_CHARS] for line in metrics],
+            "metrics": None if metrics is None else _bundle_lines(metrics),
         }
         write_private_json(path, bundle)
         return f"{self._bundle_dir.name}/{path.name}"
 
-    def _decide(
-        self,
-        operation: OperationRecord,
-        record: DeploymentRecord,
-        spec: DeploymentSpec,
-        observations: Mapping[str, NodeObservation],
-        faults: Mapping[str, str],
-    ) -> _Decision:
-        profile = self._profiles[record.profile_id]
-        policy = profile.auto_recover
-        quality = operation.action is OperationAction.QUALITY_REPORT
-        fault = degradation(operation.request) if quality else "stopped serving"
-        if faults:
-            return _needs_attention(
-                "gpu_fault",
-                gpu_fault_message(faults),
-                "Reset the GPU (on a DGX Spark, reboot the node), then load the "
-                "profile again.",
+    def _record_failure(
+        self, case: _Case, ranks: list[dict[str, Any]], bundle: str | None
+    ) -> OperationRecord:
+        """Record the deployment ``failed`` and schedule or refuse its recovery."""
+        profile = self._profiles[case.record.profile_id]
+        attempt = 1 + self._recent_attempts(case.record.id, profile.auto_recover)
+        refusal = (
+            _refusal_for_evidence(case, profile)
+            or self._refusal_for_profile(case, profile)
+            or _refusal_for_budget(case, profile.auto_recover, attempt)
+        )
+        self.journal.advance(
+            case.operation.id,
+            phase=OperationPhase.COMMITTING,
+            code="recording_degradation" if case.is_quality else "recording_crash",
+            message=f"Recording {case.record.id} failed and still desired ready.",
+        )
+        self._save(case, "failed")
+        result: dict[str, Any] = {
+            "deployment_id": case.record.id,
+            "ranks": [
+                {key: rank[key] for key in ("node_id", "role", "problem", "exit_code")}
+                for rank in ranks
+            ],
+            "support_bundle": bundle,
+        }
+        if not case.is_quality:
+            result["crashed"] = True
+        if refusal:
+            return self.journal.finish_with_error(
+                case.operation.id, refusal, needs_attention=True, result=result
             )
-        foreign = foreign_ranks(record.id, observations)
-        if foreign:
-            return _needs_attention(
-                "deployment_unrecognized",
-                f"{record.id} {fault}, but {', '.join(foreign)} run a "
-                "workload the controller cannot prove is this deployment's, so "
-                "the watchdog stops nothing.",
-                "Stop that workload with the tool that started it, then recover "
-                "baseline for the profile and load it again.",
-            )
-        if quality and not profile.quality_watch.recover:
-            return _needs_attention(
-                "output_degraded",
-                f"{record.id} {fault}. Profile {profile.profile_id} does not "
-                "enable quality_watch.recover, so the watchdog stops nothing.",
-                "Inspect the running server if needed, then recover baseline for "
-                "the profile and load it again.",
-            )
-        if not quality and all(
-            observation.shows_workload for observation in observations.values()
-        ):
-            return _needs_attention(
-                "deployment_unhealthy",
-                f"{record.id} fails readiness while every rank still runs, so "
-                "the watchdog stops nothing.",
-                "Check the endpoint. If it hangs, recover baseline and load the "
-                "profile. If it serves, load the profile again to resume watching.",
-            )
+        delay = _recovery_delay(case, profile, attempt)
+        max_attempts = profile.auto_recover.max_attempts
+        result["auto_recovery"] = {
+            "catalog": self.catalog,
+            "attempt": attempt,
+            "max_attempts": max_attempts,
+            "not_before": utc_now(delay),
+        }
+        return self.journal.finish(
+            case.operation.id,
+            state=OperationState.SUCCEEDED,
+            code="quality_recovery_scheduled"
+            if case.is_quality
+            else "crash_recovery_scheduled",
+            message=(f"{case.record.id} {case.symptom}. " if case.is_quality else "")
+            + f"Automatic recovery {attempt} of {max_attempts} starts "
+            + (f"in {delay} s." if delay else "now."),
+            result=result,
+        )
+
+    def _recent_attempts(self, deployment_id: str, policy: AutoRecovery) -> int:
+        """Count the recoveries that started within the profile's window."""
+        cutoff = utc_now(-policy.window_s)
+        return sum(
+            other.action is OperationAction.RECOVER
+            and other.requester == WATCHDOG
+            and other.state is not OperationState.CANCELLED
+            and other.created_at >= cutoff
+            and operation_deployment_id(other) == deployment_id
+            for other in self.journal.list_operations()
+        )
+
+    def _refusal_for_profile(
+        self, case: _Case, profile: ModelProfile
+    ) -> OperationError | None:
+        """Why the catalog's profile does not allow recovering this deployment."""
+        record = case.record
         # An enabled quality_watch.recover implies auto_recover.enabled.
-        if not policy.enabled:
-            return _needs_attention(
+        if not profile.auto_recover.enabled:
+            return OperationError(
                 "deployment_crashed",
                 f"{record.id} stopped serving. Profile {profile.profile_id} does "
                 "not enable automatic recovery.",
                 "Read the crash report, then recover baseline for the profile and "
                 "load it again.",
             )
-        revision = spec.profile.get("revision")
+        revision = case.spec.profile.get("revision")
         if revision != profile.revision:
-            return _needs_attention(
+            return OperationError(
                 "profile_revision_changed",
                 f"{record.id} ran revision {revision} of profile "
                 f"{profile.profile_id}, but the catalog holds revision "
@@ -565,99 +545,107 @@ class CrashReporter:
                 profile, [self._nodes[node_id] for node_id in record.node_ids]
             )
         except ProjectionError as error:
-            return _needs_attention(
+            return OperationError(
                 "placement_not_allowed",
                 f"Profile {profile.profile_id} no longer admits the nodes "
                 f"{record.id} ran on, so the watchdog does not load it.",
                 error.remediation,
             )
-        cutoff = utc_now(-policy.window_s)
-        attempts = [
-            other
-            for other in self.journal.list_operations()
-            if other.action is OperationAction.RECOVER
-            and other.requester == WATCHDOG
-            and other.state is not OperationState.CANCELLED
-            and other.created_at >= cutoff
-            and operation_deployment_id(other) == record.id
-        ]
-        if len(attempts) >= policy.max_attempts:
-            window = (
-                f"{policy.window_s // 60} min"
-                if policy.window_s < 3600
-                else f"{policy.window_s / 3600:g} h"
-            )
-            return _needs_attention(
-                "crash_loop_detected",
-                f"{record.id} {fault if quality else 'is not serving'} after "
-                f"{len(attempts)} automatic recoveries within {window}, so the "
-                "watchdog stopped.",
-                f"Read the {'quality' if quality else 'crash'} reports for the "
-                "cause, then load the profile deliberately once it is fixed.",
-            )
-        delay = policy.backoff_s * 2 ** (len(attempts) - 1) if attempts else 0
-        # The hold keeps a degraded server for inspection; a crashed one is gone.
-        if quality and all(
-            observation.shows_workload for observation in observations.values()
-        ):
-            delay = max(delay, profile.quality_watch.hold_s)
-        attempt = len(attempts) + 1
-        return _Decision(
-            OperationState.SUCCEEDED,
-            "quality_recovery_scheduled" if quality else "crash_recovery_scheduled",
-            (f"{record.id} {fault}. " if quality else "")
-            + f"Automatic recovery {attempt} of {policy.max_attempts} starts "
-            + ("now." if not delay else f"in {delay} s."),
-            schedule={
-                "catalog": self.catalog,
-                "attempt": attempt,
-                "max_attempts": policy.max_attempts,
-                "not_before": utc_now(delay),
-            },
-        )
+        return None
 
-    def _flapping(self, record: DeploymentRecord) -> bool:
-        """Whether earlier reports found the deployment ready often enough."""
-        cutoff = utc_now(-3600)
-        earlier = [
-            other
-            for other in self.journal.list_operations()
-            if other.action is OperationAction.CRASH_REPORT
-            and other.state is OperationState.SUCCEEDED
-            and other.created_at >= cutoff
-            and other.request.get("deployment_id") == record.id
-            and other.result
-            and other.result.get("crashed") is False
-        ]
-        return len(earlier) >= FLAPPING_REPORTS - 1
-
-    def _save(
-        self, record: DeploymentRecord, observed_state: str, operation_id: str
-    ) -> None:
+    def _save(self, case: _Case, observed_state: str) -> None:
+        """Record what the report proved, owned by the report."""
         self.journal.save_deployment(
             replace(
-                record,
+                case.record,
                 desired_state="ready",
                 observed_state=observed_state,
-                owning_operation_id=operation_id,
+                owning_operation_id=case.operation.id,
                 updated_at=utc_now(),
             )
         )
 
-    def _advance(
-        self, operation_id: str, phase: OperationPhase, code: str, message: str
-    ) -> None:
-        self.journal.advance(operation_id, phase=phase, code=code, message=message)
+
+def _refusal_for_evidence(case: _Case, profile: ModelProfile) -> OperationError | None:
+    """Why a recovery could not help or might stop someone else's work."""
+    deployment_id = case.record.id
+    if case.faults:
+        return OperationError(
+            "gpu_fault",
+            gpu_fault_message(case.faults),
+            "Reset the GPU (on a DGX Spark, reboot the node), then load the "
+            "profile again.",
+        )
+    foreign = foreign_ranks(deployment_id, case.observations)
+    if foreign:
+        return OperationError(
+            "deployment_unrecognized",
+            f"{deployment_id} {case.symptom}, but {', '.join(foreign)} run a "
+            "workload the controller cannot prove is this deployment's, so "
+            "the watchdog stops nothing.",
+            "Stop that workload with the tool that started it, then recover "
+            "baseline for the profile and load it again.",
+        )
+    if case.is_quality and not profile.quality_watch.recover:
+        return OperationError(
+            "output_degraded",
+            f"{deployment_id} {case.symptom}. Profile {profile.profile_id} does not "
+            "enable quality_watch.recover, so the watchdog stops nothing.",
+            "Inspect the running server if needed, then recover baseline for "
+            "the profile and load it again.",
+        )
+    if not case.is_quality and case.every_rank_runs:
+        return OperationError(
+            "deployment_unhealthy",
+            f"{deployment_id} fails readiness while every rank still runs, so "
+            "the watchdog stops nothing.",
+            "Check the endpoint. If it hangs, recover baseline and load the "
+            "profile. If it serves, load the profile again to resume watching.",
+        )
+    return None
 
 
-def _needs_attention(code: str, message: str, remediation: str) -> _Decision:
-    return _Decision(
-        OperationState.NEEDS_ATTENTION,
-        "operation_needs_attention",
-        message,
-        error_code=code,
-        remediation=remediation,
+def _refusal_for_budget(
+    case: _Case, policy: AutoRecovery, attempt: int
+) -> OperationError | None:
+    if attempt <= policy.max_attempts:
+        return None
+    window = (
+        f"{policy.window_s // 60} min"
+        if policy.window_s < 3600
+        else f"{policy.window_s / 3600:g} h"
     )
+    return OperationError(
+        "crash_loop_detected",
+        f"{case.record.id} {case.symptom if case.is_quality else 'is not serving'} "
+        f"after {attempt - 1} automatic recoveries within {window}, so the watchdog "
+        "stopped.",
+        f"Read the {'quality' if case.is_quality else 'crash'} reports for the "
+        "cause, then load the profile deliberately once it is fixed.",
+    )
+
+
+def _recovery_delay(case: _Case, profile: ModelProfile, attempt: int) -> int:
+    """Seconds until the attempt may start: none, then a doubling backoff."""
+    delay = 0 if attempt == 1 else profile.auto_recover.backoff_s * 2 ** (attempt - 2)
+    # The hold keeps a degraded server for inspection; a crashed one is gone.
+    if case.is_quality and case.every_rank_runs:
+        return max(delay, profile.quality_watch.hold_s)
+    return delay
+
+
+def _nothing_found(
+    operation: OperationRecord, record: DeploymentRecord
+) -> dict[str, Any]:
+    """The result of a report that recorded no failure."""
+    result: dict[str, Any] = {"deployment_id": record.id}
+    if operation.action is OperationAction.CRASH_REPORT:
+        result["crashed"] = False
+    return result
+
+
+def _bundle_lines(lines: Iterable[str]) -> list[str]:
+    return [redact_secrets(line)[:_LOG_LINE_CHARS] for line in lines]
 
 
 def _rank_note(rank: Mapping[str, Any]) -> str:
@@ -669,26 +657,3 @@ def _rank_note(rank: Mapping[str, Any]) -> str:
     if faults := readable_lines(rank["kernel_faults"], limit=1):
         note += f" Kernel log: {faults[0]}"
     return note if safe_text(note) == note else summary
-
-
-def _still_degraded(watch: QualityWatch, request: Mapping[str, Any]) -> bool:
-    """Whether the profile's current quality watch trips on a report's evidence."""
-    if "copy_failures" in request:
-        probe = watch.copy_probe
-        return probe.enabled and len(request["copy_failures"]) >= (
-            probe.consecutive_failures
-        )
-    counted = [
-        window
-        for window in request["windows"]
-        if window["drafted_tokens"] >= watch.min_draft_tokens
-    ]
-    return (
-        watch.enabled
-        and len(counted) >= watch.consecutive_windows
-        and all(
-            100 * window["accepted_tokens"]
-            < watch.min_acceptance_percent * window["drafted_tokens"]
-            for window in counted[-watch.consecutive_windows :]
-        )
-    )

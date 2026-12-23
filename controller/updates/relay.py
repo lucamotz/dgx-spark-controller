@@ -9,13 +9,12 @@ controller serves this loopback HTTP proxy and forwards each node's
 The node's update helper sends every apt and fwupd download here:
 
 * ``GET http://<host>/<path>`` for a repository or LVFS file. In ``online``
-  mode the relay fetches it from the host's upstream scheme (https for every
-  host a node source names with https) and keeps a copy in the cache, laid
-  out as ``<cache>/<host>/<path>``. Package and firmware files are served
-  from the cache when present; index files are always fetched fresh. In
-  ``directory`` mode the relay serves ``<directory>/<host>/<path>`` and never
-  opens a network connection, so a cache copied from an online controller,
-  or an apt-mirror tree, works as an offline source.
+  mode the relay fetches it, over https when a node source names the host with
+  https, and keeps a copy in ``<cache>/<host>/<path>``. Package and firmware
+  files are served from the cache when present; index files are always fetched
+  fresh. In ``directory`` mode the relay serves ``<directory>/<host>/<path>``
+  and never opens a network connection, so a cache copied from an online
+  controller, or an apt-mirror tree, works as an offline source.
 * ``CONNECT <host>:443`` in ``online`` mode only, for sources that need
   credentials (Ubuntu Pro). The relay only tunnels bytes; TLS and the
   credentials stay end to end between the node and the host.
@@ -83,7 +82,7 @@ class RelaySource:
 
 @dataclass
 class RelayStats:
-    """What one relay session served, for operation evidence."""
+    """What one relay session served, for the operation's result."""
 
     files: int = 0
     bytes: int = 0
@@ -114,11 +113,10 @@ class RelayStats:
 
 @dataclass(frozen=True)
 class RelaySession:
-    """A running relay: its loopback port, its proof token, its statistics.
+    """A running relay.
 
-    The token is served on a control path the helper never asks for, so the
-    controller can prove a node's forwarded port reaches this relay and not
-    some other listener on that port.
+    It serves the token on a control path, so the controller can prove that a
+    node's forwarded port reaches this relay and not some other listener.
     """
 
     port: int
@@ -178,10 +176,7 @@ class UpdateRelay:
     ) -> Iterator[RelaySession]:
         """Run the relay for the body's duration.
 
-        Args:
-            source: Internet (with the cache) or a local directory.
-            hosts: Repository host -> upstream scheme from the nodes' sources.
-
+        ``hosts`` maps each host the nodes' sources name to its upstream scheme.
         """
         allowed = {
             host: scheme
@@ -224,41 +219,44 @@ class _Handler(BaseHTTPRequestHandler):
         """Never log request lines: they name hosts and files on the nodes."""
 
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler callback
-        session = self.server.relay
+        stats = self.server.relay.stats
         try:
-            host, components = self._target()
-            if host == CONTROL_HOST:
-                control = {"mode": session.source.kind, "token": session.token}
-                if len(components) != 1 or components[0] not in control:
-                    raise RelayError(404, "unknown control path")
-                self._send_bytes(control[components[0]].encode("ascii"))
-                return
-            if host not in session.hosts:
-                raise RelayError(403, "host not allowed")
-            if session.source.kind == "directory":
-                assert session.source.directory is not None
-                self._send_file(_inside(session.source.directory, host, components))
-                return
-            cached = _inside(session.cache_dir, host, components, must_exist=False)
-            # Only a file that came over TLS is trusted to be what it names;
-            # apt and fwupd still verify it, but a bad copy would stay forever.
-            if (
-                components[-1].endswith(IMMUTABLE_SUFFIXES)
-                and session.hosts[host] == "https"
-                and cached.is_file()
-            ):
-                session.stats.add(cache_hits=1)
-                self._send_file(cached)
-                return
-            self._relay_upstream(session.hosts[host], host, components, cached)
+            self._serve_get(*self._target())
         except RelayError as error:
             if error.status == 404:
-                session.stats.add(missing=1)
+                stats.add(missing=1)
             self._send_error(error.status, error.reason)
         except (OSError, ValueError, http.client.HTTPException):
-            session.stats.add(errors=1)
+            stats.add(errors=1)
             with contextlib.suppress(OSError):
                 self._send_error(502, "upstream failed")
+
+    def _serve_get(self, host: str, components: tuple[str, ...]) -> None:
+        session = self.server.relay
+        if host == CONTROL_HOST:
+            control = {"mode": session.source.kind, "token": session.token}
+            if len(components) != 1 or components[0] not in control:
+                raise RelayError(404, "unknown control path")
+            self._send_text(200, control[components[0]])
+            return
+        if host not in session.hosts:
+            raise RelayError(403, "host not allowed")
+        if session.source.kind == "directory":
+            assert session.source.directory is not None
+            self._send_file(_inside(session.source.directory, host, components))
+            return
+        cached = _inside(session.cache_dir, host, components, must_exist=False)
+        # Only a file that came over TLS is trusted to be what it names;
+        # apt and fwupd still verify it, but a bad copy would stay forever.
+        if (
+            components[-1].endswith(IMMUTABLE_SUFFIXES)
+            and session.hosts[host] == "https"
+            and cached.is_file()
+        ):
+            session.stats.add(cache_hits=1)
+            self._send_file(cached)
+            return
+        self._relay_upstream(session.hosts[host], host, components, cached)
 
     def do_CONNECT(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler callback
         session = self.server.relay
@@ -339,21 +337,13 @@ class _Handler(BaseHTTPRequestHandler):
         raise RelayError(502, "too many redirects")
 
     def _stream(self, response: http.client.HTTPResponse, cached: Path | None) -> None:
-        session = self.server.relay
         length_header = response.getheader("Content-Length")
         length = (
             int(length_header) if length_header and length_header.isdigit() else None
         )
         if length is not None and length > MAX_FILE_BYTES:
             raise RelayError(502, "file too large")
-        handle = None
-        if cached is not None:
-            # The download is served even when it cannot be cached.
-            with contextlib.suppress(OSError):
-                cached.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                handle = tempfile.NamedTemporaryFile(  # noqa: SIM115 - renamed below
-                    dir=cached.parent, prefix=".relay-", delete=False
-                )
+        copy = _CacheCopy(cached)
         complete = False
         try:
             self.send_response(200)
@@ -369,32 +359,18 @@ class _Handler(BaseHTTPRequestHandler):
                 received += len(chunk)
                 if received > MAX_FILE_BYTES:
                     raise RelayError(502, "file too large")
-                if handle is not None:
-                    try:
-                        handle.write(chunk)
-                    except OSError:
-                        # A full or broken cache never fails the download.
-                        handle.close()
-                        with contextlib.suppress(OSError):
-                            os.unlink(handle.name)
-                        handle = None
+                copy.write(chunk)
                 self.wfile.write(chunk)
             # Without a length only a completed chunked body proves the
             # download whole; anything else is served but never cached.
             complete = received == length if length is not None else response.chunked
-            session.stats.add(files=1, bytes=received, upstream_bytes=received)
+            self.server.relay.stats.add(
+                files=1, bytes=received, upstream_bytes=received
+            )
         finally:
             if not complete:
                 self.close_connection = True
-            if handle is not None:
-                handle.close()
-                try:
-                    if not complete or cached is None:
-                        raise OSError("incomplete download")
-                    os.replace(handle.name, cached)
-                except OSError:
-                    with contextlib.suppress(OSError):
-                        os.unlink(handle.name)
+            copy.close(keep=complete)
 
     def _send_file(self, path: Path) -> None:
         if not path.is_file():
@@ -408,8 +384,9 @@ class _Handler(BaseHTTPRequestHandler):
             shutil.copyfileobj(handle, self.wfile, CHUNK_BYTES)
         self.server.relay.stats.add(files=1, bytes=size)
 
-    def _send_bytes(self, body: bytes) -> None:
-        self.send_response(200)
+    def _send_text(self, status: int, text: str) -> None:
+        body = text.encode("ascii", "replace")
+        self.send_response(status)
         self.send_header("Content-Type", "text/plain; charset=ascii")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -429,12 +406,49 @@ class _Handler(BaseHTTPRequestHandler):
             # closing the connection, so the client sees a short download.
             self.close_connection = True
             return
-        body = reason.encode("ascii", "replace")
-        self.send_response(status)
-        self.send_header("Content-Type", "text/plain; charset=ascii")
-        self.send_header("Content-Length", str(len(body)))
-        self.end_headers()
-        self.wfile.write(body)
+        self._send_text(status, reason)
+
+
+class _CacheCopy:
+    """A private copy of a download on its way into the cache.
+
+    The download is served even when it cannot be cached.
+    """
+
+    def __init__(self, target: Path | None) -> None:
+        self._target = target
+        self._handle = None
+        if target is not None:
+            with contextlib.suppress(OSError):
+                target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                self._handle = tempfile.NamedTemporaryFile(  # noqa: SIM115
+                    dir=target.parent, prefix=".relay-", delete=False
+                )
+
+    def write(self, chunk: bytes) -> None:
+        if self._handle is not None:
+            try:
+                self._handle.write(chunk)
+            except OSError:
+                self._handle.close()
+                _unlink_quietly(self._handle.name)
+                self._handle = None
+
+    def close(self, *, keep: bool) -> None:
+        """Move a complete copy into the cache; drop any other."""
+        if self._handle is None or self._target is None:
+            return
+        self._handle.close()
+        with contextlib.suppress(OSError):
+            if keep:
+                os.replace(self._handle.name, self._target)
+                return
+        _unlink_quietly(self._handle.name)
+
+
+def _unlink_quietly(name: str) -> None:
+    with contextlib.suppress(OSError):
+        os.unlink(name)
 
 
 def _inside(
