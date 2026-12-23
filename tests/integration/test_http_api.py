@@ -332,6 +332,24 @@ class UpdateRoutesTests(HTTPTestCase):
         settings = self.paths.data_dir / "update-settings.json"
         self.assertEqual(0o600, settings.stat().st_mode & 0o777)
 
+    def test_a_check_finishes_while_the_host_rebuilds_its_application(self) -> None:
+        # The host has no application from the check's start on.
+        apps = iter([self.host.app])
+        service = UpdateService(
+            store=SettingsStore(self.paths.data_dir / "check-test.json"),
+            relay=self.host.update_relay,
+            app=lambda: next(apps, None),
+            node_ops=self.host.current_update_ops,
+        )
+
+        service.start_check()
+        deadline = time.monotonic() + 5
+        while (updates := service.overview())["checking"]:
+            self.assertLess(time.monotonic(), deadline)
+            time.sleep(0.01)
+
+        self.assertIsNone(updates["check_error"])
+
     def test_helper_install_then_update_now_runs_to_success(self) -> None:
         status, installed = self.request(
             "POST", "/api/v1/updates/helper", {"password": "correct-horse-7"}
