@@ -214,6 +214,19 @@ test("a number is sent as typed, so the controller refuses one that it cannot us
   act("discard").click();
 });
 
+test("a refused setting is named as the form names it", async () => {
+  const messages = ["max_num_seqs must be an integer between 1 and 1024.", "The recipe name must be 1-120 printable characters."];
+  const { failures, act, save } = await openRecipes({ "POST /recipes": () => new Error(messages.shift()) });
+  act("copy").click();
+  await save();
+  await save();
+  assert.deepEqual(failures, [
+    "Concurrent sequences must be an integer between 1 and 1024. Try again.",
+    "The recipe name must be 1-120 printable characters. Try again.",
+  ]);
+  act("discard").click();
+});
+
 test("typing while a recipe is saved does not touch the closed form", async () => {
   const { root, failures, act } = await openRecipes({});
   act("copy").click();

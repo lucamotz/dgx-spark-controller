@@ -44,6 +44,7 @@ const NAME_SETTINGS = [
   ["tokenizer_mode", "Tokenizer mode", "optional, e.g. deepseek_v41"],
   ["moe_backend", "MoE backend", "optional, e.g. marlin"],
 ];
+const SETTING_LABELS = new Map([...NUMBER_SETTINGS, ...NAME_SETTINGS]);
 const KV_DTYPES = ["auto", "fp8", "fp8_e4m3", "fp8_e5m2"];
 const PARALLELISM_MODES = ["tensor", "expert"];
 const CUDA_VARIANTS = ["default", "cu129", "cu130"];
@@ -69,7 +70,12 @@ let ctx = null;
 let root = null;
 let pollTimer = null;
 
-const withBusy = busyRunner(builder.busy, render, (error) => ctx.toast(errorText(error), "danger"));
+const withBusy = busyRunner(builder.busy, render, (error) => ctx.toast(refusalText(error), "danger"));
+
+// The controller's message starts with the key of a refused setting; the form shows its label.
+function refusalText(error) {
+  return errorText(error).replace(/^\w+/, (word) => SETTING_LABELS.get(word) ?? word);
+}
 
 export function mountRecipes(element, context) {
   root = element;
