@@ -10,6 +10,7 @@ local Python children that the test terminates itself.
 
 from __future__ import annotations
 
+import contextlib
 import http.server
 import importlib
 import io
@@ -184,7 +185,7 @@ class CommandAndEnvironmentTests(unittest.TestCase):
 
     def test_child_environment_opts_into_parent_watchdog_without_mutating_input(self):
         base = {"PATH": "/usr/bin", "DGX_CONTROLLER_EXIT_WITH_PARENT": "0"}
-        environment = launcher_service.build_child_environment(base)
+        environment = launcher_service.build_child_environment(base, None)
         self.assertEqual(environment["DGX_CONTROLLER_EXIT_WITH_PARENT"], "1")
         self.assertEqual(environment["PYTHONUNBUFFERED"], "1")
         self.assertEqual(environment["PATH"], "/usr/bin")
@@ -473,6 +474,24 @@ class LocalServiceTests(TempHomeTestCase):
         self.assertIn(
             "launcher stopped the local controller", self.paths.app_log_file.read_text()
         )
+
+    def test_child_uses_the_same_relative_home_from_another_directory(self):
+        popen = FakePopen()
+        home = {"DGX_CONTROLLER_HOME": "home"}
+        with contextlib.chdir(self._tmp.name), mock.patch.dict(os.environ, home):
+            service = launcher_service.LocalService(
+                port=_free_port(),
+                opener=RecordingOpener(DOWN, FakeResponse()),
+                popen=popen,
+                probe_port=lambda _host, _port: False,
+            )
+            self.assertTrue(service.start())
+            self.addCleanup(service.stop)
+            log_path = service.log_path.absolute()
+        _, kwargs = popen.calls[0]
+        with contextlib.chdir(kwargs["cwd"]):
+            child_paths = resolve_app_paths(env=kwargs["env"])
+            self.assertEqual(child_paths.app_log_file.absolute(), log_path)
 
     def test_early_child_exit_raises_with_log_location_and_tail(self):
         service = self.make_service(DOWN, process=FakeProcess(exit_code=1))
