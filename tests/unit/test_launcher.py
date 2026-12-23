@@ -216,6 +216,16 @@ class CommandAndEnvironmentTests(unittest.TestCase):
         with mock.patch("sys.stderr", io.StringIO()), self.assertRaises(SystemExit):
             launcher.parse_args(["--port", "70000"])
 
+    def test_a_relative_interpreter_path_counts_from_the_start_directory(self):
+        for value, expected in (
+            (".venv/bin/python", str(Path.cwd() / ".venv/bin/python")),
+            ("python3", "python3"),  # a bare name is looked up on PATH
+        ):
+            with self.subTest(value=value):
+                self.assertEqual(
+                    expected, launcher.parse_args(["--python", value]).python
+                )
+
 
 class HealthCheckTests(unittest.TestCase):
     def test_healthy_only_for_200_with_status_ok_json(self):

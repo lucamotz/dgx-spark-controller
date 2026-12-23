@@ -32,7 +32,7 @@ Without the optional window extra the launcher opens your default browser and ke
 | `--port N` | Loopback port of the local service (default `18876`). |
 | `--browser` | Use the system browser even if a native window is available. |
 | `--no-open` | Run the local service in the foreground without opening any UI. |
-| `--python PATH` | Interpreter for the service child (default: the launcher's own). |
+| `--python PATH` | Interpreter for the service child (default: the launcher's own). A relative path counts from the directory you start the launcher in; a bare name such as `python3` is looked up on `PATH`. |
 
 If a healthy controller already answers on the port, the launcher does not start a second one. It only opens the UI, and closing the window leaves that service running.
 
