@@ -98,7 +98,8 @@ args+=(--entrypoint "" "$VLLM_IMAGE"
   --max-num-batched-tokens "$MAX_NUM_BATCHED_TOKENS"
   --gpu-memory-utilization "$GPU_MEMORY_UTILIZATION"
   --kv-cache-dtype "$KV_CACHE_DTYPE")
-if [ "$ENABLE_PREFIX_CACHING" = 1 ]; then args+=(--enable-prefix-caching); fi
+# vLLM uses prefix caching unless it is told not to.
+if [ "$ENABLE_PREFIX_CACHING" = 1 ]; then args+=(--enable-prefix-caching); else args+=(--no-enable-prefix-caching); fi
 if [ "$TRUST_REMOTE_CODE" = 1 ]; then args+=(--trust-remote-code); fi
 if [ "$ENFORCE_EAGER" = 1 ]; then args+=(--enforce-eager); fi
 if [ "$TOOL_CALL_PARSER" != none ]; then args+=(--enable-auto-tool-choice --tool-call-parser "$TOOL_CALL_PARSER"); fi
