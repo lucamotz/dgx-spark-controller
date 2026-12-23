@@ -243,6 +243,7 @@ class ClusterUpdateTests(LifecycleTestCase):
             ("node_unreachable", "the connection to the node and the update source"),
             ("update_check_failed", "free disk space and its apt sources"),
             ("update_running", "Wait until"),
+            ("systemd_unavailable", "Check systemd on the node"),
             ("apt_update_failed", "Check the update source"),
         ):
 

@@ -297,8 +297,9 @@ All root work on a node goes through
 
 `download` and `apply` run in the transient system unit
 `dgx-spark-controller-update.service`, so they outlive the SSH session;
-`check` and `reboot` refuse while it is active, and a second `download` or
-`apply` reports the running one. State is kept in
+`check` and `reboot` refuse until it has stopped, and a second `download` or
+`apply` reports the running one. If systemd does not answer, all four refuse
+with `systemd-unavailable`, and `status` keeps a run `running`. State is kept in
 `/var/lib/dgx-spark-controller-update/` and the run log in
 `/var/log/dgx-spark-controller-update.log`.
 
@@ -309,6 +310,11 @@ The Updates page shows each node's helper as `ready`, `missing`, `outdated`
 [Security](SECURITY.md#system-updates)). To remove it, run
 `sudo /usr/local/sbin/dgx-spark-controller-update uninstall` on the node; it
 deletes the helper, its sudoers rule and its state, and keeps the log.
+
+A controller version with a changed helper makes every node's helper
+`outdated`. Install it again from the Updates page. Until then **Update now** is
+disabled, a check skips the node, and a scheduled update fails with
+`update_helper_not_ready` before anything stops.
 
 ### Update relay
 

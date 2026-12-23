@@ -259,6 +259,11 @@ class ParserTests(unittest.TestCase):
             parse_check("ERROR=update-running\n")
         self.assertIn("still busy", caught.exception.message)
 
+    def test_a_check_names_a_systemd_that_does_not_answer(self) -> None:
+        with raises_code(self, UpdateNodeError, "systemd_unavailable") as caught:
+            parse_check("ERROR=systemd-unavailable\n")
+        self.assertIn("systemd on the node", caught.exception.message)
+
 
 class HelperCallTests(unittest.TestCase):
     def test_a_node_without_a_boot_id_or_readable_links_is_not_observable(
@@ -291,7 +296,10 @@ class HelperCallTests(unittest.TestCase):
         LOST = "node_unreachable"  # noqa: N806
         for status, answer, code in (
             (255, f"BOOT_ID={BOOT_ID}\n", LOST),
-            (0, "ERROR=update-running\nSYSTEM_STATE=running\n", "update_running"),
+            (0, "ERROR=not-root\nSYSTEM_STATE=running\n", "not_root"),
+            # Possible again once the run's unit has stopped or systemd answers.
+            (0, "ERROR=update-running\nSYSTEM_STATE=running\n", LOST),
+            (0, "ERROR=systemd-unavailable\nSYSTEM_STATE=running\n", LOST),
             (0, "SYSTEM_STATE=degraded\n", "reboot_failed"),
             # Going down, perhaps for an earlier request whose answer was lost.
             (0, "ERROR=reboot-schedule-failed\nSYSTEM_STATE=stopping\n", LOST),
