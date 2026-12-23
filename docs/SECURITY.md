@@ -4,6 +4,13 @@ The controller is a single-user, local tool. It assumes a trusted operator
 account on the controller host and is not designed for Internet exposure or
 multi-user access.
 
+## Report a vulnerability
+
+Report it privately with the **Report a vulnerability** button on this project's
+[GitHub security page](https://github.com/lucamotz/dgx-spark-controller/security),
+not in a public issue or pull request. Name the version or commit and the steps
+that show the problem. Leave out tokens, keys and the addresses of your nodes.
+
 ## Trust boundaries
 
 - **Browser and API input is untrusted.** Requests carry identifiers and
