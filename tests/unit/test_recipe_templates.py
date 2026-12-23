@@ -33,7 +33,7 @@ from recipe_fakes import (
 from controller.domain import ModelProfile
 from controller.recipes.nodeops import parse_status
 from controller.recipes.render import render_recipe
-from controller.recipes.spec import RecipePlacement
+from controller.recipes.spec import NAME_SETTINGS, RecipeDraft, RecipePlacement
 from controller.transport.vllm_identity import command_has_exact_tokens
 
 
@@ -70,6 +70,20 @@ class StartScriptContractTests(unittest.TestCase):
         self._assert_identity(argv[argv.index(BASE_IMAGE) + 1 :], profile)
         label = environment["DEPLOYMENT_LABEL"]
         self.assertIn(f"io.github.dgx-spark-controller.deployment={label}", argv)
+
+    def test_a_setting_of_none_matches_the_launched_command(self) -> None:
+        # start.sh leaves out the option of each of these when its value is none.
+        saved = make_draft().to_dict()
+        for name in NAME_SETTINGS:
+            saved["settings"][name] = "none"
+        rendered = render(RecipeDraft.from_dict(saved))
+        environment = {
+            **rendered.base_environment,
+            **rendered.node_environment["spark-a"],
+        }
+        result, argv = start_rank(self.root, environment, self.MODEL_DIR)
+        self.assertEqual(0, result.returncode, result.stderr)
+        self._assert_identity(argv[argv.index(BASE_IMAGE) + 1 :], rendered.profile())
 
     def test_every_multi_node_rank_matches_the_rendered_identity(self) -> None:
         tensor_tail = ["--master-addr", "198.51.100.1", "--master-port", "29501"]
