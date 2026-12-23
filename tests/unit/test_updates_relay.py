@@ -318,6 +318,23 @@ class UpdateRelayTests(unittest.TestCase):
                 self.assertEqual((1, 0), (relay.stats.files, relay.stats.errors))
                 self.assertEqual([], self.cached_files())
 
+    def test_a_copy_is_cached_only_after_it_reached_the_disk(self) -> None:
+        self.upstream(FakeUpstream(body=b"package"))
+        port = self.serve().port
+        with patch("controller.updates.relay.os.fsync", side_effect=OSError):
+            self.assertEqual((200, b"package"), self.get(port, PACKAGE))
+
+        self.assertEqual([], self.cached_files())
+
+    def test_a_new_session_removes_partial_copies_of_a_killed_one(self) -> None:
+        package = self.cached(PACKAGE)
+        package.parent.mkdir(parents=True)
+        package.write_bytes(b"package")
+        (package.parent / ".relay-abc123").write_bytes(b"pack")
+        self.serve()
+
+        self.assertEqual([package], self.cached_files())
+
     def test_refuses_upstream_peers_on_this_host_or_its_link(self) -> None:
         port = self.serve().port
         for address in (
