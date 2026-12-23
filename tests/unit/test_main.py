@@ -9,6 +9,8 @@ import json
 import os
 import signal
 import socket
+import subprocess
+import sys
 import tempfile
 import threading
 import unittest
@@ -53,6 +55,31 @@ class StartTests(unittest.TestCase):
         ):
             main(["--mode", "fake", "--port", "0"])
         socket.create_server(servers[0].server_address).close()
+
+    def test_a_launcher_that_dies_during_the_start_ends_the_service(self) -> None:
+        service = """
+import time
+from controller import main
+def start(**_options):
+    print("starting", flush=True)
+    time.sleep(60)
+    raise SystemExit
+main.ServiceHost = start
+main.main(["--mode", "fake", "--port", "0"])
+"""
+        launcher = f"""
+import subprocess, sys
+command = [sys.executable, "-c", {service!r}]
+subprocess.Popen(command, stdout=subprocess.PIPE).stdout.readline()
+"""
+        # The service holds stderr open, so this returns when it has ended too.
+        subprocess.run(
+            [sys.executable, "-c", launcher],
+            env={**os.environ, "DGX_CONTROLLER_EXIT_WITH_PARENT": "1"},
+            stderr=subprocess.PIPE,
+            timeout=30,
+            check=True,
+        )
 
     def test_health_answers_during_the_start_and_requests_after_it(self) -> None:
         healthy_during_the_start = []
