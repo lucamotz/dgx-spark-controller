@@ -785,12 +785,17 @@ class CrashDetectionTests(WatchdogTestCase):
             reachable=True,
             free_memory_bytes=0,
             unit_state=UnitState.STOPPED,
-            facts={"container_status": "exited", "container_exit_code": 137},
+            facts={"containers": {DEPLOYMENT: {"status": "exited", "exit_code": 137}}},
         )
+        other = replace(spec, deployment_id="another")
 
         self.assertEqual(
             "container exited with exit code 137",
             rank_problem(observation, spec.assignments[0], spec),
+        )
+        self.assertEqual(
+            "process or container gone",
+            rank_problem(observation, other.assignments[0], other),
         )
 
 

@@ -205,7 +205,7 @@ class PlacementVerifier:
             if (
                 observation.reachable
                 and observation.unit_state is UnitState.STOPPED
-                and observation.facts.get("exited_deployment_id") == spec.deployment_id
+                and observation.container_of(spec.deployment_id).get("exited")
             ):
                 raise VerificationFailed(
                     "cluster_container_exited",

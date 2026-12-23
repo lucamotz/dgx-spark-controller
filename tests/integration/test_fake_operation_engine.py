@@ -74,7 +74,8 @@ class LoadAndUnloadTests(LifecycleTestCase):
         class StaleExitTransport(FakeNodeTransport):
             def observe(self, node_id):
                 return replace(
-                    super().observe(node_id), facts={"exited_deployment_id": "fresh"}
+                    super().observe(node_id),
+                    facts={"containers": {"fresh": {"exited": True}}},
                 )
 
         self.use_transport(StaleExitTransport(fake_nodes("node-a")))

@@ -106,6 +106,15 @@ class NodeObservation:
             and self.free_memory_bytes >= minimum_free_memory_bytes
         )
 
+    def container_of(self, deployment_id: str) -> Mapping[str, Any]:
+        """``status`` and ``exit_code`` of a deployment's container, if it exists.
+
+        ``exited`` is true only for a proven exit after a completed launch. The
+        node may show another workload meanwhile.
+        """
+        containers: Mapping[str, Any] = self.facts.get("containers", {})
+        return containers.get(deployment_id, {})
+
 
 @dataclass(frozen=True)
 class PreflightCheck:
