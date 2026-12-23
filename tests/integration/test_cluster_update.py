@@ -408,6 +408,72 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertEqual(OperationState.SUCCEEDED, operation.state)
         self.assertIn(("node-b", "reboot"), self.updates.calls)
 
+    def start_apply_on_b_late(self, **early: str) -> None:
+        """Lose the answer to node-b's apply; its run is up after one wait.
+
+        Until then its helper reports its last run, changed by ``early``.
+        """
+        start_run, waiting = self.updates.start_run, []
+
+        def lose_answer_on_b(node_id, mode):
+            if (node_id, mode) != ("node-b", "apply"):
+                return start_run(node_id, mode)
+            node = self.updates.nodes[node_id]
+            node.run = replace(node.run, **early)
+            waiting.append((node_id, mode))
+            raise UpdateNodeError("node_unreachable", "connection reset")
+
+        def sleep(_seconds):
+            if waiting:
+                start_run(*waiting.pop())
+
+        self.updates.start_run = lose_answer_on_b
+        # Node-a's install outlasts the wait, so a restore would meet node-b's.
+        self.updates.polls_per_run = 2
+        self.updater = self.make_updater(sleeper=sleep)
+
+    def assert_install_on_b_is_followed(self) -> None:
+        run_at_restore = []
+        start = self.transport.start
+
+        def record(*args, **options):
+            run_at_restore.append(self.updates.nodes["node-b"].run.state)
+            return start(*args, **options)
+
+        self.transport.start = record
+
+        operation = self.update()
+
+        self.assertEqual(["succeeded", "succeeded"], run_at_restore)
+        self.assertEqual(OperationState.SUCCEEDED, operation.state)
+        self.assertIn(("node-b", "reboot"), self.updates.calls)
+
+    def test_an_apply_asked_for_before_its_unit_exists_is_followed(self) -> None:
+        self.start_apply_on_b_late(mode="apply", state="interrupted")
+        self.assert_install_on_b_is_followed()
+
+    def test_an_apply_asked_for_before_its_state_is_saved_is_followed(self) -> None:
+        self.start_apply_on_b_late()
+        self.assert_install_on_b_is_followed()
+
+    def test_an_apply_that_stays_interrupted_is_a_failed_install(self) -> None:
+        start_run = self.updates.start_run
+
+        def crash_on_b(node_id, mode):
+            if (node_id, mode) != ("node-b", "apply"):
+                return start_run(node_id, mode)
+            node = self.updates.nodes[node_id]
+            node.run = replace(node.run, mode=mode, state="interrupted")
+            raise UpdateNodeError("node_unreachable", "connection reset")
+
+        self.updates.start_run = crash_on_b
+
+        operation = self.update()
+
+        self.assertEqual("update_install_failed", operation.error_code)
+        self.assertNotIn(("node-b", "reboot"), self.updates.calls)
+        self.assertTrue(self.serving())
+
     def test_an_unexpected_error_leaves_its_traceback_but_no_secret_in_the_log(
         self,
     ) -> None:
