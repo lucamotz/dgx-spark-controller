@@ -249,8 +249,12 @@ the exact contract it was started with. See
 
 **Cancel** a running prepare from the Operations page
 (`POST /api/v1/operations/{id}/cancel`). The controller stops the prepare
-units and any download container on every node. A prepare fails after 6
-hours, or when a node stops reporting progress for six consecutive polls.
+units and any download container on every node. Once the controller has seen
+every node finish, the prepare still registers its profile and succeeds; delete
+the recipe if you do not want it. If the controller restarts right after the
+request, the request is forgotten and the prepare goes on: cancel it again. A
+prepare fails after 6 hours, or when a node stops reporting progress for six
+consecutive polls.
 
 After a failed or cancelled prepare, once its units have stopped and no
 profile was registered from it, the controller removes exactly that prepare's
