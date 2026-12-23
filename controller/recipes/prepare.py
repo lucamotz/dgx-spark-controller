@@ -518,6 +518,18 @@ class PrepareRunner:
             # reattaches to or settles this operation.
             return
         if run is not None:
+            # Not from the journal: the clean-up below must not depend on it.
+            profile_id: str | None = run.profile_id
+        else:
+            started = prepare_started(self.journal, operation_id)
+            profile_id = started[0] if started else None
+        if profile_id is not None and self.generated.exists(profile_id):
+            # The recipe is prepared, so only writing its end or the reload failed.
+            record = self.journal.get_operation(operation_id)
+            if record is not None and not record.state.terminal:
+                self._finish_registered(operation_id, draft_id, profile_id)
+            return
+        if run is not None:
             self._stop_and_clean_up(run)
         failure = operation_error(
             error,
