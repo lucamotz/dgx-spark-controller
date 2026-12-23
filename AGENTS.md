@@ -25,8 +25,8 @@ Read, in order:
 1. `README.md`: product scope and safety model.
 2. `docs/ARCHITECTURE.md` and `docs/REPOSITORY_MAP.md`: module boundaries.
 3. `controller/domain.py` and `controller/config.py`: reviewed desired-state inputs.
-4. `controller/operations.py`, `controller/persistence.py`, `controller/orchestrator.py`:
-   operation records, journal, locks, and side-effect sequencing.
+4. `controller/operations.py`, `persistence.py`, `leases.py`, `orchestrator.py`,
+   `verification.py`: operation records, journal, locks, side-effect sequencing, proofs.
 5. `controller/transport/` and `controller/runners/`: remote boundaries.
 6. `controller/host.py`, `controller/discovery/`, `controller/catalog/`,
    `controller/recipes/`: setup mode, onboarding, and the recipe builder.
@@ -46,18 +46,20 @@ uv pip install --python .venv/bin/python -e '.[dev]'
 
 ```bash
 .venv/bin/python -m pytest tests -q
-.venv/bin/python -m pytest tests/unit/test_recipes.py -v
+.venv/bin/python -m pytest tests/unit/test_recipe_render.py -v
 .venv/bin/python tests/e2e_fake/ui_static_test.py
 for test_file in tests/frontend/*_test.mjs; do node "$test_file"; done
 ```
 
 When adding tests: decide what failure you are guarding against and test it at
 the cheapest level (unit over integration over end to end). Assert observable
-behavior through public APIs. Extend existing files and helpers
-(`tests/unit/catalog_fakes.py`, `tests/unit/harness.py`,
-`tests/integration/lifecycle_fakes.py`, the fake transport, `FakeDiscoveryBackend`,
-`FakeRecipeNodeOps`, `FakeUpdateNodeOps`) before adding new ones. Tests must
-be offline and deterministic; they never touch a real node. One behavior per
+behavior through public APIs. Extend existing files and helpers before adding
+new ones: `harness.py` (polling, inline executors, remote scripts in a local
+`bash`), `catalog_fakes.py`, `discovery_fakes.py`, `recipe_fakes.py` and
+`transport_specs.py` in `tests/unit/`, `tests/integration/lifecycle_fakes.py`,
+`tests/frontend/helpers.mjs`, and the fakes of fake mode: `FakeNodeTransport`,
+`FakeDiscoveryBackend`, `FakeRecipeNodeOps`, `FakeUpdateNodeOps`. Tests must be
+offline and deterministic; they never touch a real node. One behavior per
 test with the smallest setup; no trivial tests (defaults, getters, "no
 exception") and no tests for states real deployments cannot reach. Never
 synchronize with a fixed sleep; poll a condition with a timeout.
@@ -93,6 +95,9 @@ synchronize with a fixed sleep; poll a condition with a timeout.
   | end a recipe operation with an error | `recipes.journaling` |
   | `KEY=VALUE` output of a remote script | `transport.script_output` |
   | text shown in the browser | `resources.safe_text` |
+  | a local command | `discovery.commands.run_captured` |
+  | a script on a node | `transport.ssh.SSHExecutor` |
+  | a request, markup or click handler in the UI | `webui/ui-core.js` |
 
 - No speculative generality: no unused options, flags, parameters or
   single-implementation abstractions, and no defensive `try`/`except` or
@@ -161,15 +166,16 @@ The pre-commit `commit-msg` hook adds `Signed-off-by` automatically.
 
 ## Files that change together
 
-- Domain field, enum, or transition: `controller/domain.py`, its unit test, the
-  JSON parser, `docs/STATE_AND_ERROR_CATALOG.md`, and schema docs.
+- Domain field, operation state, or transition: `controller/domain.py` or
+  `operations.py`, `tests/unit/test_domain.py`, the JSON parser,
+  `docs/STATE_AND_ERROR_CATALOG.md`, and schema docs.
 - JSON key or default: `controller/config.py`, the examples in
   `config/examples/`, `tests/unit/test_config.py`, `docs/CONFIGURATION.md`.
 - API route: `controller/server.py`, `docs/API.md`, an HTTP test, and the UI
   module that calls it.
 - Recipe template: the script, `controller/recipes/render.py` (identity
   fragments must match the launched command), and
-  `tests/unit/test_recipes.py` (the contract tests run the real script).
+  `tests/unit/test_recipe_templates.py` (the contract tests run the real script).
 - Safety invariant: the code, `docs/SECURITY.md`, an ADR in `docs/adr/`, and a
   scenario test written before the implementation.
 

@@ -6,21 +6,15 @@ contact a DGX Spark, run SSH against a real host, or change a remote model.
 
 ## Set up
 
-```bash
-uv venv --python 3.14 .venv
-uv pip install --python .venv/bin/python -e '.[dev]'
-.venv/bin/pre-commit install
-```
-
-The `dev` extra installs pytest and pre-commit, which installs the linters at
-the versions pinned in `.pre-commit-config.yaml`. The service itself needs only
-the standard library.
+Create the `.venv` as in [AGENTS.md](../AGENTS.md#development-workflow). Its
+`dev` extra installs pytest and pre-commit, which installs the linters at the
+versions pinned in `.pre-commit-config.yaml`.
 
 ## Run the checks
 
 ```bash
-.venv/bin/python -m pytest tests -q                       # everything below except Node.js
-.venv/bin/python -m pytest tests/unit/test_recipes.py -q  # one module
+.venv/bin/python -m pytest tests -q                       # all Python tests
+.venv/bin/python -m pytest tests/unit/test_config.py -q   # one module
 .venv/bin/python tests/e2e_fake/ui_static_test.py         # UI static checks on their own
 for test_file in tests/frontend/*_test.mjs; do node "$test_file"; done  # Node.js, no packages
 .venv/bin/pre-commit run --all-files
@@ -32,27 +26,30 @@ exported helpers that need no DOM. Without a system Node.js, the runtime that
 pre-commit provisions for the ESLint and markdownlint hooks works too, for
 example `~/.cache/pre-commit/repo*/node_env-lts/bin/node`.
 
-The `prepare.sh` contract tests in `test_recipes.py` need GNU coreutils and run
-only on Linux. The PyObjC launcher test runs only on macOS with the `desktop`
-extra.
+The `prepare.sh` contract tests in `test_recipe_templates.py` need GNU coreutils
+and run only on Linux. The PyObjC launcher test runs only on macOS with the
+`desktop` extra.
 
 ## What the tests cover
 
 | Layer | Location | Scope |
 | --- | --- | --- |
-| domain and config | `tests/unit/test_domain.py`, `test_config.py`, `test_paths.py` | records, transitions, strict parsing, per-OS directories |
+| domain and config | `tests/unit/test_domain.py`, `test_config.py`, `test_paths.py` | operation state transitions, node selection, strict parsing, the committed examples, per-OS directories |
 | journal and service | `test_operation_journal.py`, `test_application_service.py` | durability, idempotency, redaction, identifier-only projection |
-| SSH and runners | `test_ssh_transport.py`, `test_managed_ssh_transport.py`, `test_telemetry.py`, `test_remote_script_goldens.py` | exact argv, fixed scripts, reverse tunnels, secrets on stdin only, per-node and head-script launch, ownership, bounded telemetry, every remote script pinned byte for byte in `tests/fixtures/remote_scripts/` |
-| discovery | `test_discovery_network.py`, `test_discovery_scanner.py`, `test_discovery_mdns.py`, `test_discovery_hostkeys.py`, `test_discovery_identify.py` | private-range validation, scan bounds, banner and mDNS parsing, host-key pinning and the read-only `known_hosts` comparison (temporary files only), recorded identify probes (NVIDIA runtime, CDI only, neither) |
+| SSH and runners | `test_ssh_transport.py`, `test_managed_ssh_transport.py`, `test_telemetry.py`, `test_remote_script_goldens.py` | exact argv, reverse tunnels, secrets on stdin only, ownership, per-node and head-script launch, canary and copy probes, bounded telemetry, every remote script pinned byte for byte in `tests/fixtures/remote_scripts/` |
+| discovery | `test_discovery_network.py`, `test_discovery_scanner.py`, `test_discovery_mdns.py`, `test_discovery_hostkeys.py`, `test_discovery_sshkeys.py`, `test_discovery_identify.py` | private-range validation, scan bounds, banner and mDNS parsing, host-key pinning, the read-only `known_hosts` comparison, key discovery and generation (temporary files only), recorded identify probes |
 | setup and host | `test_setup_and_host.py` | host-key trust, identify-before-save, setup mode, reload, a generated recipe from setup to load |
 | catalog | `test_catalog_http.py`, `test_catalog_huggingface.py`, `test_catalog_vllm_releases.py` | allowlist and redirects, size caps, link parsing, safetensors headers, fit estimates, digest pinning, against `tests/fixtures/catalog/` |
-| recipes | `test_recipes.py` | draft bounds, rendering, environment allowlist, template and removal scripts, prepare cleanup, lingering, restart reattach, progress, delete |
-| updates | `test_updates_settings.py`, `test_updates_relay.py`, `test_updates_nodeops.py`, `test_updates_helper_script.py` | schedule slots, grace period and DST, fail-closed settings, the relay's allowlist, path confinement, cache, redirects and tunnels against a local upstream, the helper hash gate before `sudo`, the password on stdin only, the staged copy's removal, the helper's argument and sudoers checks |
-| watchdog | `test_watchdog.py` | crash confirmation over three probes, transient failures and unreachable nodes ignored, crash reports and their support bundle, recovery through recover and load, retry of a failed load, crash loop, backoff, changed revision, operator takeover, pause and leases, disabled profiles left alone; the quality watch: healthy, low and idle windows, unreadable counters, a restarted server or a new load starting over, the hold, recovery, a schedule decided again after a catalog change or a cancelled recovery, pause and budget, and the support bundle's kernel faults and metrics; copy probes: faithful, failed, cleared and inconclusive replies, a queued probe not holding up crash detection, a copy trip decided again |
-| launcher | `test_launcher.py` | window/browser choice, child ownership, no remote calls |
-| fake engine | `tests/integration/test_fake_operation_engine.py`, `test_operation_traces.py` | load, switch (including across placements), unload, recovery, wrong alias, completion canary, unmanaged conflicts, partial failures, restart proof, cluster updates (download while serving, up to date, a pending reboot alone, failed download, partial or unstartable install, a node that never returns, relay tunnel failure, failed restore, unmanaged refusal), journal traces pinned in `tests/fixtures/lifecycle/` |
-| HTTP | `tests/integration/test_http_api.py` | loopback binding, routes, envelopes, idempotency, setup mode, the loopback `Host` guard, update settings, helper install, update run and its refusals |
-| UI | `tests/e2e_fake/ui_static_test.py`, `tests/frontend/*.mjs` | assets, accessibility markers, this documentation's route list, telemetry, deployment and recipe progress rendering, the header status, host-key fingerprint and `known_hosts` rendering, model-card memory, provenance and **Loaded** helpers, update node rows and confirmation |
+| recipe drafts | `test_recipe_spec.py`, `test_recipe_render.py`, `test_recipe_local_images.py` | draft bounds, rendered environment and profile, operator-pinned images |
+| recipe runs | `test_recipe_service.py`, `test_recipe_prepare.py`, `test_recipe_delete.py` | request checks, progress, lingering, cleanup, restart reattach, delete and its refusals |
+| recipe scripts | `test_recipe_templates.py`, `test_recipe_nodeops.py` | the template scripts and the removal scripts run in a local `bash`, status parsing |
+| updates | `test_updates_settings.py`, `test_updates_relay.py`, `test_updates_nodeops.py`, `test_updates_helper_script.py` | schedule slots and DST, fail-closed settings, the relay's allowlist, path confinement, cache and tunnels against a local upstream, the helper hash gate before `sudo`, the password on stdin only, the helper's argument and sudoers checks |
+| watchdog | `test_watchdog.py` | crash confirmation, crash and quality reports, GPU faults, foreign workloads, recovery with its budget and backoff, pause, draft acceptance windows, copy probes, the hold |
+| launcher | `test_launcher.py` | window/browser choice, child ownership, no lifecycle calls |
+| lifecycle | `tests/integration/test_fake_operation_engine.py`, `test_operation_traces.py` | load, switch (including across placements), unload, recovery, wrong alias, completion canary, unmanaged conflicts, partial failures, restart proof, journal traces pinned in `tests/fixtures/lifecycle/` |
+| cluster update | `tests/integration/test_cluster_update.py` | download while serving, up to date, a pending reboot alone, failed download, partial or unstartable install, a node that never returns, relay tunnel failure, failed restore, unmanaged refusal |
+| HTTP | `tests/integration/test_http_api.py`, `tests/unit/test_http_service_routes.py` | loopback binding, the loopback `Host` guard, envelopes, idempotency, lifecycle, watchdog and update routes; setup mode, setup, catalog and recipe routes |
+| UI | `tests/e2e_fake/ui_static_test.py`, `tests/frontend/*_test.mjs` | assets, accessibility markers, the route list in [UI.md](UI.md); rendering of status, deployments, models, operations, recipes, setup, telemetry and updates |
 
 The fake transport models memory use, delayed readiness, wrong aliases,
 unreachable nodes, unmanaged processes, start/stop failures and completion
@@ -115,13 +112,8 @@ actionlint, shellcheck, JSON and whitespace checks, mypy on `controller` and
 `tools`, ESLint, an SPDX header check, a no-spaces-in-file-names check, and a
 `commit-msg` hook that adds a DCO `Signed-off-by` line.
 
-ESLint runs as a local hook with pinned `eslint`, `@eslint/js` and `globals`
-packages on the Node.js LTS runtime that pre-commit installs. The flat config
-`eslint.config.mjs` applies the `@eslint/js` recommended rules with browser
-globals to `controller/webui/**` and Node.js globals to `tests/frontend/**`.
-It loads those packages with `createRequire`, because pre-commit exposes them
-through `NODE_PATH`, which ES module imports ignore. There is no formatter
-for JavaScript.
+ESLint runs the recommended rules (`eslint.config.mjs`) on the Node.js runtime
+that pre-commit installs. There is no formatter for JavaScript.
 
 ## Live checks
 

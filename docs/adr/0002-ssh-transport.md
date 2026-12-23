@@ -36,8 +36,9 @@ configuration or operation contracts.
   `StrictHostKeyChecking=yes` (`controller/discovery/hostkeys.py`).
 - Authentication is key-only (`BatchMode=yes`); authorizing a key with
   `ssh-copy-id` stays with the operator.
-- Recipe preparation uses the same executor through
-  `controller/recipes/nodeops.py`, with its own fixed scripts.
+- Recipe preparation and deletion use the same executor through
+  `controller/recipes/nodeops.py`, with their own fixed scripts; those that
+  delete are in `controller/recipes/removal_scripts.py`.
 - System updates use the same executor through
   `controller/updates/nodeops.py`: fixed scripts, one `ssh -R` reverse
   tunnel per node to the update relay that lasts as long as its stdin pipe,

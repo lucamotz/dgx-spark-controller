@@ -5,86 +5,47 @@ with a zero-build browser UI. It reaches DGX Spark nodes over SSH, keeps a
 durable operation journal in SQLite, and is the single owner of model
 lifecycles on the nodes it manages.
 
-## Module map
+## Modules and dependencies
+
+The [repository map](REPOSITORY_MAP.md) names every module and its task. This
+is how the main ones import each other (`A -> B` means A imports B). There are
+no import cycles.
 
 ```text
-controller.launcher           desktop launcher: native window or browser; owns only its local child
-controller.main               CLI: parses options, builds ServiceHost and the HTTP server
-controller.server             loopback HTTP routes and static UI files
-controller.host               ServiceHost: setup mode, hot reload, long-lived services
-├─ controller.app             ControllerApplication: lifecycle requests and one lifecycle worker
-│  ├─ controller.resources    browser-safe resource shapes and text redaction
-│  ├─ controller.projection   profile + node IDs -> DeploymentSpec
-│  ├─ controller.orchestrator load, unload, recover; leases, readiness, rollback
-│  ├─ controller.reconcile    restart and on-demand reconciliation from fresh observations
-│  ├─ controller.crash_report the journaled crash and quality reports: diagnostics, decision
-│  ├─ controller.telemetry    shared, rate-limited capacity sample cache
-│  └─ controller.transport    NodeTransport protocol
-│     ├─ fake                 deterministic in-memory nodes
-│     └─ managed_ssh          observations and lifecycle over SSH
-│        ├─ managed_config    validated node and cluster-recipe settings
-│        ├─ observation       unit and cluster probes and their parsers
-│        ├─ vllm_identity     exact argv and environment identity of a container
-│        ├─ preflight_checks  read-only launch gates
-│        ├─ cluster_scripts   pinned cluster start, stop, overlay and marker scripts
-│        ├─ script_output     parsing of KEY=VALUE script output
-│        ├─ ssh               bounded `ssh ... bash -s` execution of fixed scripts
-│        └─ runners.systemd_user  named `systemd --user` units for single-node profiles
-├─ controller.discovery       onboarding wizard backend
-│  ├─ network, scanner, mdns  private-subnet scan and candidate ranking
-│  ├─ hostkeys                ssh-keyscan, fingerprints, controller known_hosts, ~/.ssh read-only lookup
-│  ├─ sshkeys                 key discovery and generation (never reads private keys)
-│  ├─ identify                read-only identity probe and link check
-│  ├─ commands                bounded argv-only local command runner
-│  └─ setup                   SetupService: wizard state; writes nodes.json
-├─ controller.recipes         recipe builder
-│  ├─ spec, store             validated drafts, one JSON file per draft
-│  ├─ generated               generated profile files in the data directory
-│  ├─ catalog_client          cached access to controller.catalog
-│  ├─ render                  remote environment files and the generated profile
-│  ├─ nodeops                 fixed prepare and removal scripts over SSH (and a fake)
-│  ├─ service                 RecipeService: drafts and the worker for both runs
-│  ├─ prepare, delete         the journaled prepare and delete-recipe runs
-│  ├─ journaling              shared operation outcomes and prepare history
-│  └─ templates/vllm-release  pinned prepare.sh, start.sh, stop.sh
-├─ controller.updates         scheduled system updates of the nodes
-│  ├─ settings                schedule and download source in update-settings.json
-│  ├─ service                 UpdateService: Updates page, helper install, scheduler thread
-│  ├─ engine                  ClusterUpdateEngine: the journaled update run on the lifecycle worker
-│  ├─ nodeops                 helper calls, node facts and reverse tunnels over SSH (and a fake)
-│  ├─ relay                   loopback update relay: Internet with a cache, or a local directory
-│  └─ templates               root helper dgx-spark-controller-update.sh
-└─ controller.watchdog        probes serving deployments and their draft acceptance; queues reports and recoveries
-controller.catalog            allowlisted HTTPS JSON and safetensors headers: huggingface, vllm_releases, http
-controller.config, domain     strict JSON parsing into immutable records
-controller.errors             base class of failures with a code and a next step
-controller.operations, persistence  operation records and the SQLite journal
-controller.paths              per-OS config, data and log directories; private file writes
-controller.webui              static HTML, CSS and ES modules
+main -> server -> host
+host -> app, watchdog, discovery.setup, recipes.service, updates.service
+host -> transport.{managed_ssh, fake}
+app -> projection, orchestrator, reconcile, crash_report, updates.engine
+watchdog -> app, crash_report, quality_watch
+crash_report -> orchestrator, quality_watch
+updates.service -> app
+updates.engine -> orchestrator
+{updates.service, updates.engine} -> updates.{settings, nodeops, relay}
+orchestrator -> verification -> leases -> persistence
+discovery.setup -> discovery.{network, scanner, hostkeys, sshkeys, identify}
+recipes.service -> recipes.{spec, store, prepare, delete, catalog_client}
+recipes.{prepare, delete} -> recipes.{render, nodeops}
+recipes.catalog_client -> catalog
+recipes.render -> transport.{preflight_checks, vllm_identity}
+transport.managed_ssh -> runners.systemd_user -> transport.ssh
+{discovery.identify, recipes.nodeops, updates.nodeops} -> transport.ssh
+launcher -> launcher_window -> launcher_service
 ```
 
-## Dependency direction
-
-```text
-server -> host -> app -> projection / orchestrator / reconcile -> persistence + NodeTransport
-          host -> watchdog -> app -> crash_report -> orchestrator + NodeTransport
-          host -> discovery.setup -> discovery.{network, scanner, hostkeys, sshkeys, identify}
-                                     discovery.identify -> transport.{ssh, script_output}
-          recipes.{render, nodeops}, updates.{engine, nodeops} -> transport
-          host -> recipes.service -> recipes.{prepare, delete, render, nodeops, store} + catalog_client -> catalog
-          host -> updates.service -> updates.{settings, nodeops, relay} + app
-                  app -> updates.engine -> orchestrator + updates.{nodeops, relay}
-config JSON -> config -> domain records -> projection -> DeploymentSpec
-```
-
-- `domain` is side-effect free. `config` reads local JSON and never connects to
-  a node. `paths` resolves directories (and creates them on request) and
-  writes private files atomically.
-- Transports, runners, discovery and recipe node operations never import the
-  server or the UI. The browser reaches remote work only through journaled
-  operations, fixed read-only wizard probes, and the Updates page's check and
-  one-time helper install, which run fixed helper commands without a journal
-  entry.
+- `domain` is side-effect free. `config` reads local JSON into `domain`
+  records and never connects to a node. `projection` turns a profile and node
+  IDs into a `DeploymentSpec`. `paths` resolves directories (and creates them
+  on request) and writes private files atomically.
+- Only `host` chooses between the SSH and the fake implementations. The
+  lifecycle modules know a node only as the `NodeTransport` protocol in
+  `transport.base`.
+- `transport`, `runners`, `discovery`, `catalog` and `recipes` never import
+  `app`, `host` or `server`. The launcher imports no service module: it starts
+  the service as a child process.
+- The browser reaches a node only through journaled operations, fixed
+  read-only probes (refresh, logs, telemetry and the wizard), and the Updates
+  page's check and one-time helper install, which run fixed helper commands
+  without a journal entry.
 - `catalog.http` is the only module that opens outbound HTTPS connections for
   the controller itself. `updates.relay` is the second module that reaches
   upstream hosts, on behalf of the nodes: only in online mode, and only hosts
@@ -101,7 +62,7 @@ config JSON -> config -> domain records -> projection -> DeploymentSpec
 | configuration vocabulary and immutable contracts | `controller.domain` | perform I/O or infer observed state |
 | process lifetime, setup mode, reloads | `controller.host` | rebuild while a lifecycle operation is active |
 | lifecycle mutation | `controller.orchestrator` | accept commands, paths or flags |
-| crash and degradation detection, automatic recovery | `controller.watchdog`, `controller.crash_report` | start or stop a process other than through `recover` and `load` operations |
+| crash and degradation detection, automatic recovery | `controller.watchdog`, `controller.quality_watch`, `controller.crash_report` | start or stop a process other than through `recover` and `load` operations |
 | desired/observed reconciliation | `controller.reconcile` | resolve an operation that is still running in this process |
 | SSH execution | `controller.transport` | expose raw SSH details to the API or UI |
 | single-node process start/stop | `controller.runners` | broad `pkill`, port-only identity, unpinned scripts |
@@ -110,14 +71,14 @@ config JSON -> config -> domain records -> projection -> DeploymentSpec
 | recipe drafts and prepare | `controller.recipes` | start, stop or adopt a model process |
 | node system updates | `controller.updates` | run root commands other than the helper's subcommands, keep the sudo password, or relay hosts outside the nodes' sources and LVFS |
 | operation history | `controller.persistence` | store secrets or rewrite events |
-| local window | `controller.launcher` | call any lifecycle route |
+| local window and service child | `controller.launcher`, `controller.launcher_service`, `controller.launcher_window` | call any lifecycle route |
 | inference | OpenAI-compatible clients | start, stop or restart model servers |
 
 ## Service host and setup mode
 
-`ServiceHost` owns the journal, the setup wizard, the recipe builder, and the
-update service and relay for the whole process. It builds a `ControllerApplication` only when `nodes.json`
-exists and parses:
+`ServiceHost` owns the journal, the setup wizard, the recipe builder, the
+watchdog, and the update service and relay for the whole process. It builds a
+`ControllerApplication` only when `nodes.json` exists and parses:
 
 - **Setup mode.** Without a valid `nodes.json` there is no application. Setup,
   catalog and recipe routes work; lifecycle routes answer `409
@@ -125,9 +86,9 @@ exists and parses:
   `setup` object. An invalid file is reported as `setup.config_error` instead
   of stopping the service.
 - **Hot reload.** Saving nodes in the wizard, or a prepare registering a
-  generated profile, requests a rebuild. The host rebuilds only while no load,
-  unload, recover, reconcile or update operation is queued or running; until then
-  `setup.reload_pending` is true. A rebuild reloads `nodes.json` and every
+  generated profile, requests a rebuild. The host rebuilds only while no
+  operation other than `prepare` and `delete-recipe` is queued or running; until
+  then `setup.reload_pending` is true. A rebuild reloads `nodes.json` and every
   profile directory, does not run startup reconciliation again, and refreshes
   node observations in the background. A request that arrives during a rebuild
   waits for the new application. If the configuration is invalid by then, the
