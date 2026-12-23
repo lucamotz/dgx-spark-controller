@@ -53,6 +53,7 @@ IMMUTABLE_SUFFIXES = (".deb", ".udeb", ".ddeb", ".cab")
 MAX_REDIRECTS = 5
 MAX_FILE_BYTES = 8 * 1024**3
 CHUNK_BYTES = 1024 * 1024
+_PARTIAL_PREFIX = ".relay-"
 _COMPONENT_RE = re.compile(r"[A-Za-z0-9._~+@:=,-]{1,255}\Z")
 HOST_RE = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
 
@@ -185,6 +186,10 @@ class UpdateRelay:
         }
         if source.kind == "online":
             self.cache_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+            # A killed controller could not remove its partial copies.
+            for partial in self.cache_dir.rglob(f"{_PARTIAL_PREFIX}*"):
+                with contextlib.suppress(OSError):
+                    partial.unlink()
         stats = RelayStats()
         session = _Session(
             source,
@@ -422,7 +427,7 @@ class _CacheCopy:
             with contextlib.suppress(OSError):
                 target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 self._handle = tempfile.NamedTemporaryFile(  # noqa: SIM115
-                    dir=target.parent, prefix=".relay-", delete=False
+                    dir=target.parent, prefix=_PARTIAL_PREFIX, delete=False
                 )
 
     def write(self, chunk: bytes) -> None:
@@ -438,8 +443,11 @@ class _CacheCopy:
         if self._handle is None or self._target is None:
             return
         with contextlib.suppress(OSError):
-            # Closing writes the last buffered bytes, which a full disk refuses.
-            self._handle.close()
+            with contextlib.closing(self._handle):
+                # A full disk refuses the last buffered bytes here, and a power
+                # cut after the rename must not leave a truncated package.
+                self._handle.flush()
+                os.fsync(self._handle.fileno())
             if keep:
                 os.replace(self._handle.name, self._target)
                 return
