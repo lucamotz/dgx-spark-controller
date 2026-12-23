@@ -94,6 +94,7 @@ async function loadReleases() {
   try {
     builder.releases = (await apiFetch("/catalog/vllm-releases")).items;
     builder.releasesError = "";
+    if (builder.form) builder.form.release_tag ||= newestRelease();
   } catch (error) {
     builder.releasesError = error.message;
   }
@@ -104,6 +105,10 @@ async function loadReleases() {
     ctx.toast(error.message, "danger");
   }
   render();
+}
+
+function newestRelease() {
+  return builder.releases[0]?.tag || "";
 }
 
 // The runtime part of a draft body: a release tag or a local image id, never both.
@@ -140,7 +145,7 @@ function defaultForm(link, { suggested }) {
   const { nodes } = ctx.state;
   return {
     model_link: link,
-    release_tag: builder.releases[0]?.tag || "",
+    release_tag: newestRelease(),
     cuda_variant: "default",
     local_image: "",
     node_ids: nodes.slice(0, 1).map((node) => node.id),
@@ -252,12 +257,12 @@ function editAsNew(recipe) {
     release_tag: recipe.runtime.release_tag,
     cuda_variant: recipe.runtime.cuda_variant,
     local_image: recipe.runtime.local_image || "",
-    node_ids: [...recipe.placement.node_ids],
     head_node_id: recipe.placement.head_node_id,
     served_alias: recipe.served_alias,
     display_name: `${recipe.display_name} (copy)`,
     settings: { ...recipe.settings },
   };
+  placeOn(recipe.placement.node_ids);
   render();
   root.querySelector("#recipe-form").scrollIntoView({ behavior: "smooth" });
 }
@@ -296,12 +301,16 @@ function selectRuntime(option) {
   if (option.startsWith("release:")) builder.form.release_tag = name;
 }
 
-function toggleNode(nodeId, checked) {
+// Places the form on those of `nodeIds` that are configured, with one of them as head.
+function placeOn(nodeIds) {
   const { form } = builder;
-  const ids = new Set(form.node_ids);
-  if (checked) ids.add(nodeId); else ids.delete(nodeId);
-  form.node_ids = ctx.state.nodes.map((node) => node.id).filter((id) => ids.has(id));
-  if (!ids.has(form.head_node_id)) form.head_node_id = form.node_ids[0] || "";
+  form.node_ids = ctx.state.nodes.map((node) => node.id).filter((id) => nodeIds.includes(id));
+  if (!form.node_ids.includes(form.head_node_id)) form.head_node_id = form.node_ids[0] || "";
+}
+
+function toggleNode(nodeId, checked) {
+  const others = builder.form.node_ids.filter((id) => id !== nodeId);
+  placeOn(checked ? [...others, nodeId] : others);
 }
 
 function updateField({ id, dataset, type, value, checked }) {
@@ -356,9 +365,13 @@ function renderInspection({ model, fit }) {
     </div>`;
 }
 
+// Every choice the form holds has an option, so the select never shows another one.
 function runtimeOptions(form) {
   const releases = builder.releases.map(({ tag, published_at }) =>
     selectOption(`release:${tag}`, `${tag} · ${published_at.slice(0, 10)}`, !form.local_image && tag === form.release_tag));
+  if (!form.local_image && form.release_tag && !builder.releases.some(({ tag }) => tag === form.release_tag)) {
+    releases.push(selectOption(`release:${form.release_tag}`, `${form.release_tag} (not in the release list)`, true));
+  }
   const images = builder.localImages.map((image) =>
     selectOption(`local:${image.id}`, `${image.display_name} · vLLM ${image.release_tag}`, image.id === form.local_image));
   if (form.local_image && !builder.localImages.some((image) => image.id === form.local_image)) {

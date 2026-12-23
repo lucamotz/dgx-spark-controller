@@ -107,7 +107,9 @@ of a generated profile is its provenance, for example
   `prepared`, `failed`, `deleting`), the pinned revision, alias, size and
   context, the last message, and that generated recipes stay unqualified.
   Actions: **Prepare** (with a confirmation naming the download size),
-  **Load…** once prepared, **Edit as new**, and **Delete**.
+  **Load…** once prepared, **Edit as new**, and **Delete**. **Edit as new**
+  keeps a release that is not in the release list and leaves out nodes that
+  are no longer configured.
 - While a recipe is preparing, its card shows one `<progress>` bar per node
   with the step and the downloaded size against the weight size, from the
   recipe's `progress_by_node`.
