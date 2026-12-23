@@ -71,6 +71,17 @@ def _runs_rank(observation: NodeObservation, spec: DeploymentSpec) -> bool:
     )
 
 
+def _require_no_failed_launch(
+    observation: NodeObservation, spec: DeploymentSpec
+) -> None:
+    if observation.evidence_of(spec.deployment_id).get("launcher_failed"):
+        raise VerificationFailed(
+            "cluster_launcher_failed",
+            f"The reviewed cluster launcher failed on node {observation.node_id}.",
+            "Inspect the bounded rank logs. Targeted rollback has been attempted.",
+        )
+
+
 def require_canary_request(spec: DeploymentSpec) -> CanaryRequest | None:
     """The enabled canary of ``spec``; malformed settings fail its preflight."""
     try:
@@ -191,28 +202,34 @@ class PlacementVerifier:
         The start scripts look only for their own container, not for another model.
         """
         for node_id in node_ids:
-            self._wait_startable(
+            self._wait_for_restart(
                 operation_id,
                 spec,
                 node_id,
                 lambda observation: observation.stopped_for(spec.deployment_id, 0),
             )
 
-    def wait_startable(self, operation_id: str, spec: DeploymentSpec) -> None:
+    def wait_idle_or_running(
+        self, operation_id: str, spec: DeploymentSpec, node_id: str
+    ) -> bool:
         """Wait until every node of ``spec`` is idle or runs its own rank.
 
-        Only then can a start be repeated: a head script can start every rank.
+        Only then can the start on ``node_id`` be repeated: a head script can start
+        every rank. Returns whether its rank runs, so that no start is needed.
         """
-        for node_id in spec.node_ids:
-            self._wait_startable(
-                operation_id,
-                spec,
-                node_id,
-                lambda observation: (
-                    _runs_rank(observation, spec)
-                    or observation.stopped_for(spec.deployment_id, 0)
-                ),
+
+        def is_idle_or_running(observation: NodeObservation) -> bool:
+            _require_no_failed_launch(observation, spec)
+            return _runs_rank(observation, spec) or observation.stopped_for(
+                spec.deployment_id, 0
             )
+
+        # The node to start on comes last, so that its answer is the newest.
+        for each in sorted(spec.node_ids, key=lambda item: item == node_id):
+            observation = self._wait_for_restart(
+                operation_id, spec, each, is_idle_or_running
+            )
+        return _runs_rank(observation, spec)
 
     def rank_appears(
         self, operation_id: str, spec: DeploymentSpec, node_id: str
@@ -220,40 +237,47 @@ class PlacementVerifier:
         """Whether a start whose answer was lost takes effect on ``node_id``.
 
         The command can still be on its way, so an idle node proves nothing before
-        the stop timeout is over.
+        the stop timeout is over. A launch that failed raises.
         """
+
+        def appears(observation: NodeObservation) -> bool:
+            _require_no_failed_launch(observation, spec)
+            return _runs_rank(observation, spec)
+
         try:
             self._wait_until(
                 operation_id,
                 node_id,
-                lambda observation: _runs_rank(observation, spec),
+                appears,
                 timeout_seconds=spec.stop_timeout_seconds,
                 poll_seconds=self._poll_interval_seconds,
                 timeout_error=VerificationFailed(
                     "start_not_observed", f"No rank appeared on {node_id}."
                 ),
             )
-        except VerificationFailed:
+        except VerificationFailed as error:
+            if error.code == "cluster_launcher_failed":
+                raise
             return False
         return True
 
-    def _wait_startable(
+    def _wait_for_restart(
         self,
         operation_id: str,
         spec: DeploymentSpec,
         node_id: str,
-        is_startable: Callable[[NodeObservation], bool],
-    ) -> None:
-        self._wait_until(
+        allows_start: Callable[[NodeObservation], bool],
+    ) -> NodeObservation:
+        return self._wait_until(
             operation_id,
             node_id,
-            is_startable,
+            allows_start,
             timeout_seconds=spec.stop_timeout_seconds,
             poll_seconds=self._poll_interval_seconds,
             timeout_error=VerificationFailed(
                 "memory_release_unverified",
                 f"{spec.deployment_id} was not started again, because {node_id} "
-                "may still run a model.",
+                "may still run it or another model.",
                 "Inspect the node before another mutation.",
             ),
         )
@@ -266,15 +290,8 @@ class PlacementVerifier:
         def ready(observation: NodeObservation) -> bool:
             if observation.ready_for_assignment(assignment, spec):
                 return True
-            evidence = observation.evidence_of(spec.deployment_id)
-            if evidence.get("launcher_failed"):
-                raise VerificationFailed(
-                    "cluster_launcher_failed",
-                    f"The reviewed cluster launcher failed on node {node_id}.",
-                    "Inspect the bounded rank logs. Targeted rollback has been "
-                    "attempted.",
-                )
-            if evidence.get("exited"):
+            _require_no_failed_launch(observation, spec)
+            if observation.evidence_of(spec.deployment_id).get("exited"):
                 raise VerificationFailed(
                     "cluster_container_exited",
                     f"The reviewed cluster container exited on node {node_id} after "
@@ -308,13 +325,16 @@ class PlacementVerifier:
         timeout_seconds: float,
         poll_seconds: float,
         timeout_error: VerificationFailed,
-    ) -> None:
-        """Observe a node until ``is_proven`` returns true, raises or time is up."""
+    ) -> NodeObservation:
+        """Observe a node until ``is_proven`` returns true, raises or time is up.
+
+        Returns the observation that proves it.
+        """
         deadline = self._monotonic() + timeout_seconds
         while True:
             observation = self._transport.observe(node_id)
             if is_proven(observation):
-                return
+                return observation
             if self._monotonic() >= deadline:
                 raise timeout_error
             self._leases.renew(operation_id)

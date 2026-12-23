@@ -1035,9 +1035,10 @@ class OperationOrchestrator:
         runs = self._verifier.rank_appears(operation_id, spec, assignment.node_id)
         if not again:
             return result
-        if runs:
+        if runs or self._verifier.wait_idle_or_running(
+            operation_id, spec, assignment.node_id
+        ):
             return CommandResult(True, "the rank runs although the answer was lost")
-        self._verifier.wait_startable(operation_id, spec)
         return self._start(operation_id, rank)
 
     def _drain_ranks(self, ranks: Iterable[_Rank], remediation: str) -> None:

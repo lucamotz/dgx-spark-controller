@@ -70,7 +70,7 @@ sequenceDiagram
    head, using only the pinned script. The profile's argv fragments are
    checks, not a replacement command. If the answer to a start is lost, wait up
    to the stop timeout for the rank to appear before the rollback, because the
-   command can still be on its way.
+   command can still be on its way. A launch that failed ends this wait at once.
 8. Poll until process identity, `/health == 200` and the exact alias all pass,
    within the profile's startup timeout. A dead rank fails the load at once.
 9. If the profile enables `readiness.completion_canary`, send one bounded
@@ -79,18 +79,21 @@ sequenceDiagram
     once. If that fails too, the proven model keeps running and the operation
     ends in `needs-attention`.
 11. On failure, stop every partially started unit and prove its release; if
-    that fails, try once more, because a lost node can answer again. Restore the
-    previous placement on all of its nodes, including those outside the new
+    that fails, try once more, because a lost node can answer again. Restore
+    the previous placement on all of its nodes, including those outside the new
     placement, only if none of these nodes may still run a model and if its
     readiness can be proven again; otherwise record it `unknown` and end in
     `needs-attention`. The message then names the node that may still run a
     model. A failed stop counts as a change, because it may take effect
     although its answer was lost. The restore first waits for that, up to the
     stop timeout. It then leaves a deployment that is still ready alone;
-    otherwise it repeats the stops that were not confirmed before it starts any
-    rank. When the answer to one of these starts is lost and the rank appears
-    within the stop timeout, it counts as started. If it does not, and every node
-    is idle or runs its own rank, the start is repeated once.
+    otherwise it repeats the stops that were not confirmed, each only once the
+    rank before it is proven gone, and then starts the ranks. If a node is
+    broken for good, the workers on the other nodes therefore keep running
+    until the operator repairs the node or stops them by hand. When the answer
+    to one of these starts is lost and the rank appears, it counts as started.
+    If it does not appear within the stop timeout, and every node is idle or
+    runs its own rank, the start is repeated once.
 
 If preflight observation proves the requested placement is already ready, the
 operation commits without any remote mutation.

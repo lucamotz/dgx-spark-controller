@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import itertools
 import sqlite3
 import tempfile
 import unittest
@@ -585,6 +586,39 @@ class ClusterUpdateTests(LifecycleTestCase):
                 self.assertTrue(self.serving())
                 self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
                 self.assertEqual(starts, start.call_count)
+
+    def test_restore_goes_on_with_a_rank_that_shows_up_late(self) -> None:
+        self.use_transport(self.transport, monotonic=itertools.count().__next__)
+        self.updater = self.make_updater()
+        self.load_ready(replace(self.cluster, stop_timeout_seconds=5))
+        real_start, real_observe = self.transport.start, self.transport.observe
+        for node_id in ("node-a", "node-b"):
+            node = self.transport.node(node_id)
+            # The first wait makes fewer observations, both waits together more.
+            unreachable = iter([True] * 9)
+
+            def lose_the_node(*args, node=node):
+                result = real_start(*args)
+                if args[0] != node.node_id:
+                    return result
+                node.reachable = False
+                return real_start(*args)
+
+            def observe(observed_id, node=node, unreachable=unreachable):
+                if observed_id == node.node_id and not node.reachable:
+                    node.reachable = not next(unreachable, False)
+                return real_observe(observed_id)
+
+            with (
+                self.subTest(node_id=node_id),
+                patch.object(self.transport, "start", lose_the_node),
+                patch.object(self.transport, "observe", observe),
+            ):
+                self.updates.nodes["node-a"].packages = 1
+                operation = self.update()
+
+                self.assertEqual(OperationState.SUCCEEDED, operation.state)
+                self.assertTrue(self.serving())
 
     def test_restore_gives_up_after_a_second_lost_start_answer(self) -> None:
         with losing_start_answers(self.transport, False, True) as start:
