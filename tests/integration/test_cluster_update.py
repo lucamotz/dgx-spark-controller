@@ -8,6 +8,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 
 from lifecycle_fakes import (
@@ -23,6 +24,7 @@ from controller.operations import OperationAction, OperationRecord, OperationSta
 from controller.resources import safe_text
 from controller.transport.fake import FakeNodeTransport
 from controller.updates.engine import ClusterUpdateEngine
+from controller.updates.node_reports import NodeFacts
 from controller.updates.nodeops import FakeUpdateNodeOps, UpdateNodeError
 from controller.updates.relay import UpdateRelay
 from controller.updates.settings import UpdateSettings
@@ -156,6 +158,83 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertEqual(["tp"], operation.result["restored_deployments"])
         self.assertTrue(self.serving())
         self.assertReadable(operation)
+
+    def hide_install_result(self, hidden: str) -> None:
+        """Let one node report an install without readable counts."""
+        run_status = self.updates.run_status
+
+        def hide(node_id):
+            status = run_status(node_id)
+            if (node_id, status.mode) != (hidden, "apply"):
+                return status
+            return replace(status, packages=None, firmware=None, reboot_required=None)
+
+        self.updates.run_status = hide
+
+    def test_an_install_without_a_readable_result_is_not_a_success(self) -> None:
+        self.hide_install_result("node-b")
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("update_install_failed", operation.error_code)
+        self.assertIn("node-b", operation.error_message)
+        self.assertIn("in a maintenance window", operation.remediation)
+        self.assertIn(("node-a", "reboot"), self.updates.calls)
+        self.assertNotIn(("node-b", "reboot"), self.updates.calls)
+        self.assertTrue(self.serving())
+        self.assertReadable(operation)
+
+    def test_a_failed_and_an_unreadable_install_are_both_named(self) -> None:
+        self.updates.nodes["node-a"].fail_step["apply"] = "apt-upgrade"
+        self.hide_install_result("node-b")
+
+        operation = self.update()
+
+        self.assertEqual("update_install_failed", operation.error_code)
+        self.assertIn("failed on node-a.", operation.error_message)
+        self.assertIn("without a readable result on node-b.", operation.error_message)
+        self.assertIn("fix the node's package state", operation.remediation)
+        self.assertIn("in a maintenance window", operation.remediation)
+        self.assertReadable(operation)
+
+    def test_a_node_whose_probe_fails_is_named_with_the_reason(self) -> None:
+        facts = self.updates.facts
+        reason = "Host key verification failed."
+        self.updates.facts = lambda node_id: (
+            NodeFacts(node_id, reachable=False, message=reason)
+            if node_id == "node-b"
+            else facts(node_id)
+        )
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.FAILED, operation.state)
+        self.assertEqual("node_unreachable", operation.error_code)
+        self.assertEqual(
+            f"The state of node-b could not be read: {reason}", operation.error_message
+        )
+        self.assertNotIn("Install the update helper", operation.remediation)
+        self.assertTrue(self.serving())
+        self.assertReadable(operation)
+
+    def test_a_failed_check_gets_advice_that_fits_its_cause(self) -> None:
+        for code, advice in (
+            ("node_unreachable", "the connection to the node and the update source"),
+            ("update_check_failed", "free disk space and its apt sources"),
+            ("update_running", "Wait until"),
+            ("apt_update_failed", "Check the update source"),
+        ):
+
+            def fail(node_id, code=code):
+                raise UpdateNodeError(code, "The check failed.")
+
+            self.updates.check = fail
+            with self.subTest(code):
+                operation = self.update()
+                self.assertEqual(code, operation.error_code)
+                self.assertIn(advice, operation.remediation)
+                self.assertReadable(operation)
 
     def test_install_that_cannot_start_still_restores(self) -> None:
         start_run = self.updates.start_run

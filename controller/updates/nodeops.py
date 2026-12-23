@@ -36,8 +36,13 @@ from importlib import resources
 from typing import Protocol
 
 from controller.resources import readable_lines
-from controller.transport.script_output import parse_fields
-from controller.transport.ssh import SSHExecution, SSHExecutionError, SSHExecutor
+from controller.transport.script_output import UnreadableOutput, parse_fields
+from controller.transport.ssh import (
+    SSH_FAILED,
+    SSHExecution,
+    SSHExecutionError,
+    SSHExecutor,
+)
 from controller.updates.node_reports import (
     RUN_MODES,
     NodeFacts,
@@ -230,7 +235,14 @@ class SSHUpdateNodeOps:
                 reachable=False,
                 message=result.stderr.strip()[:300] or "probe failed",
             )
-        return parse_facts(node_id, result.stdout, self._sha256)
+        if result.returncode == SSH_FAILED:
+            return NodeFacts(
+                node_id=node_id, reachable=False, message="the SSH connection was lost"
+            )
+        try:
+            return parse_facts(node_id, result.stdout, self._sha256)
+        except UnreadableOutput as error:
+            return NodeFacts(node_id=node_id, reachable=False, message=str(error))
 
     def check(self, node_id: str) -> UpdateCheck:
         return parse_check(
@@ -388,11 +400,18 @@ fi
 exec sudo -n "$helper" {shlex.quote(subcommand)}
 """
         try:
-            return self._executor.run_script(
+            result = self._executor.run_script(
                 node_id, script, timeout_seconds=timeout_seconds
             )
         except SSHExecutionError as error:
             raise UpdateNodeError("node_unreachable", str(error)) from None
+        if result.returncode == SSH_FAILED:
+            raise UpdateNodeError(
+                "node_unreachable",
+                f"The SSH connection to {node_id} failed before the update helper "
+                "answered.",
+            )
+        return result
 
 
 def _require_installed(
@@ -445,7 +464,7 @@ def _failure_reason(stderr: str, password: str) -> str:
 
 
 def _require_connection(node_id: str, result: SSHExecution) -> None:
-    if result.returncode == 255:  # ssh's own status when the connection fails
+    if result.returncode == SSH_FAILED:
         raise UpdateNodeError(
             "node_unreachable",
             f"The SSH connection to {node_id} failed during the installation. "

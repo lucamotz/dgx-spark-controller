@@ -115,9 +115,12 @@ class InstallingExecutor(BashExecutor):
         return SSHExecution(0, f"INSTALLED=1\nSHA256={digest}\n", "")
 
 
+NO_LINKS = "LINKS_EXPECTED=0\nLINKS_PRESENT=0\n"
+
+
 def probe(sha: str = SHA, owner: str = "root:root:755", sudo: str = "1") -> str:
     return (
-        f"BOOT_ID={BOOT_ID}\nHELPER_SHA256={sha}\nHELPER_OWNER={owner}\n"
+        f"BOOT_ID={BOOT_ID}\n{NO_LINKS}HELPER_SHA256={sha}\nHELPER_OWNER={owner}\n"
         f"SUDO_OK={sudo}\n"
     )
 
@@ -125,7 +128,7 @@ def probe(sha: str = SHA, owner: str = "root:root:755", sudo: str = "1") -> str:
 class ParserTests(unittest.TestCase):
     def test_helper_state_is_decided_from_the_probe(self) -> None:
         for text, state in (
-            (f"BOOT_ID={BOOT_ID}\n", "missing"),
+            (f"BOOT_ID={BOOT_ID}\n{NO_LINKS}", "missing"),
             (probe(sha="0" * 64), "outdated"),
             (probe(owner="spark:spark:755"), "outdated"),
             (probe(owner="root:root:757"), "outdated"),
@@ -145,11 +148,12 @@ class ParserTests(unittest.TestCase):
         self.assertTrue(parse_facts("spark-a", ready, SHA).booted)
         still_booting = ready.replace("BOOT_JOBS=0", "BOOT_JOBS=3")
         self.assertFalse(parse_facts("spark-a", still_booting, SHA).booted)
+        link_down = ready.replace("LINKS_PRESENT=2", "LINKS_PRESENT=1")
+        self.assertFalse(parse_facts("spark-a", link_down, SHA).booted)
         for missing in (
             "BOOT_JOBS=0",
             "USER_MANAGER=running",
             "DOCKER_READY=1",
-            "LINKS_PRESENT=2",
         ):
             with self.subTest(missing=missing):
                 facts = parse_facts("spark-a", ready.replace(missing, ""), SHA)
@@ -171,7 +175,7 @@ class ParserTests(unittest.TestCase):
             "http://user@evil.example http://10.0.0.1 http://localhost "
             "ftp://ftp.example.org http://.."
         )
-        facts = parse_facts("spark-a", f"SOURCES={sources}\n", SHA)
+        facts = parse_facts("spark-a", f"{NO_LINKS}SOURCES={sources}\n", SHA)
         self.assertEqual(
             {
                 "ports.ubuntu.com": "https",
@@ -194,7 +198,19 @@ class ParserTests(unittest.TestCase):
             "STATE=pwned\nMODE=install\nSTEP=apt;reboot\nPACKAGES=1e9\n"
             "FIRMWARE=-1\nFAILED_STEP=../../etc/shadow\nLOG_TAIL=%%%\n"
         )
-        self.assertEqual(RunStatus(), parse_run_status(text))
+        self.assertEqual(RunStatus(state="unknown"), parse_run_status(text))
+
+    def test_an_install_is_known_only_from_readable_counts(self) -> None:
+        for counts, installed in (
+            ("PACKAGES=0\nFIRMWARE=0\nREBOOT_REQUIRED=0\n", False),
+            ("PACKAGES=0\nFIRMWARE=0\nREBOOT_REQUIRED=1\n", True),
+            ("PACKAGES=3\nFIRMWARE=x\nREBOOT_REQUIRED=\n", True),
+            ("PACKAGES=x\nFIRMWARE=0\nREBOOT_REQUIRED=0\n", None),
+            ("PACKAGES=0\nREBOOT_REQUIRED=0\n", None),
+            ("PACKAGES=0\nFIRMWARE=0\nREBOOT_REQUIRED=\n", None),
+        ):
+            with self.subTest(counts):
+                self.assertIs(installed, parse_run_status(counts).installed)
 
     def test_log_tail_is_bounded(self) -> None:
         tail = "\n".join([f"line {number}" for number in range(40)] + ["x" * 400])
@@ -211,6 +227,17 @@ class ParserTests(unittest.TestCase):
         text = "PACKAGES=12\nFIRMWARE=1\nREBOOT_REQUIRED=0\n"
         self.assertEqual(UpdateCheck(12, 1, False), parse_check(text))
 
+    def test_a_check_without_a_readable_value_is_not_up_to_date(self) -> None:
+        text = "PACKAGES=0\nFIRMWARE=0\nREBOOT_REQUIRED=0\n"
+        self.assertEqual(UpdateCheck(0, 0, False), parse_check(text))
+        for key in ("PACKAGES", "FIRMWARE", "REBOOT_REQUIRED"):
+            for damaged in ("", f"{key}=\n", f"{key}=x\n", f"{key}=1e3\n"):
+                with self.subTest(key, damaged=damaged):
+                    with self.assertRaises(UpdateNodeError) as caught:
+                        parse_check(text.replace(f"{key}=0\n", damaged))
+                    self.assertEqual("update_check_failed", caught.exception.code)
+                    self.assertIn(key, caught.exception.message)
+
     def test_failed_check_carries_a_safe_error_code(self) -> None:
         for text, code in (
             ("ERROR=relay-unreachable\n", "relay_unreachable"),
@@ -220,8 +247,41 @@ class ParserTests(unittest.TestCase):
             with self.subTest(text), raises_code(self, UpdateNodeError, code):
                 parse_check(text)
 
+    def test_a_check_during_an_earlier_run_says_that_the_helper_is_busy(self) -> None:
+        with self.assertRaises(UpdateNodeError) as caught:
+            parse_check("ERROR=update-running\n")
+        self.assertEqual("update_running", caught.exception.code)
+        self.assertIn("still busy", caught.exception.message)
+
 
 class HelperCallTests(unittest.TestCase):
+    def test_a_node_without_readable_links_is_not_observable(self) -> None:
+        for key in ("LINKS_EXPECTED", "LINKS_PRESENT"):
+            for damaged in ("", f"{key}=x\n", f"{key}=2.0\n"):
+                text = probe().replace(f"{key}=0\n", damaged)
+                executor = RecordingExecutor(SSHExecution(0, text, ""))
+                with self.subTest(key, damaged=damaged):
+                    facts = SSHUpdateNodeOps(executor, {}).facts("spark-a")
+                    self.assertFalse(facts.reachable)
+                    self.assertIn(key, facts.message)
+
+    def test_a_lost_connection_is_not_an_unreadable_answer(self) -> None:
+        lost = SSHExecution(255, "PACKAGES=3\n", "")
+        ops = SSHUpdateNodeOps(RecordingExecutor(lost), {})
+        with self.assertRaises(UpdateNodeError) as caught:
+            ops.check("spark-a")
+        self.assertEqual("node_unreachable", caught.exception.code)
+        self.assertIn("SSH connection to spark-a failed", caught.exception.message)
+
+    def test_a_probe_that_loses_its_connection_is_not_observable(self) -> None:
+        # Without its last lines the helper would read as missing.
+        for output in (f"BOOT_ID={BOOT_ID}\n", f"BOOT_ID={BOOT_ID}\n{NO_LINKS}"):
+            executor = RecordingExecutor(SSHExecution(255, output, ""))
+            with self.subTest(output):
+                facts = SSHUpdateNodeOps(executor, {}).facts("spark-a")
+                self.assertFalse(facts.reachable)
+                self.assertEqual("the SSH connection was lost", facts.message)
+
     def test_every_helper_call_checks_the_hash_before_sudo(self) -> None:
         calls = {
             "check": lambda ops: ops.check("spark-a"),

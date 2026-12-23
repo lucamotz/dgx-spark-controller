@@ -351,7 +351,7 @@ option. These reasons appear in event messages only.
 | Field | Values |
 | --- | --- |
 | node `helper` (`GET /api/v1/updates`) | `ready`, `missing`, `outdated` (hash or ownership differs), `no-sudo` (sudoers rule missing), `unreachable` |
-| helper run `state` | `idle`, `running`, `succeeded`, `failed`, `interrupted` (its unit is gone without a result) |
+| helper run `state` | `idle`, `running`, `succeeded`, `failed`, `interrupted` (its unit is gone without a result), `unknown` (the node did not report it readably) |
 | helper run `step` | `starting`, `apt-update`, `firmware-refresh`, `apt-download`, `firmware-download`, `dpkg-configure`, `apt-upgrade`, `firmware-update`, `complete`; `failed_step` may also be `relay` |
 | update settings `source` | `online`, `directory` |
 | update `progress_by_node.*.state` | `running`, `succeeded`, `failed`, `unknown` |
@@ -378,13 +378,13 @@ shared lifecycle code (`operation_locked`, `node_unreachable`,
 | --- | --- |
 | `update_blocked` | a recipe prepare or delete is running |
 | `deployment_not_ready` | a managed deployment is not ready on all of its nodes |
-| `update_helper_not_ready` | a node's helper is not `ready` |
-| `update_check_failed` | a node could not check through the relay; a cause the helper reports replaces it: `relay_unreachable`, `apt_update_failed`, `firmware_refresh_failed`, `update_running`, `helper_mismatch` |
+| `update_helper_not_ready` | a node's helper is `missing`, `outdated` or `no-sudo` |
+| `update_check_failed` | the helper stopped before it reported every count, for example on a full disk or an apt source file that is not UTF-8; a cause the helper reports replaces it: `relay_unreachable`, `apt_update_failed`, `firmware_refresh_failed`, `update_running`, `helper_mismatch` |
 | `relay_tunnel_failed` | a node's tunnel did not reach this relay session, for example because another program holds port 18877 there |
 | `relay_failed` | the relay failed on the controller host, for example it could not create its cache directory |
 | `update_timeout` | downloads did not finish within 4 hours or installs within 2 hours; the helper keeps running |
 | `update_download_failed` | a download failed or could not start on a node, also when an earlier helper run still holds it; nothing was stopped |
-| `update_install_failed` | an install failed or could not start on a node; that node was not rebooted, the others were, and the deployments were restored; a restore failure is appended to the message |
+| `update_install_failed` | an install failed, could not start or ended without a readable result on a node; that node was not rebooted, the others were, and the deployments were restored; a restore failure is appended to the message |
 | `node_reboot_refused` | a node did not accept its reboot (helper `reboot_failed` or `reboot_schedule_failed`); the others were rebooted and the deployments restored |
 | `node_reboot_timeout` | a rebooted node was not back with a new boot ID, a finished boot, its user systemd manager, Docker, the GPU and its cluster links within 45 minutes |
 | `update_restore_failed` | a stopped deployment could not be restored; the ranks it started were stopped |

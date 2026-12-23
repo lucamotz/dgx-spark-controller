@@ -213,7 +213,8 @@ sequenceDiagram
    the controller does not manage with `unmanaged_conflict`, and a managed
    deployment that is not ready on all its nodes with `deployment_not_ready`.
    The ready managed deployments are the ones to restore.
-3. Probe every node's helper; any state but `ready` fails with
+3. Probe every node's helper. A probe that fails or lacks a value the update
+   needs fails with `node_unreachable`, any helper state but `ready` with
    `update_helper_not_ready`. Run each serving deployment's read-only
    preflight (`preflight_failed`).
 4. Start the relay and the tunnels and run the helper's `check` on every node.
@@ -250,7 +251,7 @@ retried:
 | a refusal in steps 1 to 4, or a relay or tunnel failure before the stop (`relay_tunnel_failed`, `relay_failed`) | untouched | `failed` |
 | a download that fails or cannot start on any node, or exceeds 4 hours | untouched | `failed`, `update_download_failed` or `update_timeout` |
 | a stop that cannot be proven | not restored; nothing installed | `needs-attention` |
-| an install that fails or cannot start on a node | restored; that node is not rebooted, the others are | `needs-attention`, `update_install_failed` |
+| an install that fails, cannot start or ends without a readable result on a node | restored; that node is not rebooted, the others are | `needs-attention`, `update_install_failed` |
 | a node refuses its reboot | restored; the other nodes are rebooted | `needs-attention`, `node_reboot_refused` |
 | install exceeds 2 hours, or a rebooted node is not back within 45 minutes | not restored | `needs-attention`, `update_timeout` or `node_reboot_timeout` |
 | restore fails | the ranks it started are stopped and verified; desired stays `ready` | `needs-attention`, `update_restore_failed` |

@@ -3,8 +3,10 @@
 
 """What a node reports about itself and its updates, read as untrusted text.
 
-A field that does not match its expected form becomes empty or ``None``. Log
-lines are only cut short, so whoever shows them cleans them first.
+A check and the probe's link counts must be readable. Any other field that does
+not match its expected form is empty or ``None``, which no decision reads as up to
+date, booted or installed. Log lines are only cut short, so whoever shows them
+cleans them first.
 """
 
 from __future__ import annotations
@@ -14,7 +16,12 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 
 from controller.errors import ControllerError
-from controller.transport.script_output import decode_b64, parse_fields
+from controller.transport.script_output import (
+    UnreadableOutput,
+    decode_b64,
+    parse_fields,
+    required_flag,
+)
 from controller.updates.relay import HOST_RE
 
 RUN_MODES = frozenset({"download", "apply"})
@@ -31,20 +38,31 @@ class UpdateNodeError(ControllerError, RuntimeError):
 
 @dataclass(frozen=True)
 class RunStatus:
-    """State of a node's latest helper ``download`` or ``apply`` run."""
+    """State of a node's latest helper ``download`` or ``apply`` run.
+
+    A state the node did not report readably is ``unknown``, which is not finished.
+    """
 
     state: str = "idle"
     mode: str = ""
     step: str = ""
     packages: int | None = None
     firmware: int | None = None
-    reboot_required: bool = False
+    reboot_required: bool | None = None
     failed_step: str = ""
     log_tail: tuple[str, ...] = ()
 
     @property
     def finished(self) -> bool:
         return self.state in {"succeeded", "failed", "interrupted"}
+
+    @property
+    def installed(self) -> bool | None:
+        """Whether an install needs a reboot; None if the report does not say."""
+        changes = (self.packages, self.firmware, self.reboot_required)
+        if any(changes):
+            return True
+        return None if None in changes else False
 
 
 @dataclass(frozen=True)
@@ -109,15 +127,16 @@ class NodeFacts:
 def parse_run_status(text: str) -> RunStatus:
     """Read the helper's ``status``, ``download`` or ``apply`` output."""
     fields = parse_fields(text)
-    state = fields.get("STATE", "idle")
+    state = fields.get("STATE", "")
     tail = decode_b64(fields.get("LOG_TAIL", ""))
     return RunStatus(
-        state=state if state in RUN_STATES else "idle",
+        state=state if state in RUN_STATES else "unknown",
         mode=fields.get("MODE", "") if fields.get("MODE") in RUN_MODES else "",
         step=_word(fields.get("STEP", "")),
         packages=_optional_int(fields.get("PACKAGES")),
         firmware=_optional_int(fields.get("FIRMWARE")),
-        reboot_required=fields.get("REBOOT_REQUIRED") == "1",
+        # A download leaves it empty.
+        reboot_required={"1": True, "0": False}.get(fields.get("REBOOT_REQUIRED", "")),
         failed_step=_word(fields.get("FAILED_STEP", "")),
         log_tail=tuple(line[:300] for line in tail.splitlines()[-30:]),
     )
@@ -125,20 +144,28 @@ def parse_run_status(text: str) -> RunStatus:
 
 def parse_check(text: str) -> UpdateCheck:
     fields = parse_fields(text)
-    if "PACKAGES" not in fields or "FIRMWARE" not in fields:
+    if "ERROR" in fields:
+        code = reported_error_code(fields, "update_check_failed")
         raise UpdateNodeError(
-            reported_error_code(fields, "update_check_failed"),
-            "The node could not check for updates through the controller relay.",
+            code,
+            "The update helper on the node is still busy with an earlier run."
+            if code == "update_running"
+            else "The node could not check for updates through the controller relay.",
         )
-    return UpdateCheck(
-        packages=_optional_int(fields.get("PACKAGES")) or 0,
-        firmware=_optional_int(fields.get("FIRMWARE")) or 0,
-        reboot_required=fields.get("REBOOT_REQUIRED") == "1",
-    )
+    try:
+        return UpdateCheck(
+            packages=_required_int(fields, "PACKAGES"),
+            firmware=_required_int(fields, "FIRMWARE"),
+            reboot_required=required_flag(fields, "REBOOT_REQUIRED"),
+        )
+    except UnreadableOutput as error:
+        raise UpdateNodeError(
+            "update_check_failed", f"The update check did not finish: {error}."
+        ) from None
 
 
 def parse_facts(node_id: str, text: str, expected_sha256: str) -> NodeFacts:
-    """Read the non-root probe of a reachable node."""
+    """Read the non-root probe; raises ``UnreadableOutput`` without its links."""
     fields = parse_fields(text)
     helper = _helper_state(fields, expected_sha256)
     run = None
@@ -160,8 +187,8 @@ def parse_facts(node_id: str, text: str, expected_sha256: str) -> NodeFacts:
         user_manager=_word(fields.get("USER_MANAGER", "")),
         docker_ready=fields.get("DOCKER_READY") == "1",
         gpu_ready=fields.get("GPU_READY") == "1",
-        links_expected=_optional_int(fields.get("LINKS_EXPECTED")) or 0,
-        links_present=_optional_int(fields.get("LINKS_PRESENT")) or 0,
+        links_expected=_required_int(fields, "LINKS_EXPECTED"),
+        links_present=_required_int(fields, "LINKS_PRESENT"),
         kernel=_version_text(fields.get("KERNEL", "")),
         driver=_version_text(fields.get("DRIVER", "")),
         os_version=_version_text(fields.get("OS_VERSION", "")),
@@ -219,8 +246,16 @@ def _source_hosts(sources: str) -> dict[str, str]:
 
 
 def _optional_int(value: str | None) -> int | None:
+    """Read plain digits, the only form the helper and the probe print."""
     value = (value or "").strip()
     return int(value) if value.isdecimal() and len(value) <= 18 else None
+
+
+def _required_int(fields: Mapping[str, str], key: str) -> int:
+    value = _optional_int(fields.get(key))
+    if value is None:
+        raise UnreadableOutput(key)
+    return value
 
 
 def _word(value: str) -> str:

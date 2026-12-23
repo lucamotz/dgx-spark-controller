@@ -48,6 +48,14 @@ from controller.updates.relay import UpdateRelay
 from controller.updates.settings import UpdateSettings
 
 _RUN_LABELS = {"download": "Downloading", "apply": "Installing"}
+_CHECK_ADVICE = {
+    "node_unreachable": "Check the connection to the node and the update source, "
+    "then update again.",
+    "update_check_failed": "The update helper stopped early on the node. Check its "
+    "free disk space and its apt sources, then update again.",
+    "update_running": "Wait until the helper's run on the node has finished, then "
+    "update again.",
+}
 
 
 @contextlib.contextmanager
@@ -234,6 +242,19 @@ class ClusterUpdateEngine:
         update.before = {
             node_id: self.node_ops.facts(node_id) for node_id in update.node_ids
         }
+        unreadable = [
+            f"The state of {node_id} could not be read: "
+            f"{safe_text(facts.message).rstrip('.')}."
+            for node_id, facts in update.before.items()
+            if not facts.reachable
+        ]
+        if unreadable:
+            raise OperationError(
+                "node_unreachable",
+                " ".join(unreadable),
+                "Check that an SSH login to the node works without errors, then "
+                "update again.",
+            )
         not_ready = [
             f"{node_id} ({facts.helper})"
             for node_id, facts in update.before.items()
@@ -332,7 +353,9 @@ class ClusterUpdateEngine:
                 raise OperationError(
                     error.code,
                     f"Checking for updates failed on {node_id}: {error.message}",
-                    "Check the update source on the Updates page.",
+                    _CHECK_ADVICE.get(
+                        error.code, "Check the update source on the Updates page."
+                    ),
                 ) from None
         found = ", ".join(
             f"{node_id} {check.packages} packages and {check.firmware} firmware"
@@ -458,7 +481,7 @@ class ClusterUpdateEngine:
             node_id
             for node_id in update.node_ids
             if (status := update.installed[node_id]).state == "succeeded"
-            and (status.packages or status.firmware or status.reboot_required)
+            and status.installed
         ]
         if not targets:
             return []
@@ -594,13 +617,31 @@ def _require_updated(
         if update.stopped
         else "No deployment was serving."
     )
+    unreported = [
+        node_id
+        for node_id, status in update.installed.items()
+        if status.state == "succeeded" and status.installed is None
+    ]
+    problems: list[str] = []
+    advice: list[str] = []
     if failed:
+        problems.append(f"Installing updates failed on {', '.join(failed)}.")
+        advice.append(
+            "Read the helper log tail in the operation events and fix the "
+            "node's package state before the next update."
+        )
+    if unreported:
+        nodes = ", ".join(unreported)
+        problems.append(f"The install ended without a readable result on {nodes}.")
+        advice.append(
+            f"Read the update helper's log on {nodes}. If it installed something, "
+            "reboot by hand in a maintenance window before the next update."
+        )
+    if problems:
         raise OperationError(
             "update_install_failed",
-            f"Installing updates failed on {', '.join(failed)}. Those nodes "
-            f"were not rebooted. {restored}",
-            "Read the helper log tail in the operation events and fix the "
-            "node's package state before the next update.",
+            f"{' '.join(problems)} Those nodes were not rebooted. {restored}",
+            " ".join(advice),
         )
     if refused:
         raise OperationError(
