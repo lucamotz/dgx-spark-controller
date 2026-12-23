@@ -34,8 +34,7 @@ systemd-run --user --unit "$unit" --collect \
 ### call 5: node=spark-1 timeout=30 check=True
 set -u
 status=/home/spark/.local/share/dgx-spark-controller/recipes/g-qwen3-8b-00aa11/prepare-00aa11bb22.status
-active=$(systemctl --user show dgx-prepare-00aa11bb22.service -p ActiveState --value \
-  2>/dev/null || printf inactive)
+active=$(systemctl --user show dgx-prepare-00aa11bb22.service -p ActiveState --value 2>/dev/null)
 printf 'UNIT_ACTIVE=%s\n' "$active"
 printf 'DOWNLOADED=%s\n' \
   "$(du -sb /home/spark/models/Qwen--Qwen3-8B-b968826d 2>/dev/null | awk '{print $1}')"

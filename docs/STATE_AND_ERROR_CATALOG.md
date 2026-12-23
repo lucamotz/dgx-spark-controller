@@ -340,7 +340,7 @@ and `operation_cancelled` (a queued delete was cancelled).
 Node-side removals report one reason when they refuse or fail: `symlink`,
 `not-a-directory`, `home`, `home-mismatch`, `prepare-active`,
 `container-exists`, `in-use`, `docker-unavailable`, `no-docker`,
-`outside-model-root`, `working-directory-mismatch`,
+`systemd-unavailable`, `outside-model-root`, `working-directory-mismatch`,
 `unreachable`, `script-failed`, `no-result`, `rm`, `image-rm` or `volume-rm`.
 `usage-unknown` means that no removal was tried, because the file of a recipe or
 profile, or the folder with it, became unreadable during the delete.

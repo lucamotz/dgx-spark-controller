@@ -157,8 +157,10 @@ def remove_recipe_directory_script(
         unit = shlex.quote(prepare_unit_name(prepare_id))
         containers.append(f"dgxc-prepare-{prepare_id}")
         lines.append(
-            f"if systemctl --user is-active --quiet {unit}; then "
-            "result refused prepare-active; fi"
+            f'case "$(systemctl --user show {unit} -p ActiveState --value '
+            '2>/dev/null)" in inactive|failed) ;; '
+            "'') result refused systemd-unavailable ;; "
+            "*) result refused prepare-active ;; esac"
         )
     recipes_root = posixpath.dirname(directory)
     lines += [
@@ -208,9 +210,10 @@ def remove_model_directory_script(
             "}",
             *(f"refuse_if_needed {shlex.quote(path)}" for path in sorted(needed_paths)),
             # A prepare may be downloading into this model root right now.
-            "if systemctl --user list-units --all --no-legend --plain "
-            "--state=active,activating 'dgx-prepare-*.service' 2>/dev/null "
-            "| grep -q .; then result refused prepare-active; fi",
+            "prepares=$(systemctl --user list-units --all --no-legend --plain "
+            "--state=active,activating 'dgx-prepare-*.service' 2>/dev/null) "
+            "|| result refused systemd-unavailable",
+            'if [ -n "$prepares" ]; then result refused prepare-active; fi',
             "if command -v docker >/dev/null 2>&1; then",
             "  running=$(docker ps --no-trunc --format '{{.Names}} {{.Command}}') "
             "|| result refused docker-unavailable",

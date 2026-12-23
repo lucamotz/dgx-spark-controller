@@ -204,16 +204,18 @@ profile file:
   resolve to the same directory the controller computed.
 - **Never under a running workload.** A recipe directory is refused while its
   prepare unit is active or a container named for the profile or its download
-  exists, and when `docker` is installed but cannot be queried. The one exception
-  is the profile's own container once it no longer runs, for example after a
-  crash: the script removes it if it has the exact name and the controller's label
-  for this deployment and its state is `exited`, `created` or `dead`. It uses
-  `docker rm` without `--force`, so Docker itself refuses a container that was
-  started in the meantime. A model directory is refused while any `dgx-prepare-*` unit or
-  download container runs, or while a running container's command names the
-  directory. Before any of this, the controller refuses the delete while a
-  deployment of the profile is not stopped or a lifecycle operation for it is
-  queued or running, and it holds the node leases while it removes files.
+  exists, and when `docker` is installed but cannot be queried or the user's
+  `systemd` does not answer. The one exception is the profile's own container
+  once it no longer runs, for example after a crash: the script removes it if
+  it has the exact name and the controller's label for this deployment and its
+  state is `exited`, `created` or `dead`. It uses `docker rm` without
+  `--force`, so Docker itself refuses a container that was started in the
+  meantime. A model directory is refused while any `dgx-prepare-*` unit or
+  download container runs, while `docker` or the user's `systemd` does not
+  answer, or while a running container's command names the directory. Before
+  any of this, the controller refuses the delete while a deployment of the
+  profile is not stopped or a lifecycle operation for it is queued or running,
+  and it holds the node leases while it removes files.
 - **Shared artifacts stay.** Weights and the image are removed only on
   request, and only when no other profile (reviewed or generated), no other
   prepared or preparing recipe and no deployment that is not stopped references

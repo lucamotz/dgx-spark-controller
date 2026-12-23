@@ -148,7 +148,7 @@ ssh-keygen -R <host>        # only if ~/.ssh/known_hosts has the old key
 | `prepare_cleanup_incomplete` event | a failed or cancelled prepare's recipe directory could not be removed on a node | prepare again, or **Delete** the recipe: the delete removes directories earlier prepares left |
 | `recipe_prepared` | `DELETE` on a recipe with generated profiles, or one an earlier prepare left node files for | use **Delete** on the recipe card, which runs the journaled delete |
 | `profile_in_use` | a deployment of the recipe's profile is loaded, or a lifecycle operation for it is queued or running | unload it and wait for the operation, then delete again |
-| `recipe_delete_incomplete` | a node refused or could not remove a profile's directory (see the `profile_kept` event) | fix the cause (unreachable node, running container), then delete again |
+| `recipe_delete_incomplete` | a node refused or could not remove a profile's directory (see the `profile_kept` event) | fix the cause (unreachable node, running container, `systemctl --user` that does not answer), then delete again |
 | `delete_interrupted` | the controller restarted during a delete | delete again; finished steps are skipped |
 
 To inspect a prepare on a node (IDs are in the operation's events and the
