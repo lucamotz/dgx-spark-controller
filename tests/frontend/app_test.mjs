@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { mock } from "node:test";
-import { answerWith, openPage, settle } from "./dom.mjs";
+import { answerWith, enter, openPage, settle } from "./dom.mjs";
 import { nodeResource, operationResource } from "./helpers.mjs";
 
 /* One controller for the whole file, because app.js boots once when it is
@@ -21,9 +21,9 @@ const bootstrap = () => ({
   models: [], profiles: [], deployments: [], operations, warnings: [], watchdog: { paused: false, deployments: [] }, health: { status: "ok" },
   setup: { setup_required: false, config_error: null },
 });
-let loading = true;
+let health = { status: "ok", loading: true };
 const routes = {
-  "GET /api/health": () => ({ status: "ok", loading }),
+  "GET /api/health": () => health,
   "GET /bootstrap": bootstrap, "GET /telemetry": { items: [] },
   "GET /recipes": { items: [] }, "GET /catalog/vllm-releases": { items: [] }, "GET /catalog/local-images": { items: [] },
 };
@@ -44,21 +44,61 @@ const pass = async (milliseconds) => { mock.timers.tick(milliseconds); await set
 const openPageNamed = (name) => page.querySelector(`button[data-page-link="${name}"]`).click();
 const polls = (id) => requests.filter(([route]) => route === `GET /operations/${id}`).length;
 
+test("before the first snapshot the page does not say that something is missing", async () => {
+  const press = (selector) => page.querySelector(selector).click();
+  const search = page.querySelector("#operation-search");
+  const lists = ["#node-grid", "#recent-operation-list", "#model-grid", "#operation-list", "#warning-list", "#watchdog-list"];
+  const listed = () => lists.map((list) => page.querySelector(list).textContent).join("");
+  for (const button of ["#recover-button", "#copy-support-button"]) {
+    press(button);
+    await settle();
+    assert.equal(page.querySelector("#toast").textContent, "");
+  }
+  press("#dashboard-load-button");
+  assert.ok(page.querySelector("#deploy-modal-backdrop").hidden);
+  press('[data-model-filter="all"]');
+  enter(search, "load");
+  enter(search, "");
+  press("#health-refresh-button");
+  await settle();
+  assert.equal(listed(), "");
+
+  health = new Error("The controller is gone.");
+  await pass(1000);
+  assert.equal(page.querySelector("#api-status .connection-label").textContent, "Controller offline");
+  assert.equal(listed(), "");
+  health = { status: "ok", loading: true };
+  press("#refresh-button");
+  await settle();
+});
+
 test("while the controller loads, the page says that it contacts the nodes", async () => {
   const notice = page.querySelector("#global-notice");
-  const nodes = page.querySelector("#node-grid");
   await pass(60000);
   assert.match(notice.textContent, /is contacting the nodes/);
   assert.equal(notice.dataset.tone, "neutral");
   assert.equal(page.querySelector("#api-status .connection-label").textContent, "Syncing");
-  assert.equal(nodes.textContent, "", "not that there are no nodes");
+  assert.equal(page.querySelector("#node-grid").textContent, "", "not that there are no nodes");
   page.querySelector("#health-refresh-button").click();
   await settle();
   assert.equal(page.querySelector("#api-status .connection-label").textContent, "Contacting nodes");
-  loading = false;
+});
+
+test("the first snapshot also reaches a Recipes page that was drawn before it", async () => {
+  const recipes = page.querySelector("#page-recipes");
+  openPageNamed("recipes");
+  await settle();
+  assert.doesNotMatch(recipes.textContent, /No nodes yet/);
+  routes["GET /bootstrap"] = () => ({ ...bootstrap(), nodes: [], setup: { setup_required: true, config_error: null } });
+  health = { status: "ok", loading: false };
   await pass(1000);
-  assert.ok(notice.hidden);
-  assert.match(nodes.textContent, /spark-a/);
+  assert.match(recipes.textContent, /No nodes yet/);
+  for (const button of ["#recover-button", "#dashboard-load-button", "#copy-support-button"]) assert.ok(!page.querySelector(button).disabled);
+  openPageNamed("dashboard");
+  routes["GET /bootstrap"] = bootstrap;
+  await pass(15000);
+  assert.ok(page.querySelector("#global-notice").hidden);
+  assert.match(page.querySelector("#node-grid").textContent, /spark-a/);
 });
 
 test("the operation the user selects stays selected while another one runs", async () => {

@@ -496,7 +496,7 @@ function renderRecipe(recipe) {
         <button class="text-button" type="button" data-recipe-action="copy" data-recipe="${id}">Edit as new</button>
         <button class="text-button" type="button" data-recipe-action="delete" data-recipe="${id}" ${busy ? "disabled" : ""}>Delete</button>
         ${status === "prepared" && recipe.profile_id
-          ? `<button class="button button-primary" type="button" data-recipe-action="load" data-recipe="${id}">Load…</button>`
+          ? `<button class="button button-primary" type="button" data-recipe-action="load" data-recipe="${id}" ${ctx.state.setup ? "" : "disabled"}>Load…</button>`
           : `<button class="button button-secondary" type="button" data-recipe-action="prepare" data-recipe="${id}" ${busy ? "disabled" : ""}>${status === "preparing" ? "Preparing…" : "Prepare"}</button>`}
       </div>
     </article>`;
@@ -511,7 +511,7 @@ function render() {
       <h1>Change models and runtimes</h1>
       <p class="lede">Paste a Hugging Face link, choose a released vLLM version or an operator-pinned local image, and tune a bounded set of serving settings. Preparing downloads everything first; switching happens only when you load the prepared profile.</p>
     </div>
-    ${ctx.state.nodes.length ? "" : emptyState("No nodes yet", "Finish Setup before building a recipe.")}
+    ${ctx.state.nodes.length || !ctx.state.setup ? "" : emptyState("No nodes yet", "Finish Setup before building a recipe.")}
     <section class="diagnostics-card setup-section">
       ${cardHeading("New recipe", "Weights from Hugging Face")}
       <div class="setup-grid setup-grid-wide">

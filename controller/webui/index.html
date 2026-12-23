@@ -50,7 +50,7 @@
           </div>
           <div class="intro-actions">
             <button class="button button-secondary" type="button" id="reconcile-button">Refresh observations</button>
-            <button class="button button-primary" type="button" id="dashboard-load-button">Load a model</button>
+            <button class="button button-primary" type="button" id="dashboard-load-button" disabled>Load a model</button>
           </div>
         </div>
 
@@ -163,7 +163,7 @@
           <section class="diagnostics-card diagnostics-wide" aria-labelledby="recovery-title">
             <h2 id="recovery-title">Baseline recovery</h2>
             <p class="card-copy">Stop a reviewed shared deployment and verify that processes, endpoints, memory, and swap have cleared. Review the affected profile before confirming.</p>
-            <button class="button button-danger" type="button" id="recover-button">Recover baseline</button>
+            <button class="button button-danger" type="button" id="recover-button" disabled>Recover baseline</button>
           </section>
           <section class="diagnostics-card diagnostics-wide" aria-labelledby="watchdog-title">
             <div class="card-heading-row">
@@ -186,7 +186,7 @@
             </div>
             <p class="card-copy">Copy a redacted snapshot when asking for help. It includes observed facts and operation identifiers, never SSH keys, tokens, or arbitrary command text.</p>
             <div class="support-actions">
-              <button class="button button-secondary" type="button" id="copy-support-button">Copy redacted context</button>
+              <button class="button button-secondary" type="button" id="copy-support-button" disabled>Copy redacted context</button>
               <button class="text-button" type="button" id="open-ui-docs-button">UI contract <span aria-hidden="true">↗</span></button>
             </div>
             <pre class="support-preview" id="support-preview" aria-label="Redacted support context"></pre>
