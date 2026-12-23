@@ -62,9 +62,7 @@ class PeerSocket(socket.socket):
 
 class UpdateRelayTests(unittest.TestCase):
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.cache = self.root / "cache"
 
     def serve(self, source: RelaySource | None = None) -> RelaySession:
@@ -80,9 +78,13 @@ class UpdateRelayTests(unittest.TestCase):
             )
         )
 
-    def get(self, port: int, url: str) -> tuple[int, bytes]:
+    def connect(self, port: int) -> http.client.HTTPConnection:
         connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
         self.addCleanup(connection.close)
+        return connection
+
+    def get(self, port: int, url: str) -> tuple[int, bytes]:
+        connection = self.connect(port)
         connection.request("GET", url)
         response = connection.getresponse()
         result = response.status, response.read()
@@ -328,16 +330,14 @@ class UpdateRelayTests(unittest.TestCase):
                     "controller.updates.relay._open", return_value=(upstream, Mock())
                 ),
             ):
-                connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-                self.addCleanup(connection.close)
+                connection = self.connect(port)
                 connection.request("GET", PACKAGE)
                 with self.assertRaises(http.client.IncompleteRead):
                     connection.getresponse().read()
                 self.assertEqual([], self.cached_files())
 
     def connect_status(self, port: int, target: str) -> int:
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-        self.addCleanup(connection.close)
+        connection = self.connect(port)
         connection.connect()
         with patch("controller.updates.relay.socket.create_connection") as upstream:
             connection.request("CONNECT", target)

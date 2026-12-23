@@ -5,14 +5,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import subprocess
 import time
 import unittest
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from concurrent.futures import Executor, Future
 from pathlib import Path
 from typing import Any
 
+from controller.errors import ControllerError
 from controller.transport.ssh import SSHExecution, SSHExecutionError
 
 
@@ -31,6 +33,16 @@ def wait_until(
             return value
         time.sleep(0.01)
     test.fail(message)
+
+
+@contextlib.contextmanager
+def raises_code(
+    test: unittest.TestCase, error: type[ControllerError], code: str
+) -> Iterator[None]:
+    """Expect the body to raise ``error`` with the stable ``code``."""
+    with test.assertRaises(error) as caught:
+        yield
+    test.assertEqual(code, caught.exception.code)
 
 
 class InlineExecutor(Executor):
@@ -58,10 +70,16 @@ class HeldExecutor(Executor):
 
 
 class BashExecutor:
-    """Run each remote script locally with ``bash -s``, as SSH would."""
+    """Run each remote script locally with ``bash -s``, as SSH would.
 
-    def __init__(self, environment: Mapping[str, str]) -> None:
+    ``home`` stands in for the node user's home directory.
+    """
+
+    def __init__(
+        self, environment: Mapping[str, str], home: Path | None = None
+    ) -> None:
         self.environment = dict(environment)
+        self.home = home
         self.calls: list[tuple[str, str, float]] = []
 
     def run_script(
@@ -71,6 +89,7 @@ class BashExecutor:
         completed = subprocess.run(
             ["bash", "-s"],
             input=script,
+            cwd=self.home,
             env=self.environment,
             capture_output=True,
             text=True,

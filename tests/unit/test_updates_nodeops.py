@@ -16,27 +16,31 @@ from pathlib import Path
 from subprocess import CompletedProcess
 from unittest.mock import Mock, patch
 
+from harness import BashExecutor, install_stubs, raises_code
+
 from controller.transport.ssh import (
     SSHExecution,
     SSHExecutionError,
     SSHExecutor,
     SSHNode,
 )
+from controller.updates.node_reports import (
+    NodeFacts,
+    RunStatus,
+    UpdateCheck,
+    UpdateNodeError,
+    parse_check,
+    parse_facts,
+    parse_run_status,
+)
 from controller.updates.nodeops import (
     HELPER_PATH,
     HELPER_STAGING_PATH,
     RELAY_REMOTE_PORT,
     FakeUpdateNodeOps,
-    NodeFacts,
-    RunStatus,
     SSHUpdateNodeOps,
-    UpdateCheck,
-    UpdateNodeError,
     helper_bytes,
     helper_sha256,
-    parse_check,
-    parse_facts,
-    parse_run_status,
     relay_hosts,
     relay_tunnels,
 )
@@ -91,28 +95,12 @@ class RecordingExecutor:
         return ("ssh", "-N", "-R", f"{remote_port}:{local_port}", node_id)
 
 
-class LocalExecutor:
-    """Run the fixed remote scripts with ``bash -s`` in a home directory."""
+class InstallingExecutor(BashExecutor):
+    """Run the scripts in a home directory and accept the staged helper."""
 
-    def __init__(self, home: Path, environment: dict[str, str]) -> None:
-        self.home = home
-        self.environment = environment
+    def __init__(self, home: Path) -> None:
+        super().__init__({"PATH": os.environ["PATH"]}, home)
         self.installed: list[tuple[bytes, int]] = []
-
-    def run_script(
-        self, node_id: str, script: str, *, timeout_seconds: float, check=False
-    ) -> SSHExecution:
-        completed = subprocess.run(
-            ["bash", "-s"],
-            input=script,
-            cwd=self.home,
-            env=self.environment,
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
-        )
-        return SSHExecution(completed.returncode, completed.stdout, completed.stderr)
 
     def run_argv(
         self, node_id: str, argv: tuple[str, ...], *, stdin: str, timeout_seconds: float
@@ -226,9 +214,8 @@ class ParserTests(unittest.TestCase):
             ("ERROR=$(reboot)\n", "update_check_failed"),
             ("PACKAGES=3\n", "update_check_failed"),
         ):
-            with self.subTest(text=text), self.assertRaises(UpdateNodeError) as caught:
+            with self.subTest(text), raises_code(self, UpdateNodeError, code):
                 parse_check(text)
-            self.assertEqual(code, caught.exception.code)
 
 
 class HelperCallTests(unittest.TestCase):
@@ -243,9 +230,11 @@ class HelperCallTests(unittest.TestCase):
         for subcommand, call in calls.items():
             mismatch = SSHExecution(3, "ERROR=helper-mismatch\n", "")
             executor = RecordingExecutor(mismatch)
-            with self.subTest(subcommand), self.assertRaises(UpdateNodeError) as caught:
+            with (
+                self.subTest(subcommand),
+                raises_code(self, UpdateNodeError, "helper_mismatch"),
+            ):
                 call(SSHUpdateNodeOps(executor, {}))
-            self.assertEqual("helper_mismatch", caught.exception.code)
             [(_kind, script, _stdin)] = executor.calls
             assert isinstance(script, str)
             self.assertLess(script.index(f"!= {SHA}"), script.index("sudo"))
@@ -299,11 +288,10 @@ class HelperCallTests(unittest.TestCase):
         with (
             patch("controller.updates.nodeops.subprocess.Popen", return_value=process),
             patch("controller.updates.nodeops.time", clock),
-            self.assertRaises(UpdateNodeError) as caught,
+            raises_code(self, UpdateNodeError, "relay_tunnel_failed"),
         ):
             SSHUpdateNodeOps(executor, {}).open_relay(["spark-a"], RELAY)
 
-        self.assertEqual("relay_tunnel_failed", caught.exception.code)
         self.assertTrue(process.terminated)
 
     def test_open_relay_closes_every_tunnel_when_one_fails(self) -> None:
@@ -314,11 +302,10 @@ class HelperCallTests(unittest.TestCase):
                 "controller.updates.nodeops.subprocess.Popen",
                 side_effect=[alive, closed],
             ),
-            self.assertRaises(UpdateNodeError) as caught,
+            raises_code(self, UpdateNodeError, "relay_tunnel_failed"),
         ):
             SSHUpdateNodeOps(executor, {}).open_relay(["spark-a", "spark-b"], RELAY)
 
-        self.assertEqual("relay_tunnel_failed", caught.exception.code)
         self.assertTrue(alive.terminated)
 
 
@@ -344,18 +331,17 @@ class HelperGateScriptTests(unittest.TestCase):
     """Run the helper call script under stub ``sha256sum`` and ``sudo``."""
 
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.root = Path(temporary.name)
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.sudo_log = self.root / "sudo.log"
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
-        for name, body in (
-            ("sha256sum", 'printf "%s  %s\\n" "$INSTALLED" "$1"\n'),
-            ("sudo", 'printf "%s\\n" "$*" >> "$SUDO_LOG"\necho STATE=idle\n'),
-        ):
-            (bin_dir / name).write_text(f"#!/bin/sh\n{body}")
-            (bin_dir / name).chmod(0o755)
+        install_stubs(
+            bin_dir,
+            {
+                "sha256sum": 'printf "%s  %s\\n" "$INSTALLED" "$1"',
+                "sudo": 'printf "%s\\n" "$*" >> "$SUDO_LOG"\necho STATE=idle',
+            },
+        )
         self.path = f"{bin_dir}:{os.environ['PATH']}"
 
     def ops(self, installed: str) -> SSHUpdateNodeOps:
@@ -364,16 +350,15 @@ class HelperGateScriptTests(unittest.TestCase):
             "INSTALLED": installed,
             "SUDO_LOG": str(self.sudo_log),
         }
-        return SSHUpdateNodeOps(LocalExecutor(self.root, environment), {})
+        return SSHUpdateNodeOps(BashExecutor(environment), {})
 
     def test_runs_sudo_when_the_installed_hash_matches(self) -> None:
         self.assertEqual("idle", self.ops(SHA).run_status("spark-a").state)
         self.assertEqual(f"-n {HELPER_PATH} status\n", self.sudo_log.read_text())
 
     def test_never_runs_sudo_for_another_hash(self) -> None:
-        with self.assertRaises(UpdateNodeError) as caught:
+        with raises_code(self, UpdateNodeError, "helper_mismatch"):
             self.ops("0" * 64).run_status("spark-a")
-        self.assertEqual("helper_mismatch", caught.exception.code)
         self.assertFalse(self.sudo_log.exists())
 
 
@@ -406,9 +391,8 @@ class InstallHelperTests(unittest.TestCase):
             ("helper_mismatch", [staged, other_helper]),
         ):
             executor = RecordingExecutor(*results)
-            with self.subTest(code=code), self.assertRaises(UpdateNodeError) as caught:
+            with self.subTest(code), raises_code(self, UpdateNodeError, code):
                 SSHUpdateNodeOps(executor, {}).install_helper("spark-a", PASSWORD)
-            self.assertEqual(code, caught.exception.code)
             self.assertEqual(("script", CLEANUP, None), executor.calls[-1])
 
     def test_rejects_an_unusable_password_before_any_ssh(self) -> None:
@@ -441,10 +425,8 @@ class StageScriptTests(unittest.TestCase):
     """Run the staging script in a temporary home with the real tools."""
 
     def setUp(self) -> None:
-        temporary = tempfile.TemporaryDirectory()
-        self.addCleanup(temporary.cleanup)
-        self.home = Path(temporary.name)
-        self.executor = LocalExecutor(self.home, {"PATH": os.environ["PATH"]})
+        self.home = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.executor = InstallingExecutor(self.home)
 
     def test_stages_the_packaged_helper_privately_and_removes_it(self) -> None:
         SSHUpdateNodeOps(self.executor, {}).install_helper("spark-a", PASSWORD)
@@ -454,9 +436,8 @@ class StageScriptTests(unittest.TestCase):
 
     def test_never_runs_sudo_for_a_staged_copy_with_another_hash(self) -> None:
         ops = SSHUpdateNodeOps(self.executor, {}, expected_sha256="0" * 64)
-        with self.assertRaises(UpdateNodeError) as caught:
+        with raises_code(self, UpdateNodeError, "helper_stage_failed"):
             ops.install_helper("spark-a", PASSWORD)
-        self.assertEqual("helper_stage_failed", caught.exception.code)
         self.assertEqual([], self.executor.installed)
         self.assertEqual([], [path for path in self.home.rglob("*") if path.is_file()])
 
@@ -464,16 +445,18 @@ class StageScriptTests(unittest.TestCase):
 class ProbeScriptTests(unittest.TestCase):
     """The real probe script, run against stub commands, feeds the parser."""
 
-    def facts(self, *extra_jobs: str):
-        with tempfile.TemporaryDirectory() as work:
-            jobs = "\n".join(
-                (
-                    "212 plymouth-quit-wait.service start running",
-                    "2 multi-user.target start waiting",
-                    *extra_jobs,
-                )
+    def facts(self, *extra_jobs: str) -> NodeFacts:
+        bin_dir = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        jobs = "\n".join(
+            (
+                "212 plymouth-quit-wait.service start running",
+                "2 multi-user.target start waiting",
+                *extra_jobs,
             )
-            stubs = {
+        )
+        install_stubs(
+            bin_dir,
+            {
                 "systemctl": f"""case "$*" in
   is-system-running) echo starting ;;
   "--user is-system-running") echo running ;;
@@ -482,19 +465,11 @@ esac""",
                 "docker": "exit 0",
                 "nvidia-smi": "exit 0",
                 "ip": "echo '4: eth inet 10.0.0.1/24 brd 10.0.0.255 scope global'",
-            }
-            bin_dir = Path(work, "bin")
-            bin_dir.mkdir()
-            for name, body in stubs.items():
-                stub = bin_dir / name
-                stub.write_text(f"#!/bin/sh\n{body}\n")
-                stub.chmod(0o755)
-            executor = LocalExecutor(
-                Path(work), {"PATH": f"{bin_dir}:{os.environ['PATH']}"}
-            )
-            return SSHUpdateNodeOps(executor, {"spark-a": ("10.0.0.1",)}).facts(
-                "spark-a"
-            )
+            },
+        )
+        executor = BashExecutor({"PATH": f"{bin_dir}:{os.environ['PATH']}"})
+        ops = SSHUpdateNodeOps(executor, {"spark-a": ("10.0.0.1",)})
+        return ops.facts("spark-a")
 
     def test_headless_node_waiting_only_on_the_splash_is_booted(self) -> None:
         facts = self.facts()
@@ -529,9 +504,8 @@ class FakeUpdateNodeOpsTests(unittest.TestCase):
 
     def test_wrong_password_leaves_the_helper_missing(self) -> None:
         ops = FakeUpdateNodeOps(["spark-a"], password=PASSWORD)
-        with self.assertRaises(UpdateNodeError) as caught:
+        with raises_code(self, UpdateNodeError, "sudo_authentication_failed"):
             ops.install_helper("spark-a", "wrong")
-        self.assertEqual("sudo_authentication_failed", caught.exception.code)
         self.assertEqual("missing", ops.facts("spark-a").helper)
 
     def test_downloads_need_an_open_relay(self) -> None:
@@ -539,9 +513,8 @@ class FakeUpdateNodeOpsTests(unittest.TestCase):
         with relay_tunnels(ops, ["spark-a"], RELAY):
             ops.check("spark-a")
         for call in (ops.check, lambda node_id: ops.start_run(node_id, "download")):
-            with self.assertRaises(UpdateNodeError) as caught:
+            with raises_code(self, UpdateNodeError, "relay_unreachable"):
                 call("spark-a")
-            self.assertEqual("relay_unreachable", caught.exception.code)
 
 
 if __name__ == "__main__":

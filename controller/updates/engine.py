@@ -3,19 +3,11 @@
 
 """The ``update`` operation: update every node and restore what was serving.
 
-One operation holds the cluster lease and every node lease from start to end:
-
-1. Refuse while a recipe operation runs, a node is unreachable, a node runs
-   a workload the controller does not manage, or a managed deployment is not
-   ready. Prove every node's helper and every serving deployment's preflight.
-2. With the relay and its tunnels up, check every node. Nothing to install
-   and no reboot pending ends the operation without touching the deployments.
-3. Download every update on every node while the deployments keep serving.
-4. Stop the serving deployments and prove their release, install the updates
-   and reboot every node that installed something, then wait until each is
-   back with a new boot id, Docker, the GPU and its cluster links.
-5. Restore the stopped deployments through the normal start, readiness and
-   completion-canary checks.
+One operation holds the cluster lease and every node lease from start to end.
+Its order is a contract: prove that every node can be updated and every serving
+deployment restored; download everything while the deployments keep serving;
+only then stop them, install, and reboot the nodes that installed something;
+restore the deployments through the normal readiness and canary checks.
 
 A node whose install fails or cannot start, or that refuses its reboot, is
 not rebooted; the others still are, the deployments are still restored, and
@@ -45,25 +37,25 @@ from controller.orchestrator import OperationOrchestrator, PreflightFailed
 from controller.persistence import OperationJournal
 from controller.resources import readable_lines, safe_text
 from controller.transport.base import NodeObservation, NodeTransport
-from controller.updates.nodeops import (
+from controller.updates.node_reports import (
     NodeFacts,
     RunStatus,
     UpdateCheck,
     UpdateNodeError,
-    UpdateNodeOps,
-    relay_hosts,
-    relay_tunnels,
 )
-from controller.updates.relay import RelaySession, UpdateRelay
+from controller.updates.nodeops import UpdateNodeOps, relay_hosts, relay_tunnels
+from controller.updates.relay import UpdateRelay
 from controller.updates.settings import UpdateSettings
+
+_RUN_LABELS = {"download": "Downloading", "apply": "Installing"}
 
 
 @contextlib.contextmanager
-def _awake() -> Iterator[None]:
-    """Keep the controller host from idle-sleeping while an update runs.
+def _keep_host_awake() -> Iterator[None]:
+    """Hold off macOS idle sleep while an update runs.
 
-    The relay and every tunnel live on this host; macOS idle sleep in the
-    middle of an update would strand the nodes with the model stopped.
+    The relay and every tunnel live on this host; sleep in the middle of an
+    update would strand the nodes with the model stopped.
     """
     caffeinate = shutil.which("caffeinate")
     if caffeinate is None:
@@ -83,7 +75,11 @@ def _awake() -> Iterator[None]:
 
 
 @dataclass
-class _Progress:
+class _Update:
+    """One update operation and what it has done so far."""
+
+    operation_id: str
+    node_ids: Sequence[str]
     stopped: list[DeploymentRecord] = field(default_factory=list)
     mutated: bool = False
     before: dict[str, NodeFacts] = field(default_factory=dict)
@@ -135,17 +131,17 @@ class ClusterUpdateEngine:
         operation, claimed = self.journal.claim_operation(operation_id)
         if not claimed:
             return operation
-        progress = _Progress()
+        update = _Update(operation_id, operation.node_ids)
         try:
             with (
-                _awake(),
+                _keep_host_awake(),
                 self.orchestrator.maintenance_leases(
                     operation_id,
                     operation.node_ids,
                     "Acquiring cluster maintenance leases.",
                 ),
             ):
-                return self._update(operation_id, operation.node_ids, progress)
+                return self._update(update)
         except (UpdateNodeError, OSError) as error:
             # Relay and tunnel setup fail outside every node step.
             failure = OperationError(
@@ -167,18 +163,57 @@ class ClusterUpdateEngine:
         return self.journal.finish_with_error(
             operation_id,
             failure,
-            needs_attention=progress.mutated,
-            result=self._result(progress) if progress.mutated else None,
+            needs_attention=update.mutated,
+            result=_result(update) if update.mutated else None,
         )
 
-    def _update(
-        self, operation_id: str, node_ids: Sequence[str], progress: _Progress
-    ) -> OperationRecord:
-        self._advance(
-            operation_id,
-            OperationPhase.REFRESHING,
-            "refreshing_nodes",
-            "Refreshing every node before the update.",
+    def _update(self, update: _Update) -> OperationRecord:
+        self._require_updatable(update)
+        with self.relay.serving(
+            self._settings().relay_source(), relay_hosts(update.before.values())
+        ) as relay:
+            try:
+                with relay_tunnels(self.node_ops, update.node_ids, relay):
+                    if not self._find_updates(update):
+                        update.relay = relay.stats.snapshot()
+                        return self._finish_up_to_date(update)
+                    self._run_on_nodes(update, "download")
+                    self._stop_serving(update)
+                    self.journal.advance(
+                        update.operation_id,
+                        phase=OperationPhase.UPDATING,
+                        code="update_install_started",
+                        message="Installing package and firmware updates on every "
+                        "node.",
+                    )
+                    update.installed = self._run_on_nodes(update, "apply")
+            finally:
+                update.relay = relay.stats.snapshot()
+        refused = self._reboot(update)
+        restore_error = self._restore(update)
+        _require_updated(update, refused, restore_error)
+        message = "Every node is updated and the previous deployments are ready."
+        self.journal.advance(
+            update.operation_id,
+            phase=OperationPhase.COMMITTING,
+            code="committing_update",
+            message=message,
+        )
+        return self.journal.finish(
+            update.operation_id,
+            state=OperationState.SUCCEEDED,
+            code="operation_succeeded",
+            message=message,
+            result=_result(update),
+        )
+
+    def _require_updatable(self, update: _Update) -> None:
+        """Prove that every node can be updated and every deployment restored."""
+        self.journal.advance(
+            update.operation_id,
+            phase=OperationPhase.REFRESHING,
+            code="refreshing_nodes",
+            message="Refreshing every node before the update.",
         )
         if self._live_recipe_operations():
             raise OperationError(
@@ -186,20 +221,20 @@ class ClusterUpdateEngine:
                 "A recipe prepare or delete is running on the nodes.",
                 "Wait for the recipe operation to finish, then update again.",
             )
-        serving = self._serving_deployments(node_ids)
-        self._advance(
-            operation_id,
-            OperationPhase.PREFLIGHTING,
-            "update_preflight_started",
-            "Checking the update helper on every node and the serving "
+        serving = self._serving_deployments(update.node_ids)
+        self.journal.advance(
+            update.operation_id,
+            phase=OperationPhase.PREFLIGHTING,
+            code="update_preflight_started",
+            message="Checking the update helper on every node and the serving "
             "deployments' restore preflight.",
         )
-        progress.before = {
-            node_id: self.node_ops.facts(node_id) for node_id in node_ids
+        update.before = {
+            node_id: self.node_ops.facts(node_id) for node_id in update.node_ids
         }
         not_ready = [
             f"{node_id} ({facts.helper})"
-            for node_id, facts in progress.before.items()
+            for node_id, facts in update.before.items()
             if facts.helper != "ready"
         ]
         if not_ready:
@@ -218,93 +253,27 @@ class ClusterUpdateEngine:
         if failures:
             raise PreflightFailed(failures)
 
-        with self.relay.serving(
-            self._settings().relay_source(), relay_hosts(progress.before.values())
-        ) as relay:
-            try:
-                with relay_tunnels(self.node_ops, node_ids, relay):
-                    checks = self._check(operation_id, node_ids)
-                    if not any(
-                        check.pending or check.reboot_required
-                        for check in checks.values()
-                    ):
-                        return self._up_to_date(operation_id, progress, relay)
-                    self._run_all(operation_id, node_ids, "download")
-                    # The download can take hours; refuse a workload that
-                    # appeared meanwhile before anything stops or reboots.
-                    serving = self._serving_deployments(node_ids)
-                    self._advance(
-                        operation_id,
-                        OperationPhase.SNAPSHOTTING,
-                        "snapshotting_prior_placement",
-                        "Recording the deployments to restore after the update.",
-                    )
-                    self.journal.record_previous_placement(
-                        operation_id,
-                        {
-                            "deployments": [record.to_dict() for record in serving],
-                            "observed_node_ids": list(node_ids),
-                        },
-                    )
-                    progress.mutated = True
-                    self.orchestrator.stop_for_maintenance(operation_id, serving)
-                    progress.stopped = list(serving)
-                    self._advance(
-                        operation_id,
-                        OperationPhase.UPDATING,
-                        "update_install_started",
-                        "Installing package and firmware updates on every node.",
-                    )
-                    progress.installed = self._run_all(operation_id, node_ids, "apply")
-            finally:
-                progress.relay = relay.stats.snapshot()
-
-        failed = [
-            node_id
-            for node_id, status in progress.installed.items()
-            if status.state != "succeeded"
-        ]
-        refused = self._reboot(operation_id, node_ids, progress)
-        restore_error = self._restore(operation_id, progress)
-        restored = restore_error or (
-            "The previous deployments were restored."
-            if progress.stopped
-            else "No deployment was serving."
+    def _stop_serving(self, update: _Update) -> None:
+        """Record what is serving, then stop it and prove its release."""
+        # The download can take hours; refuse a workload that appeared
+        # meanwhile before anything stops or reboots.
+        serving = self._serving_deployments(update.node_ids)
+        self.journal.advance(
+            update.operation_id,
+            phase=OperationPhase.SNAPSHOTTING,
+            code="snapshotting_prior_placement",
+            message="Recording the deployments to restore after the update.",
         )
-        if failed:
-            raise OperationError(
-                "update_install_failed",
-                f"Installing updates failed on {', '.join(failed)}. Those nodes "
-                f"were not rebooted. {restored}",
-                "Read the helper log tail in the operation events and fix the "
-                "node's package state before the next update.",
-            )
-        if refused:
-            raise OperationError(
-                "node_reboot_refused",
-                f"{', '.join(refused)} did not accept the reboot. {restored}",
-                "Reboot those nodes by hand in a maintenance window.",
-            )
-        if restore_error:
-            raise OperationError(
-                "update_restore_failed",
-                restore_error,
-                "The nodes are updated. Load the previous profile again, or "
-                "inspect the runtime against the updated driver and kernel.",
-            )
-        self._advance(
-            operation_id,
-            OperationPhase.COMMITTING,
-            "committing_update",
-            "Every node is updated and the previous deployments are ready.",
+        self.journal.record_previous_placement(
+            update.operation_id,
+            {
+                "deployments": [record.to_dict() for record in serving],
+                "observed_node_ids": list(update.node_ids),
+            },
         )
-        return self.journal.finish(
-            operation_id,
-            state=OperationState.SUCCEEDED,
-            code="operation_succeeded",
-            message="Every node is updated and the previous deployments are ready.",
-            result=self._result(progress),
-        )
+        update.mutated = True
+        self.orchestrator.stop_for_maintenance(update.operation_id, serving)
+        update.stopped = serving
 
     def _serving_deployments(self, node_ids: Sequence[str]) -> list[DeploymentRecord]:
         """Ready managed deployments on the nodes; refuse anything else running."""
@@ -351,11 +320,10 @@ class ClusterUpdateEngine:
                 )
         return list(records.values())
 
-    def _check(
-        self, operation_id: str, node_ids: Sequence[str]
-    ) -> dict[str, UpdateCheck]:
+    def _find_updates(self, update: _Update) -> bool:
+        """Check every node; return whether one needs an update or a reboot."""
         checks: dict[str, UpdateCheck] = {}
-        for node_id in node_ids:
+        for node_id in update.node_ids:
             try:
                 checks[node_id] = self.node_ops.check(node_id)
             except UpdateNodeError as error:
@@ -364,65 +332,20 @@ class ClusterUpdateEngine:
                     f"Checking for updates failed on {node_id}: {error.message}",
                     "Check the update source on the Updates page.",
                 ) from None
-        self.orchestrator.note(
-            operation_id,
-            "updates_found",
-            ", ".join(
-                f"{node_id} {check.packages} packages and {check.firmware} firmware"
-                for node_id, check in checks.items()
-            )
-            + ".",
+        found = ", ".join(
+            f"{node_id} {check.packages} packages and {check.firmware} firmware"
+            for node_id, check in checks.items()
         )
-        return checks
+        self.orchestrator.note(update.operation_id, "updates_found", f"{found}.")
+        return any(check.pending or check.reboot_required for check in checks.values())
 
-    def _run_all(
-        self, operation_id: str, node_ids: Sequence[str], mode: str
-    ) -> dict[str, RunStatus]:
+    def _run_on_nodes(self, update: _Update, mode: str) -> dict[str, RunStatus]:
         """Run the helper's ``mode`` on every node at once and wait for all."""
-        label = "Downloading" if mode == "download" else "Installing"
-        statuses: dict[str, RunStatus] = {}
-        for node_id in node_ids:
-            try:
-                status = self.node_ops.start_run(node_id, mode)
-            except UpdateNodeError as error:
-                status = self._lost_start(node_id, mode)
-                if status.state == "failed":
-                    self.orchestrator.note(
-                        operation_id,
-                        f"update_{mode}_failed",
-                        f"{label} could not start on {node_id}: {error.message}",
-                    )
-            if status.mode != mode:
-                # An earlier run still holds the node's helper unit.
-                status = RunStatus(state="failed", mode=mode, failed_step="conflict")
-            statuses[node_id] = status
-        deadline = self._monotonic() + self._timeouts[mode]
-        reported: dict[str, tuple[str, str]] = {}
-        while True:
-            for node_id in node_ids:
-                if statuses[node_id].finished:
-                    continue
-                try:
-                    statuses[node_id] = self.node_ops.run_status(node_id)
-                except UpdateNodeError:
-                    continue
-            current = {
-                node_id: (status.state, status.step)
-                for node_id, status in statuses.items()
-            }
-            if current != reported:
-                reported = current
-                self._progress(operation_id, f"{label} updates.", statuses)
-            if all(status.finished for status in statuses.values()):
-                break
-            if self._monotonic() >= deadline:
-                raise OperationError(
-                    "update_timeout",
-                    f"{label} updates did not finish in time.",
-                    "The helper keeps running on the nodes. Inspect its log there.",
-                )
-            self.orchestrator.heartbeat(operation_id)
-            self._sleep(self._poll)
+        statuses = {
+            node_id: self._start_run(update, node_id, mode)
+            for node_id in update.node_ids
+        }
+        self._await_runs(update, mode, statuses)
         failed = {
             node_id: status
             for node_id, status in statuses.items()
@@ -431,9 +354,9 @@ class ClusterUpdateEngine:
         for node_id, status in failed.items():
             if status.log_tail:
                 self.orchestrator.note(
-                    operation_id,
+                    update.operation_id,
                     f"update_{mode}_failed",
-                    _failure_note(label, node_id, status),
+                    _failure_note(mode, node_id, status),
                     {"log_tail": list(status.log_tail)},
                 )
         if mode == "download" and failed:
@@ -445,7 +368,24 @@ class ClusterUpdateEngine:
             )
         return statuses
 
-    def _lost_start(self, node_id: str, mode: str) -> RunStatus:
+    def _start_run(self, update: _Update, node_id: str, mode: str) -> RunStatus:
+        try:
+            status = self.node_ops.start_run(node_id, mode)
+        except UpdateNodeError as error:
+            status = self._adopt_lost_start(node_id, mode)
+            if status.state == "failed":
+                self.orchestrator.note(
+                    update.operation_id,
+                    f"update_{mode}_failed",
+                    f"{_RUN_LABELS[mode]} could not start on {node_id}: "
+                    f"{error.message}",
+                )
+        if status.mode != mode:
+            # An earlier run still holds the node's helper unit.
+            return RunStatus(state="failed", mode=mode, failed_step="conflict")
+        return status
+
+    def _adopt_lost_start(self, node_id: str, mode: str) -> RunStatus:
         """The run behind a start call whose answer was lost.
 
         The download that precedes an apply rewrote the helper's state, so an
@@ -461,138 +401,42 @@ class ClusterUpdateEngine:
             return failed
         return status if status.mode == mode else failed
 
-    def _reboot(
-        self, operation_id: str, node_ids: Sequence[str], progress: _Progress
-    ) -> list[str]:
-        """Reboot nodes that installed something; return those that refused."""
-        targets = [
-            node_id
-            for node_id in node_ids
-            if progress.installed[node_id].state == "succeeded"
-            and (
-                progress.installed[node_id].packages
-                or progress.installed[node_id].firmware
-                or progress.installed[node_id].reboot_required
-            )
-        ]
-        if not targets:
-            return []
-        self._advance(
-            operation_id,
-            OperationPhase.REBOOTING,
-            "rebooting_nodes",
-            f"Rebooting {', '.join(targets)}.",
-        )
-        boot_ids: dict[str, str] = {}
-        refused: list[str] = []
-        for node_id in targets:
-            try:
-                boot_ids[node_id] = self.node_ops.reboot(node_id)
-            except UpdateNodeError as error:
-                refused.append(node_id)
-                self.orchestrator.note(
-                    operation_id,
-                    "node_reboot_refused",
-                    f"{node_id} did not accept the reboot: {error.message}",
-                )
-                continue
-            progress.rebooted.add(node_id)
-        deadline = self._monotonic() + self._reboot_timeout
-        pending = set(boot_ids)
-        while pending:
-            for node_id in sorted(pending):
-                facts = self.node_ops.facts(node_id)
-                if facts.booted and facts.boot_id not in {"", boot_ids[node_id]}:
-                    pending.discard(node_id)
-                    progress.after[node_id] = facts
-                    self.orchestrator.note(
-                        operation_id,
-                        "node_back_online",
-                        f"{node_id} is back on kernel {facts.kernel or 'unknown'}, "
-                        f"driver {facts.driver or 'unknown'}.",
-                    )
-            if not pending:
-                break
+    def _await_runs(
+        self, update: _Update, mode: str, statuses: dict[str, RunStatus]
+    ) -> None:
+        """Refresh ``statuses`` until every run finished; journal each change."""
+        deadline = self._monotonic() + self._timeouts[mode]
+        reported: dict[str, tuple[str, str]] = {}
+        while True:
+            for node_id, status in statuses.items():
+                if not status.finished:
+                    with contextlib.suppress(UpdateNodeError):
+                        statuses[node_id] = self.node_ops.run_status(node_id)
+            current = {
+                node_id: (status.state, status.step)
+                for node_id, status in statuses.items()
+            }
+            if current != reported:
+                reported = current
+                self._note_run_progress(update, mode, statuses)
+            if all(status.finished for status in statuses.values()):
+                return
             if self._monotonic() >= deadline:
                 raise OperationError(
-                    "node_reboot_timeout",
-                    f"{', '.join(sorted(pending))} did not come back after the "
-                    "reboot with a finished boot, Docker, the GPU and its "
-                    "cluster links.",
-                    "Inspect the node's console. Firmware updates can take long. "
-                    "Load the previous profile once every node is back.",
+                    "update_timeout",
+                    f"{_RUN_LABELS[mode]} updates did not finish in time.",
+                    "The helper keeps running on the nodes. Inspect its log there.",
                 )
-            self.orchestrator.heartbeat(operation_id)
+            self.orchestrator.heartbeat(update.operation_id)
             self._sleep(self._poll)
-        return refused
 
-    def _restore(self, operation_id: str, progress: _Progress) -> str:
-        """Restore the stopped deployments; return a failure message, if any."""
-        if not progress.stopped:
-            return ""
-        specs = [DeploymentSpec.from_dict(record.spec) for record in progress.stopped]
-        try:
-            canaries = self.orchestrator.restore_after_maintenance(operation_id, specs)
-        except OperationError as error:
-            restored = ", ".join(spec.deployment_id for spec in specs)
-            return f"Restoring {restored} failed: {error.message}"
-        progress.restored = [spec.deployment_id for spec in specs]
-        progress.canary = canaries[0] if canaries else None
-        return ""
-
-    def _up_to_date(
-        self, operation_id: str, progress: _Progress, relay: RelaySession
-    ) -> OperationRecord:
-        self._advance(
-            operation_id,
-            OperationPhase.COMMITTING,
-            "cluster_up_to_date",
-            "Every node is up to date. The deployments were not touched.",
-        )
-        progress.relay = relay.stats.snapshot()
-        progress.installed = {
-            node_id: RunStatus(state="succeeded", packages=0, firmware=0)
-            for node_id in progress.before
-        }
-        return self.journal.finish(
-            operation_id,
-            state=OperationState.SUCCEEDED,
-            code="cluster_up_to_date",
-            message="Every node is up to date. The deployments were not touched.",
-            result={**self._result(progress), "up_to_date": True},
-        )
-
-    def _result(self, progress: _Progress) -> dict[str, Any]:
-        result: dict[str, Any] = {
-            "up_to_date": False,
-            "restored_deployments": progress.restored,
-            "nodes": [
-                {
-                    "node_id": node_id,
-                    "packages": status.packages if status else None,
-                    "firmware": status.firmware if status else None,
-                    "rebooted": node_id in progress.rebooted,
-                    "kernel_before": before.kernel,
-                    "kernel_after": progress.after.get(node_id, before).kernel,
-                    "driver_before": before.driver,
-                    "driver_after": progress.after.get(node_id, before).driver,
-                }
-                for node_id, before in progress.before.items()
-                for status in (progress.installed.get(node_id),)
-            ],
-            "relay": progress.relay,
-        }
-        if progress.canary is not None:
-            result["completion_canary"] = progress.canary
-        return result
-
-    def _progress(
-        self, operation_id: str, message: str, statuses: Mapping[str, RunStatus]
+    def _note_run_progress(
+        self, update: _Update, mode: str, statuses: Mapping[str, RunStatus]
     ) -> None:
         self.orchestrator.note(
-            operation_id,
+            update.operation_id,
             "update_progress",
-            message,
+            f"{_RUN_LABELS[mode]} updates.",
             {
                 "progress_by_node": {
                     node_id: {
@@ -606,25 +450,182 @@ class ClusterUpdateEngine:
             },
         )
 
-    def _advance(
-        self, operation_id: str, phase: OperationPhase, code: str, message: str
-    ) -> None:
-        self.journal.advance(operation_id, phase=phase, code=code, message=message)
+    def _reboot(self, update: _Update) -> list[str]:
+        """Reboot nodes that installed something; return those that refused."""
+        targets = [
+            node_id
+            for node_id in update.node_ids
+            if (status := update.installed[node_id]).state == "succeeded"
+            and (status.packages or status.firmware or status.reboot_required)
+        ]
+        if not targets:
+            return []
+        self.journal.advance(
+            update.operation_id,
+            phase=OperationPhase.REBOOTING,
+            code="rebooting_nodes",
+            message=f"Rebooting {', '.join(targets)}.",
+        )
+        boot_ids: dict[str, str] = {}
+        refused: list[str] = []
+        for node_id in targets:
+            try:
+                boot_ids[node_id] = self.node_ops.reboot(node_id)
+            except UpdateNodeError as error:
+                refused.append(node_id)
+                self.orchestrator.note(
+                    update.operation_id,
+                    "node_reboot_refused",
+                    f"{node_id} did not accept the reboot: {error.message}",
+                )
+                continue
+            update.rebooted.add(node_id)
+        self._await_reboots(update, boot_ids)
+        return refused
+
+    def _await_reboots(self, update: _Update, boot_ids: Mapping[str, str]) -> None:
+        """Wait until every node is back with a new boot id and can host a model."""
+        deadline = self._monotonic() + self._reboot_timeout
+        pending = set(boot_ids)
+        while pending:
+            for node_id in sorted(pending):
+                facts = self.node_ops.facts(node_id)
+                if facts.booted and facts.boot_id not in {"", boot_ids[node_id]}:
+                    pending.discard(node_id)
+                    update.after[node_id] = facts
+                    self.orchestrator.note(
+                        update.operation_id,
+                        "node_back_online",
+                        f"{node_id} is back on kernel {facts.kernel or 'unknown'}, "
+                        f"driver {facts.driver or 'unknown'}.",
+                    )
+            if not pending:
+                return
+            if self._monotonic() >= deadline:
+                raise OperationError(
+                    "node_reboot_timeout",
+                    f"{', '.join(sorted(pending))} did not come back after the "
+                    "reboot with a finished boot, Docker, the GPU and its "
+                    "cluster links.",
+                    "Inspect the node's console. Firmware updates can take long. "
+                    "Load the previous profile once every node is back.",
+                )
+            self.orchestrator.heartbeat(update.operation_id)
+            self._sleep(self._poll)
+
+    def _restore(self, update: _Update) -> str:
+        """Restore the stopped deployments; return a failure message, if any."""
+        if not update.stopped:
+            return ""
+        specs = [DeploymentSpec.from_dict(record.spec) for record in update.stopped]
+        try:
+            canaries = self.orchestrator.restore_after_maintenance(
+                update.operation_id, specs
+            )
+        except OperationError as error:
+            restored = ", ".join(spec.deployment_id for spec in specs)
+            return f"Restoring {restored} failed: {error.message}"
+        update.restored = [spec.deployment_id for spec in specs]
+        update.canary = canaries[0] if canaries else None
+        return ""
+
+    def _finish_up_to_date(self, update: _Update) -> OperationRecord:
+        message = "Every node is up to date. The deployments were not touched."
+        self.journal.advance(
+            update.operation_id,
+            phase=OperationPhase.COMMITTING,
+            code="cluster_up_to_date",
+            message=message,
+        )
+        update.installed = {
+            node_id: RunStatus(state="succeeded", packages=0, firmware=0)
+            for node_id in update.before
+        }
+        return self.journal.finish(
+            update.operation_id,
+            state=OperationState.SUCCEEDED,
+            code="cluster_up_to_date",
+            message=message,
+            result={**_result(update), "up_to_date": True},
+        )
 
 
-def _failure_note(label: str, node_id: str, status: RunStatus) -> str:
-    """A failed run's last log lines as the browser can show them.
+def _result(update: _Update) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "up_to_date": False,
+        "restored_deployments": update.restored,
+        "nodes": [_node_result(node_id, update) for node_id in update.before],
+        "relay": update.relay,
+    }
+    if update.canary is not None:
+        result["completion_canary"] = update.canary
+    return result
+
+
+def _node_result(node_id: str, update: _Update) -> dict[str, Any]:
+    before = update.before[node_id]
+    after = update.after.get(node_id, before)
+    status = update.installed.get(node_id)
+    return {
+        "node_id": node_id,
+        "packages": status.packages if status else None,
+        "firmware": status.firmware if status else None,
+        "rebooted": node_id in update.rebooted,
+        "kernel_before": before.kernel,
+        "kernel_after": after.kernel,
+        "driver_before": before.driver,
+        "driver_after": after.driver,
+    }
+
+
+def _require_updated(
+    update: _Update, refused: Sequence[str], restore_error: str
+) -> None:
+    """Raise the first problem the finished run left for the operator."""
+    failed = [
+        node_id
+        for node_id, status in update.installed.items()
+        if status.state != "succeeded"
+    ]
+    restored = restore_error or (
+        "The previous deployments were restored."
+        if update.stopped
+        else "No deployment was serving."
+    )
+    if failed:
+        raise OperationError(
+            "update_install_failed",
+            f"Installing updates failed on {', '.join(failed)}. Those nodes "
+            f"were not rebooted. {restored}",
+            "Read the helper log tail in the operation events and fix the "
+            "node's package state before the next update.",
+        )
+    if refused:
+        raise OperationError(
+            "node_reboot_refused",
+            f"{', '.join(refused)} did not accept the reboot. {restored}",
+            "Reboot those nodes by hand in a maintenance window.",
+        )
+    if restore_error:
+        raise OperationError(
+            "update_restore_failed",
+            restore_error,
+            "The nodes are updated. Load the previous profile again, or "
+            "inspect the runtime against the updated driver and kernel.",
+        )
+
+
+def _failure_note(mode: str, node_id: str, status: RunStatus) -> str:
+    """A failed run's last log lines, if the browser can show them.
 
     The journal keeps the raw tail in the event details.
     """
-    lines = readable_lines(status.log_tail)
-    note = (
-        f"{label} failed on {node_id} at {status.failed_step or status.state}. "
-        + " | ".join(lines)
+    summary = (
+        f"{_RUN_LABELS[mode]} failed on {node_id} at "
+        f"{status.failed_step or status.state}. "
     )
+    lines = readable_lines(status.log_tail)
+    note = summary + " | ".join(lines)
     if not lines or safe_text(note) != note:
-        return (
-            f"{label} failed on {node_id} at {status.failed_step or status.state}. "
-            "See the helper log on the node."
-        )
+        return summary + "See the helper log on the node."
     return note
