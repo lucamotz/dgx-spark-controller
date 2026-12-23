@@ -346,6 +346,7 @@ function sameValue(field, other) {
 }
 
 // Replaces everything in `root` around `field` by what the new markup has around `control`.
+// Both must be at the same depth, so a page must not nest a text field differently from draw to draw.
 function replaceAround(root, field, control) {
   let [kept, drawn] = [field, control];
   while (kept !== root) {
