@@ -332,6 +332,22 @@ class CrashDetectionTests(WatchdogTestCase):
 
         self.assert_left_to_the_operator(report, "deployment_crashed")
 
+    def test_a_report_quotes_the_exit_code_of_its_own_container(self) -> None:
+        self.build()
+        observe = self.transport.observe
+        evidence = {
+            "another": {"status": "exited", "exit_code": 1},
+            DEPLOYMENT: {"status": "exited", "exit_code": 137},
+        }
+        self.transport.observe = lambda node_id: replace(
+            observe(node_id), facts={"evidence": evidence}
+        )
+
+        head = self.crash().result["ranks"][0]
+
+        self.assertEqual("container exited with exit code 137", head["problem"])
+        self.assertEqual(137, head["exit_code"])
+
     def test_crash_report_keeps_every_rank_with_redacted_log_lines(self) -> None:
         self.build()
         self.transport.node(WORKER)._logs.append(
@@ -785,12 +801,17 @@ class CrashDetectionTests(WatchdogTestCase):
             reachable=True,
             free_memory_bytes=0,
             unit_state=UnitState.STOPPED,
-            facts={"container_status": "exited", "container_exit_code": 137},
+            facts={"evidence": {DEPLOYMENT: {"status": "exited", "exit_code": 137}}},
         )
+        other = replace(spec, deployment_id="another")
 
         self.assertEqual(
             "container exited with exit code 137",
             rank_problem(observation, spec.assignments[0], spec),
+        )
+        self.assertEqual(
+            "process or container gone",
+            rank_problem(observation, other.assignments[0], other),
         )
 
 

@@ -465,9 +465,9 @@ sequenceDiagram
    check a load commits on: the managed process or container on every rank,
    and `/health == 200` with the exact `/v1/models` alias on the serving
    rank. Three failed probes in a row, at least 60 seconds from the first to
-   the last, confirm a crash. A probe with an unreachable node resets the
-   count: a network loss is no evidence of a crash, and recovery needs every
-   node.
+   the last, confirm a crash. A probe with a node that is unreachable, or
+   whose answers the controller cannot read, resets the count: neither is
+   evidence of a crash, and recovery needs every node.
 
    Before that check, each probe reads every rank's kernel log of the
    current boot since the operation that left the deployment serving began.

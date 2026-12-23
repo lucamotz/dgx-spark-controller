@@ -23,7 +23,6 @@ from controller.transport.base import (
     CanaryRequest,
     NodeObservation,
     NodeTransport,
-    UnitState,
     canary_request_for,
 )
 
@@ -202,11 +201,17 @@ class PlacementVerifier:
         node_id = assignment.node_id
 
         def ready(observation: NodeObservation) -> bool:
-            if (
-                observation.reachable
-                and observation.unit_state is UnitState.STOPPED
-                and observation.facts.get("exited_deployment_id") == spec.deployment_id
-            ):
+            if observation.ready_for_assignment(assignment, spec):
+                return True
+            evidence = observation.evidence_of(spec.deployment_id)
+            if evidence.get("launcher_failed"):
+                raise VerificationFailed(
+                    "cluster_launcher_failed",
+                    f"The reviewed cluster launcher failed on node {node_id}.",
+                    "Inspect the bounded rank logs. Targeted rollback has been "
+                    "attempted.",
+                )
+            if evidence.get("exited"):
                 raise VerificationFailed(
                     "cluster_container_exited",
                     f"The reviewed cluster container exited on node {node_id} after "
@@ -214,7 +219,7 @@ class PlacementVerifier:
                     "Inspect the bounded rank logs. Targeted rollback has been "
                     "attempted.",
                 )
-            return observation.ready_for_assignment(assignment, spec)
+            return False
 
         self._wait_until(
             operation_id,
@@ -241,21 +246,12 @@ class PlacementVerifier:
         poll_seconds: float,
         timeout_error: VerificationFailed,
     ) -> None:
-        """Observe a node until ``is_proven``, its launcher fails or time is up."""
+        """Observe a node until ``is_proven`` returns true, raises or time is up."""
         deadline = self._monotonic() + timeout_seconds
         while True:
             observation = self._transport.observe(node_id)
             if is_proven(observation):
                 return
-            if observation.unit_state is UnitState.FAILED and observation.facts.get(
-                "launcher_failed"
-            ):
-                raise VerificationFailed(
-                    "cluster_launcher_failed",
-                    f"The reviewed cluster launcher failed on node {node_id}.",
-                    "Inspect the bounded rank logs. Targeted rollback has been "
-                    "attempted.",
-                )
             if self._monotonic() >= deadline:
                 raise timeout_error
             self._leases.renew(operation_id)

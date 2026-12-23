@@ -9,7 +9,7 @@ import itertools
 import sqlite3
 import unittest
 from dataclasses import replace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from lifecycle_fakes import (
     CANARY,
@@ -32,6 +32,7 @@ from controller.operations import (
 from controller.resources import operation_resource
 from controller.transport.base import CommandResult, NodeObservation, UnitState
 from controller.transport.fake import FakeNodeTransport
+from controller.verification import PlacementVerifier, VerificationFailed
 
 
 class LoadAndUnloadTests(LifecycleTestCase):
@@ -70,11 +71,85 @@ class LoadAndUnloadTests(LifecycleTestCase):
         self.assertIn(("stop", "node-a", "exited"), self.transport.calls)
         self.assertEqual(32, self.transport.observe("node-a").free_memory_bytes)
 
+    def test_readiness_reads_the_evidence_of_its_own_deployment(self) -> None:
+        class LeftoverShown(FakeNodeTransport):
+            """After the start, the node shows what another launch left."""
+
+            evidence: dict[str, dict[str, bool]]
+
+            def observe(self, node_id):
+                observed = super().observe(node_id)
+                if observed.deployment_id != "new":
+                    return observed
+                return replace(
+                    observed,
+                    unit_state=UnitState.FAILED,
+                    deployment_id="another",
+                    facts={"evidence": self.evidence},
+                )
+
+        for owner, key, code in (
+            ("new", "launcher_failed", "cluster_launcher_failed"),
+            ("new", "exited", "cluster_container_exited"),
+            ("another", "launcher_failed", "readiness_timeout"),
+            ("another", "exited", "readiness_timeout"),
+        ):
+            with self.subTest(owner=owner, key=key):
+                self.use_transport(LeftoverShown(fake_nodes("node-a")))
+                self.transport.evidence = {owner: {key: True}}
+
+                self.assertEqual(code, self.load(spec("new")).error_code)
+
+    def test_an_old_failed_launch_does_not_end_the_wait_for_a_free_node(self) -> None:
+        # A stop whose answer was lost can still clear what the launch left.
+        leftover = NodeObservation(
+            "node-a",
+            reachable=True,
+            free_memory_bytes=32,
+            unit_state=UnitState.FAILED,
+            deployment_id="old",
+            managed=True,
+            facts={"evidence": {"old": {"launcher_failed": True}}},
+        )
+        free = NodeObservation(
+            "node-a",
+            reachable=True,
+            free_memory_bytes=32,
+            unit_state=UnitState.STOPPED,
+        )
+        for wait in ("wait_idle", "wait_released"):
+            for observations, seconds in (([leftover, leftover, free], 600), (None, 0)):
+                verifier = PlacementVerifier(
+                    self.journal,
+                    self.transport,
+                    Mock(),
+                    poll_interval_seconds=0,
+                    sleeper=Mock(),
+                    monotonic=lambda: 0,
+                )
+                old = spec("old", stop_timeout=seconds)
+                with (
+                    self.subTest(wait, cleared=bool(observations)),
+                    patch.object(
+                        self.transport,
+                        "observe",
+                        side_effect=observations,
+                        return_value=leftover,
+                    ),
+                ):
+                    if observations:
+                        getattr(verifier, wait)("operation", old)
+                        continue
+                    with self.assertRaises(VerificationFailed) as raised:
+                        getattr(verifier, wait)("operation", old)
+                    self.assertEqual("memory_release_unverified", raised.exception.code)
+
     def test_stopped_verification_ignores_stale_exit_evidence(self) -> None:
         class StaleExitTransport(FakeNodeTransport):
             def observe(self, node_id):
                 return replace(
-                    super().observe(node_id), facts={"exited_deployment_id": "fresh"}
+                    super().observe(node_id),
+                    facts={"evidence": {"fresh": {"exited": True}}},
                 )
 
         self.use_transport(StaleExitTransport(fake_nodes("node-a")))

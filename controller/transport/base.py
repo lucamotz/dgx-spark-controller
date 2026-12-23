@@ -106,6 +106,15 @@ class NodeObservation:
             and self.free_memory_bytes >= minimum_free_memory_bytes
         )
 
+    def evidence_of(self, deployment_id: str) -> Mapping[str, Any]:
+        """What a deployment left on the node, whatever workload the node shows.
+
+        ``status`` and ``exit_code`` describe its container. ``exited`` is a proven
+        exit after a completed launch, ``launcher_failed`` a launch that failed.
+        """
+        evidence: Mapping[str, Any] = self.facts.get("evidence", {})
+        return evidence.get(deployment_id, {})
+
 
 @dataclass(frozen=True)
 class PreflightCheck:

@@ -14,6 +14,8 @@ from __future__ import annotations
 import json
 import shlex
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from typing import Any
 
 from controller.transport.base import NodeObservation, UnitState
 from controller.transport.cluster_scripts import LEGACY_MARKER_ROOT, MARKER_ROOT
@@ -221,24 +223,53 @@ def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation
 def combine_observations(
     unit: NodeObservation, clusters: Sequence[NodeObservation]
 ) -> NodeObservation:
-    """Prefer a recognized cluster container, refusing two live runtimes."""
-    if not clusters:
-        return unit
-    cluster = clusters[0]
-    if not cluster.reachable:
-        return cluster
-    if unit.is_process_running:
-        return NodeObservation(
+    """Return the observation that decides what may happen on the node.
+
+    A failed probe comes first, because it could hide anything. Then comes the
+    live runtime; two of them are refused. Then comes any other trace of a
+    workload, one of nobody first. A stopped container never hides any of them.
+    The ``evidence`` fact keeps what every deployment left on the node.
+    """
+    for cluster in clusters:
+        if not cluster.reachable:
+            return cluster
+    observations = (*clusters, unit)
+    live = _live_runtimes(observations)
+    traces = [item for item in observations if item.shows_workload]
+    traces.sort(key=lambda item: item.managed)
+    shown = (live or traces or observations)[0]
+    if len(live) > 1:
+        shown = NodeObservation(
             node_id=unit.node_id,
             reachable=True,
-            free_memory_bytes=min(unit.free_memory_bytes, cluster.free_memory_bytes),
+            free_memory_bytes=min(item.free_memory_bytes for item in live),
             unit_state=UnitState.RUNNING,
-            endpoint_healthy=unit.endpoint_healthy or cluster.endpoint_healthy,
+            endpoint_healthy=any(item.endpoint_healthy for item in live),
             managed=False,
             message="multiple model runtimes are active, so ownership is ambiguous",
-            facts={"systemd": unit.facts, "cluster": cluster.facts},
+            facts={"runtimes": [item.facts for item in live]},
         )
-    return cluster
+    evidence: dict[str, Any] = {}
+    for cluster in clusters:
+        evidence |= cluster.facts["evidence"]
+    return replace(shown, facts={**shown.facts, "evidence": evidence})
+
+
+def _live_runtimes(observations: Sequence[NodeObservation]) -> list[NodeObservation]:
+    """The observations of running processes, one for each container.
+
+    Profiles can share a container name, and then each of them describes the
+    same container. The one that owns it speaks for it.
+    """
+    runtimes: dict[Any, NodeObservation] = {}
+    for item in observations:
+        # A failed launcher is no process, but its container can still run.
+        if item.is_process_running or item.facts.get("container_running"):
+            key = item.facts.get("container", id(item))
+            known = runtimes.get(key)
+            if known is None or (item.managed and not known.managed):
+                runtimes[key] = item
+    return list(runtimes.values())
 
 
 def cluster_observe_script(
@@ -383,9 +414,15 @@ def parse_cluster_observation(
         message=message,
         facts={
             "container": recipe.container_name,
-            "container_status": fields.get("CONTAINER_STATUS"),
-            "container_exit_code": parse_int(fields.get("CONTAINER_EXIT_CODE")),
-            "exited_deployment_id": recipe.deployment_id if exited else None,
+            "evidence": {
+                recipe.deployment_id: {
+                    "status": fields.get("CONTAINER_STATUS"),
+                    "exit_code": parse_int(fields.get("CONTAINER_EXIT_CODE")),
+                    "exited": exited,
+                    "launcher_failed": launcher is UnitState.FAILED,
+                }
+            },
+            "container_running": running,
             "image": fields.get("IMAGE"),
             "image_id": fields.get("IMAGE_ID"),
             "expected_image_id": expected_image_id,
@@ -399,7 +436,6 @@ def parse_cluster_observation(
             "process_command": command,
             "identity_matches": identity_matches,
             "ownership_matches": owned,
-            "launcher_failed": launcher is UnitState.FAILED,
             "launcher_unit": recipe.launcher_unit_name if reads_launcher else None,
             "swap_used_bytes": parse_int(fields.get("SWAP_USED")),
         },
@@ -437,7 +473,10 @@ def _launcher_only_observation(
         message="cluster launcher failed before containers became ready"
         if failed
         else "cluster launcher is starting",
-        facts={"launcher_failed": failed, "launcher_unit": recipe.launcher_unit_name},
+        facts={
+            "evidence": {recipe.deployment_id: {"launcher_failed": failed}},
+            "launcher_unit": recipe.launcher_unit_name,
+        },
     )
 
 
