@@ -13,11 +13,11 @@ from pathlib import Path
 from unittest.mock import patch
 
 from catalog_fakes import QWEN_LINK, fixture_catalog
+from discovery_fakes import assert_discovery_error
 from harness import wait_until
 
 from controller.config import load_nodes
 from controller.discovery.hostkeys import KnownHostEntry
-from controller.discovery.network import DiscoveryError
 from controller.discovery.setup import (
     FakeDiscoveryBackend,
     RealDiscoveryBackend,
@@ -82,8 +82,8 @@ class SetupFlowMixin:
 @patch("controller.discovery.sshkeys.find_key_candidates", fake_keys)
 class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
     def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory()
-        self.paths = temporary_paths(self.directory.name)
+        self.directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.paths = temporary_paths(self.directory)
         self.saved: list[bool] = []
         self.setup = SetupService(
             paths=self.paths,
@@ -91,13 +91,10 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
             on_nodes_saved=lambda: self.saved.append(True),
         )
 
-    def tearDown(self) -> None:
-        self.directory.cleanup()
-
     def test_scan_rejects_public_and_oversized_targets(self) -> None:
-        with self.assertRaises(DiscoveryError):
+        with assert_discovery_error(self, "scan_target_not_private"):
             self.setup.start_scan({"targets": ["8.8.8.0/24"]})
-        with self.assertRaises(DiscoveryError):
+        with assert_discovery_error(self, "scan_target_too_large"):
             self.setup.start_scan({"targets": ["10.0.0.0/8"]})
 
     def test_scan_finds_the_fake_sparks(self) -> None:
@@ -116,21 +113,21 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
         )
 
     def test_overview_defaults_the_ssh_user_to_the_local_login(self) -> None:
-        for login, expected in (("operator", "operator"), ("Bad User", "")):
+        for login, expected in (
+            (["operator"], "operator"),
+            (["Bad User"], ""),
+            (OSError("none"), ""),
+        ):
             with (
                 self.subTest(login=login),
-                patch("controller.discovery.setup.getpass.getuser", return_value=login),
+                patch("controller.discovery.setup.getpass.getuser", side_effect=login),
             ):
                 self.assertEqual(expected, self.setup.overview()["default_ssh_user"])
-        with patch(
-            "controller.discovery.setup.getpass.getuser", side_effect=OSError("none")
-        ):
-            self.assertEqual("", self.setup.overview()["default_ssh_user"])
 
     def test_host_keys_are_compared_with_the_operators_known_hosts(self) -> None:
-        presented = self.setup.host_keys({"host": FAKE_HOSTS[0], "port": 22})
-        fingerprint = presented["keys"][0]["fingerprint_sha256"]
-        self.assertEqual("absent", presented["keys"][0]["user_known_hosts"])
+        [presented] = self.setup.host_keys({"host": FAKE_HOSTS[0], "port": 22})["keys"]
+        self.assertEqual("absent", presented["user_known_hosts"])
+        fingerprint = presented["fingerprint_sha256"]
         setup = SetupService(
             paths=self.paths,
             backend=FakeDiscoveryBackend(
@@ -141,41 +138,32 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
                 }
             ),
         )
-        statuses = {
-            host: setup.host_keys({"host": host, "port": 22})["keys"][0][
-                "user_known_hosts"
-            ]
-            for host in (*FAKE_HOSTS, "192.168.50.12")
-        }
-        self.assertEqual(
-            {
-                FAKE_HOSTS[0]: "match",
-                FAKE_HOSTS[1]: "mismatch",
-                "192.168.50.12": "unknown",
-            },
-            statuses,
-        )
+        for host, status in (
+            (FAKE_HOSTS[0], "match"),
+            (FAKE_HOSTS[1], "mismatch"),
+            ("192.168.50.12", "unknown"),
+        ):
+            with self.subTest(host=host):
+                [key] = setup.host_keys({"host": host, "port": 22})["keys"]
+                self.assertEqual(status, key["user_known_hosts"])
 
     def test_real_backend_reads_only_the_given_known_hosts_file(self) -> None:
-        missing = Path(self.directory.name) / "absent" / "known_hosts"
+        missing = Path(self.directory) / "absent" / "known_hosts"
         backend = RealDiscoveryBackend(user_known_hosts_path=missing)
         self.assertEqual([], backend.user_known_hosts(FAKE_HOSTS[0], 22))
         relative = RealDiscoveryBackend(user_known_hosts_path=Path("known_hosts"))
         self.assertIsNone(relative.user_known_hosts(FAKE_HOSTS[0], 22))
 
     def test_trust_requires_the_currently_presented_fingerprint(self) -> None:
-        with self.assertRaises(DiscoveryError) as raised:
+        with assert_discovery_error(self, "host_key_mismatch"):
             self.setup.trust_host_key(
                 {"host": FAKE_HOSTS[0], "port": 22, "fingerprints": ["SHA256:forged"]}
             )
-        self.assertEqual("host_key_mismatch", raised.exception.code)
+        self.assertFalse(self.paths.known_hosts_file.exists())
 
     def test_only_identified_nodes_can_be_saved(self) -> None:
-        with self.assertRaises(DiscoveryError) as raised:
-            self.setup.save_nodes(
-                {"nodes": [{"host": FAKE_HOSTS[0], "key_id": KEY_ID}]}
-            )
-        self.assertEqual("node_not_identified", raised.exception.code)
+        with assert_discovery_error(self, "node_not_identified"):
+            self.setup.save_nodes(SAVE_FAKE_HOSTS)
         self.assertFalse(self.paths.nodes_file.exists())
 
     def test_saved_nodes_come_from_the_identity_probe(self) -> None:
@@ -189,36 +177,31 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
 
     def test_cluster_addresses_must_be_reported_by_the_node(self) -> None:
         self.connect(self.setup, FAKE_HOSTS[0])
-        with self.assertRaises(DiscoveryError) as raised:
-            self.setup.save_nodes(
-                {
-                    "nodes": [
-                        {
-                            "host": FAKE_HOSTS[0],
-                            "key_id": KEY_ID,
-                            "cluster_addresses": ["203.0.113.9"],
-                        }
-                    ]
-                }
-            )
-        self.assertEqual("invalid_cluster_address", raised.exception.code)
+        node = {
+            "host": FAKE_HOSTS[0],
+            "key_id": KEY_ID,
+            "cluster_addresses": ["203.0.113.9"],
+        }
+        with assert_discovery_error(self, "invalid_cluster_address"):
+            self.setup.save_nodes({"nodes": [node]})
 
 
 @patch("controller.discovery.sshkeys.find_key_candidates", fake_keys)
 class HostFlowTests(SetupFlowMixin, unittest.TestCase):
     def setUp(self) -> None:
-        self.directory = tempfile.TemporaryDirectory()
-        self.paths = temporary_paths(self.directory.name)
-        self.host = ServiceHost(
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.paths = temporary_paths(directory)
+        self.host = self.start_host()
+
+    def start_host(self) -> ServiceHost:
+        host = ServiceHost(
             paths=self.paths,
             mode="fake",
             catalog=fixture_catalog(),
             recipe_poll_interval_seconds=0,
         )
-
-    def tearDown(self) -> None:
-        self.host.close()
-        self.directory.cleanup()
+        self.addCleanup(host.close)
+        return host
 
     def _wait(self, predicate, timeout: float = 5.0):
         return wait_until(self, predicate, timeout=timeout)
@@ -239,26 +222,18 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
             lambda: self.host.recipes.get_draft(draft["draft_id"]).get("profile_id")
         )
         app = self._wait(lambda: (a := self.host.app) and a.profiles and a)
-        self.assertEqual(
-            [profile_id], [profile["id"] for profile in app.list_profiles()]
-        )
-        self.assertEqual("generated", app.list_profiles()[0]["origin"])
-        # Recipes sharing weights differ in the memory they reserve.
-        profile = app.list_profiles()[0]
-        draft_record = self.host.recipes.get_draft(draft["draft_id"])
-        self.assertEqual(
-            draft_record["model"]["weight_bytes"], profile["weights_bytes"]
-        )
+        [profile] = app.list_profiles()
+        self.assertEqual(profile_id, profile["id"])
+        self.assertEqual("generated", profile["origin"])
+        # Recipes sharing weights differ in memory and context, reported per profile.
+        draft = self.host.recipes.get_draft(draft["draft_id"])
+        self.assertEqual(draft["model"]["weight_bytes"], profile["weights_bytes"])
+        self.assertEqual(draft["settings"]["max_model_len"], profile["context_length"])
         self.assertEqual(0.85, profile["gpu_memory_utilization"])
         self.assertEqual(
             math.floor(0.85 * 128 * 1024) * 1024**2, profile["reserved_memory_bytes"]
         )
         self.assertEqual("Qwen/Qwen3-8B", profile["provenance"]["hf_repo"])
-        # Recipes sharing weights differ in context, so it is reported per profile.
-        draft_settings = self.host.recipes.get_draft(draft["draft_id"])["settings"]
-        self.assertEqual(
-            draft_settings["max_model_len"], app.list_profiles()[0]["context_length"]
-        )
 
         operation = app.submit_load(
             {"profile_id": profile_id, "node_ids": ["spark-1a2b", "spark-3c4d"]},
@@ -309,12 +284,7 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
         )
         self.host.close()
 
-        self.host = ServiceHost(
-            paths=self.paths,
-            mode="fake",
-            catalog=fixture_catalog(),
-            recipe_poll_interval_seconds=0,
-        )
+        self.host = self.start_host()
         record = self._wait(
             lambda: (item := self.host.journal.get_operation(operation.id))
             and item.state.terminal

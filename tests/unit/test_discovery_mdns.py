@@ -38,7 +38,6 @@ def wire_name(name: str) -> bytes:
 
 
 def labels_name(*labels: bytes) -> bytes:
-    """Encode raw labels, allowing dots inside a label."""
     return b"".join(bytes([len(label)]) + label for label in labels) + b"\x00"
 
 
@@ -49,8 +48,11 @@ def record(
     return owner + struct.pack("!HHIH", rtype, rclass, ttl, len(rdata)) + rdata
 
 
+def ptr(service: str, instance: str, **fields: int) -> bytes:
+    return record(wire_name(service), TYPE_PTR, wire_name(instance), **fields)
+
+
 def srv(port: int, target: str) -> bytes:
-    """Encode SRV rdata."""
     return struct.pack("!3H", 0, 0, port) + wire_name(target)
 
 
@@ -70,7 +72,7 @@ def full_response(query_id: int) -> bytes:
     """A complete legacy-unicast answer for the workstation service."""
     return message(
         query_id,
-        answers=(record(wire_name(WORKSTATION), TYPE_PTR, wire_name(INSTANCE)),),
+        answers=(ptr(WORKSTATION, INSTANCE),),
         additionals=(
             record(
                 wire_name(INSTANCE),
@@ -92,7 +94,6 @@ Responder = Callable[[int], bytes | BaseException]
 
 
 def answer_with(*answers: bytes) -> Responder:
-    """Return a responder that answers with the given records."""
     return lambda query_id: message(query_id, answers)
 
 
@@ -100,7 +101,6 @@ class FakeSocket:
     """A scripted UDP socket; each ``recvfrom`` pops the next responder."""
 
     def __init__(self, responders: list[Responder], *, fail_send: bool = False) -> None:
-        """Script responses; ``fail_send`` makes ``sendto`` raise."""
         self.responders = list(responders)
         self.fail_send = fail_send
         self.sent: list[tuple[bytes, tuple[str, int]]] = []
@@ -109,22 +109,18 @@ class FakeSocket:
         self.closed = False
 
     def setsockopt(self, *args: object) -> None:
-        """Record socket options."""
         self.options.append(args)
 
     def settimeout(self, value: float) -> None:
-        """Record receive timeouts."""
         self.timeouts.append(value)
 
     def sendto(self, data: bytes, address: tuple[str, int]) -> int:
-        """Record a sent datagram."""
         if self.fail_send:
             raise OSError("multicast blocked")
         self.sent.append((data, address))
         return len(data)
 
     def recvfrom(self, size: int) -> tuple[bytes, tuple[str, int]]:
-        """Return the next scripted packet or time out."""
         if not self.responders:
             raise TimeoutError("timed out")
         query_id = struct.unpack("!H", self.sent[0][0][:2])[0]
@@ -134,7 +130,6 @@ class FakeSocket:
         return result[:size], ("192.168.1.20", 5353)
 
     def close(self) -> None:
-        """Mark the socket closed."""
         self.closed = True
 
 
@@ -157,8 +152,6 @@ def questions_of(packet: bytes) -> list[tuple[str, int, int]]:
 
 
 class EncodeQueryTests(unittest.TestCase):
-    """Query encoding."""
-
     def test_header_and_questions(self) -> None:
         """One PTR question per name with the QU bit and the given id."""
         packet = encode_query([SSH, "_sftp-ssh._tcp.local"], query_id=0x1234)
@@ -170,7 +163,6 @@ class EncodeQueryTests(unittest.TestCase):
         self.assertEqual(packet[12:17], b"\x04_ssh")
 
     def test_invalid_inputs(self) -> None:
-        """Bad names, ids, and counts are rejected."""
         bad_calls = (
             lambda: encode_query([]),
             lambda: encode_query([""]),
@@ -187,8 +179,6 @@ class EncodeQueryTests(unittest.TestCase):
 
 
 class ParseMessageTests(unittest.TestCase):
-    """Response parsing, including hostile input."""
-
     def test_decodes_all_record_types(self) -> None:
         """PTR, SRV, A, AAAA, and unknown types decode; cache-flush is stripped."""
         query_id, flags, records = parse_packet(full_response(7))
@@ -216,7 +206,6 @@ class ParseMessageTests(unittest.TestCase):
         )
 
     def test_skips_question_section_and_follows_compression(self) -> None:
-        """Questions are skipped and backward pointers resolve."""
         header = struct.pack("!6H", 3, 0x8400, 1, 1, 0, 0)
         question = wire_name(SSH) + struct.pack("!HH", TYPE_PTR, 1)
         rdata = b"\x05spark\xc0\x0c"  # "spark" + pointer to the question name
@@ -227,13 +216,11 @@ class ParseMessageTests(unittest.TestCase):
         )
 
     def test_labels_containing_dots_are_escaped(self) -> None:
-        """A literal dot or backslash in a label is escaped in presentation form."""
         owner = labels_name(b"My.Spark\\1", b"_ssh", b"_tcp", b"local")
         _, _, records = parse_packet(message(1, (record(owner, 99, b""),)))
         self.assertEqual(records[0].name, "My\\.Spark\\\\1._ssh._tcp.local.")
 
-    def test_malformed_messages_return_empty(self) -> None:
-        """Truncation, bad lengths, loops, and oversize names never raise."""
+    def test_malformed_messages_are_dropped(self) -> None:
         good = full_response(9)
         header = struct.pack("!6H", 1, 0x8400, 0, 1, 0, 0)
         loop = header + b"\xc0\x0c" + struct.pack("!HHIH", 1, 1, 1, 4) + b"\x00" * 4
@@ -269,7 +256,6 @@ class ParseMessageTests(unittest.TestCase):
                 self.assertIsNone(parse_packet(data))
 
     def test_every_truncation_is_safe(self) -> None:
-        """Parsing any prefix of a valid message never raises."""
         data = full_response(5)
         for size in range(len(data)):
             parse_packet(data[:size])
@@ -277,14 +263,10 @@ class ParseMessageTests(unittest.TestCase):
 
 
 class BrowseTests(unittest.TestCase):
-    """The best-effort browser with an injected socket."""
-
     def run_browse(self, sock: FakeSocket, **kwargs: object) -> list[MdnsService]:
-        """Browse with the fake socket."""
         return browse(socket_factory=lambda: sock, **kwargs)  # type: ignore[arg-type]
 
     def test_joins_ptr_srv_and_addresses(self) -> None:
-        """A complete response yields one joined service; no follow-up is sent."""
         sock = FakeSocket([full_response])
         services = self.run_browse(sock)
         self.assertEqual(
@@ -312,40 +294,27 @@ class BrowseTests(unittest.TestCase):
         self.assertTrue(sock.closed)
 
     def test_ignores_foreign_queries_malformed_and_goodbye_packets(self) -> None:
-        """Wrong ids, queries, garbage, wrong class, and TTL 0 are discarded."""
-        ptr = record(wire_name(SSH), TYPE_PTR, wire_name("other." + SSH))
+        other = ptr(SSH, "other." + SSH)
         sock = FakeSocket(
             [
-                lambda qid: message(qid ^ 0xFFFF, (ptr,)),
-                lambda qid: message(qid, (ptr,), flags=0),
+                lambda qid: message(qid ^ 0xFFFF, (other,)),
+                lambda qid: message(qid, (other,), flags=0),
                 lambda qid: b"\xff" * 7,
-                lambda qid: message(
-                    qid,
-                    (record(wire_name(SSH), TYPE_PTR, wire_name("bye." + SSH), ttl=0),),
-                ),
-                lambda qid: message(
-                    qid,
-                    (
-                        record(
-                            wire_name(SSH), TYPE_PTR, wire_name("ch." + SSH), rclass=3
-                        ),
-                    ),
-                ),
+                answer_with(ptr(SSH, "bye." + SSH, ttl=0)),
+                answer_with(ptr(SSH, "ch." + SSH, rclass=3)),
             ]
         )
         self.assertEqual(self.run_browse(sock, service_types=[SSH]), [])
         self.assertEqual(len(sock.sent), 1)
 
     def test_follow_up_queries_fill_missing_records(self) -> None:
-        """Missing SRV and then A records trigger bounded follow-ups."""
-        ptr = record(wire_name(WORKSTATION), TYPE_PTR, wire_name(INSTANCE))
         srv_record = record(wire_name(INSTANCE), TYPE_SRV, srv(22, "spark-1a2b.local."))
         a_record = record(wire_name("spark-1a2b.local."), TYPE_A, bytes([10, 0, 0, 5]))
         sock = FakeSocket(
             [
-                lambda qid: message(qid, (ptr,)),
-                lambda qid: message(qid, (srv_record,)),
-                lambda qid: message(qid, (a_record,)),
+                answer_with(ptr(WORKSTATION, INSTANCE)),
+                answer_with(srv_record),
+                answer_with(a_record),
             ]
         )
         services = self.run_browse(sock, service_types=[WORKSTATION])
@@ -363,12 +332,9 @@ class BrowseTests(unittest.TestCase):
 
     def test_follow_ups_are_bounded(self) -> None:
         """Responders that never complete cannot trigger unbounded queries."""
-        responders: list[Responder] = []
-        for index in range(10):
-            instance = wire_name(f"n{index}." + SSH)
-            ptr = record(wire_name(SSH), TYPE_PTR, instance)
-            responders.append(answer_with(ptr))
-        sock = FakeSocket(responders)
+        sock = FakeSocket(
+            [answer_with(ptr(SSH, f"n{index}.{SSH}")) for index in range(10)]
+        )
         services = self.run_browse(sock, service_types=[SSH])
         self.assertEqual(len(services), 10)
         self.assertTrue(all(s.host is None and s.port is None for s in services))
@@ -388,7 +354,6 @@ class BrowseTests(unittest.TestCase):
         self.assertEqual(len(self.run_browse(partial)), 1)
 
     def test_setsockopt_failure_is_tolerated(self) -> None:
-        """A platform rejecting the TTL option still browses."""
         sock = FakeSocket([full_response])
 
         def refuse(*args: object) -> None:
@@ -398,7 +363,6 @@ class BrowseTests(unittest.TestCase):
         self.assertEqual(len(self.run_browse(sock)), 1)
 
     def test_invalid_arguments_raise(self) -> None:
-        """Bad service types and timeouts are programming errors."""
         sock = FakeSocket([])
         for kwargs in (
             {"service_types": ["ssh.local."]},
@@ -416,7 +380,6 @@ class BrowseTests(unittest.TestCase):
         self.assertEqual(self.run_browse(sock, service_types=[]), [])
 
     def test_service_type_normalization(self) -> None:
-        """Types without the trailing dot or in upper case are accepted."""
         sock = FakeSocket([])
         self.run_browse(sock, service_types=["_SSH._tcp.local", SSH])
         self.assertEqual([q[0] for q in questions_of(sock.sent[0][0])], [SSH])

@@ -19,9 +19,10 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from discovery_fakes import ED25519, assert_discovery_error
+
 from controller.discovery import sshkeys
 from controller.discovery.identify import NodeIdentity
-from controller.discovery.network import DiscoveryError
 from controller.discovery.setup import FakeDiscoveryBackend, SetupService
 from controller.discovery.sshkeys import (
     KeyCandidate,
@@ -34,14 +35,12 @@ from controller.discovery.sshkeys import (
 )
 from controller.paths import AppPaths
 
-ED25519 = "AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
 PUBLIC_LINE = f"ssh-ed25519 {ED25519} operator@laptop"
 PLACEHOLDER = "placeholder, not a private key\n"
 SYNC_SUFFIX = Path("NVIDIA", "Sync", "config", "nvsync.key")
 
 
 def write(path: Path, text: str, mode: int = 0o600) -> Path:
-    """Write a file with an explicit mode, creating parents."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text)
     os.chmod(path, mode)
@@ -49,40 +48,22 @@ def write(path: Path, text: str, mode: int = 0o600) -> Path:
 
 
 class TempHomeTestCase(unittest.TestCase):
-    """Provide an isolated home directory and a second, outside directory."""
-
     def setUp(self) -> None:
-        """Create the temporary directories."""
-        self.temporary = tempfile.TemporaryDirectory()
-        self.outside_dir = tempfile.TemporaryDirectory()
-        self.home = Path(self.temporary.name) / "home"
-        self.home.mkdir()
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.outside = root / "outside"
+        self.home = root / "home"
         self.ssh = self.home / ".ssh"
-        self.ssh.mkdir(mode=0o700)
-        self.outside = Path(self.outside_dir.name)
-
-    def tearDown(self) -> None:
-        """Remove the temporary directories."""
-        for root in (self.home, self.outside):
-            for path in root.rglob("*"):
-                if not path.is_symlink():
-                    os.chmod(path, 0o700 if path.is_dir() else 0o600)
-        self.temporary.cleanup()
-        self.outside_dir.cleanup()
+        self.ssh.mkdir(mode=0o700, parents=True)
 
 
 class NvidiaSyncPathTests(TempHomeTestCase):
-    """Platform-specific NVIDIA Sync key locations."""
-
     def test_macos(self) -> None:
-        """MacOS uses Application Support."""
         self.assertEqual(
             nvidia_sync_key_paths(home=self.home, platform="darwin", env={}),
             [self.home / "Library" / "Application Support" / SYNC_SUFFIX],
         )
 
     def test_linux_candidates(self) -> None:
-        """Linux lists XDG config, ~/.config, XDG data, ~/.local/share."""
         xdg_config = self.outside / "cfg"
         xdg_data = self.outside / "data"
         self.assertEqual(
@@ -103,7 +84,6 @@ class NvidiaSyncPathTests(TempHomeTestCase):
         )
 
     def test_linux_ignores_relative_or_duplicate_xdg(self) -> None:
-        """Relative XDG values are ignored and duplicates collapse."""
         self.assertEqual(
             nvidia_sync_key_paths(
                 home=self.home,
@@ -121,11 +101,9 @@ class NvidiaSyncPathTests(TempHomeTestCase):
 
 
 class FindKeyCandidatesTests(TempHomeTestCase):
-    """Candidate discovery without reading private keys."""
-
     def populate(self) -> None:
-        """Create a realistic mix of files."""
         write(self.home / "Library" / "Application Support" / SYNC_SUFFIX, PLACEHOLDER)
+        # Mode 0000: reading the private key would fail.
         write(self.ssh / "id_ed25519", PLACEHOLDER, 0o000)
         write(self.ssh / "id_ed25519.pub", PUBLIC_LINE + "\n", 0o644)
         write(self.ssh / "work", PLACEHOLDER)
@@ -173,7 +151,6 @@ class FindKeyCandidatesTests(TempHomeTestCase):
         self.assertEqual(ed25519.key_type, "ssh-ed25519")
         self.assertTrue(ed25519.has_public_key)
         self.assertEqual(ed25519.path, str(self.ssh / "id_ed25519"))
-        self.assertTrue(Path(ed25519.path).is_absolute())
         resolved = str((self.ssh / "id_ed25519").resolve())
         self.assertEqual(ed25519.id, hashlib.sha256(resolved.encode()).hexdigest()[:12])
         self.assertEqual(linked.key_type, "ssh-ed25519")
@@ -192,7 +169,6 @@ class FindKeyCandidatesTests(TempHomeTestCase):
         self.assertEqual([c.source for c in candidates], ["ssh-dir"])
 
     def test_missing_ssh_dir_and_serialization(self) -> None:
-        """No keys yields an empty list; candidates serialize."""
         shutil.rmtree(self.ssh)
         self.assertEqual(
             find_key_candidates(home=self.home, platform="linux", env={}), []
@@ -225,7 +201,6 @@ class FakeKeygen:
         returncode: int = 0,
         error: BaseException | None = None,
     ) -> None:
-        """Script the outcome."""
         self.mode = mode
         self.write_public = write_public
         self.write_private = write_private
@@ -236,7 +211,6 @@ class FakeKeygen:
     def __call__(
         self, argv: list[str], **kwargs: Any
     ) -> subprocess.CompletedProcess[str]:
-        """Create the key files named by ``-f``."""
         self.calls.append((argv, kwargs))
         if self.error is not None:
             raise self.error
@@ -249,15 +223,11 @@ class FakeKeygen:
 
 
 class GenerateKeyTests(TempHomeTestCase):
-    """Key generation through an injected runner."""
-
     def setUp(self) -> None:
-        """Choose a not-yet-existing controller key directory."""
         super().setUp()
         self.directory = self.home / "Library" / "Application Support" / "Ctl" / "ssh"
 
     def test_success(self) -> None:
-        """The directory is created 0700 and the exact argv is used."""
         runner = FakeKeygen()
         candidate = generate_key(self.directory, runner=runner, home=self.home)
         private = self.directory / "id_ed25519"
@@ -289,59 +259,41 @@ class GenerateKeyTests(TempHomeTestCase):
         self.assertTrue(candidate.has_public_key)
 
     def test_never_overwrites(self) -> None:
-        """An existing private or public key stops before running ssh-keygen."""
         for existing in ("id_ed25519", "id_ed25519.pub"):
             with self.subTest(existing=existing):
                 shutil.rmtree(self.directory, ignore_errors=True)
                 write(self.directory / existing, "keep me")
                 runner = FakeKeygen()
-                with self.assertRaises(DiscoveryError) as caught:
+                with assert_discovery_error(self, "ssh_key_exists"):
                     generate_key(self.directory, runner=runner)
-                self.assertEqual(caught.exception.code, "ssh_key_exists")
                 self.assertEqual(runner.calls, [])
                 self.assertEqual((self.directory / existing).read_text(), "keep me")
 
     def test_failures(self) -> None:
-        """Runner errors, bad exit codes, missing files, and bad modes fail."""
-        cases = (
-            (
-                FakeKeygen(error=FileNotFoundError("ssh-keygen")),
-                "ssh_key_generation_failed",
-            ),
-            (
-                FakeKeygen(error=subprocess.TimeoutExpired("ssh-keygen", 30)),
-                "ssh_key_generation_failed",
-            ),
-            (FakeKeygen(returncode=1), "ssh_key_generation_failed"),
-            (
-                FakeKeygen(write_private=False, write_public=False),
-                "ssh_key_generation_failed",
-            ),
-            (FakeKeygen(write_public=False), "ssh_key_generation_failed"),
-            (FakeKeygen(mode=0o644), "ssh_key_permissions"),
-        )
-        for index, (runner, code) in enumerate(cases):
-            with self.subTest(index=index):
-                shutil.rmtree(self.directory, ignore_errors=True)
-                with self.assertRaises(DiscoveryError) as caught:
-                    generate_key(self.directory, runner=runner)
-                self.assertEqual(caught.exception.code, code)
+        for outcome, code in (
+            ({"error": FileNotFoundError("x")}, "ssh_key_generation_failed"),
+            ({"error": subprocess.TimeoutExpired("x", 1)}, "ssh_key_generation_failed"),
+            ({"returncode": 1}, "ssh_key_generation_failed"),
+            ({"write_private": False}, "ssh_key_generation_failed"),
+            ({"write_public": False}, "ssh_key_generation_failed"),
+            ({"mode": 0o644}, "ssh_key_permissions"),
+        ):
+            shutil.rmtree(self.directory, ignore_errors=True)
+            with self.subTest(outcome=outcome), assert_discovery_error(self, code):
+                generate_key(self.directory, runner=FakeKeygen(**outcome))
 
     def test_invalid_directories(self) -> None:
-        """Relative paths and files are rejected before running."""
         runner = FakeKeygen()
-        with self.assertRaises(DiscoveryError) as caught:
-            generate_key(Path("relative/dir"), runner=runner)
-        self.assertEqual(caught.exception.code, "invalid_ssh_key_path")
-        not_a_dir = write(self.home / "file", "x")
-        with self.assertRaises(DiscoveryError) as caught:
-            generate_key(not_a_dir, runner=runner)
-        self.assertEqual(caught.exception.code, "invalid_ssh_key_path")
+        for directory in (Path("relative/dir"), write(self.home / "file", "x")):
+            with (
+                self.subTest(directory=directory),
+                assert_discovery_error(self, "invalid_ssh_key_path"),
+            ):
+                generate_key(directory, runner=runner)
         self.assertEqual(runner.calls, [])
 
     @unittest.skipUnless(shutil.which("ssh-keygen"), "OpenSSH ssh-keygen not installed")
     def test_real_ssh_keygen_in_temporary_directory(self) -> None:
-        """The real tool accepts the argv; the result is a 0600 key pair."""
         candidate = generate_key(self.directory, home=self.home)
         private = self.directory / "id_ed25519"
         self.assertEqual(stat.S_IMODE(private.stat().st_mode), 0o600)
@@ -349,15 +301,12 @@ class GenerateKeyTests(TempHomeTestCase):
         line = public_key_text(private)
         self.assertTrue(line.startswith("ssh-ed25519 "))
         self.assertTrue(line.endswith(" dgx-spark-controller"))
-        with self.assertRaises(DiscoveryError):
+        with assert_discovery_error(self, "ssh_key_exists"):
             generate_key(self.directory, home=self.home)
 
 
 class PublicKeyTextTests(TempHomeTestCase):
-    """Reading only the ``.pub`` sibling."""
-
     def test_valid_lines(self) -> None:
-        """A single key line is returned stripped, with or without comment."""
         key = self.ssh / "id_ed25519"
         for text in (
             PUBLIC_LINE + "\n",
@@ -371,14 +320,13 @@ class PublicKeyTextTests(TempHomeTestCase):
     def test_missing(self) -> None:
         """No .pub file, or a directory, is ``public_key_missing``."""
         key = self.ssh / "id_ed25519"
-        for setup in (lambda: None, lambda: Path(f"{key}.pub").mkdir()):
-            setup()
-            with self.assertRaises(DiscoveryError) as caught:
-                public_key_text(key)
-            self.assertEqual(caught.exception.code, "public_key_missing")
+        with assert_discovery_error(self, "public_key_missing"):
+            public_key_text(key)
+        Path(f"{key}.pub").mkdir()
+        with assert_discovery_error(self, "public_key_missing"):
+            public_key_text(key)
 
     def test_invalid_content(self) -> None:
-        """Anything but one valid key line is ``public_key_invalid``."""
         key = self.ssh / "id_ed25519"
         for content in (
             b"",
@@ -390,25 +338,23 @@ class PublicKeyTextTests(TempHomeTestCase):
             b"ssh-ed25519 " + ED25519.encode() + b" \xff\xfe",
             b"ssh-ed25519 " + b"A" * 20000,
         ):
-            with self.subTest(content=content[:30]):
-                Path(f"{key}.pub").write_bytes(content)
-                with self.assertRaises(DiscoveryError) as caught:
-                    public_key_text(key)
-                self.assertEqual(caught.exception.code, "public_key_invalid")
+            Path(f"{key}.pub").write_bytes(content)
+            with (
+                self.subTest(content=content[:30]),
+                assert_discovery_error(self, "public_key_invalid"),
+            ):
+                public_key_text(key)
 
 
 class CopyIdAndUserTests(unittest.TestCase):
-    """The operator-run ssh-copy-id command and user validation."""
-
     def test_copy_id_command(self) -> None:
-        """The command is shell-quoted and targets the .pub file."""
-        key = Path("/Users/luca/Library/Application Support/Ctl/ssh/id_ed25519")
-        command = copy_id_command("luca", "Spark-1A2B.local", key)
+        key = Path("/Users/operator/Library/Application Support/Ctl/ssh/id_ed25519")
+        command = copy_id_command("operator", "Spark-1A2B.local", key)
         self.assertEqual(
             command,
             "ssh-copy-id -i "
-            "'/Users/luca/Library/Application Support/Ctl/ssh/id_ed25519.pub' "
-            "luca@spark-1a2b.local",
+            "'/Users/operator/Library/Application Support/Ctl/ssh/id_ed25519.pub' "
+            "operator@spark-1a2b.local",
         )
         self.assertEqual(
             shlex.split(copy_id_command("svc_1", "192.168.1.20", key, port=2222)),
@@ -416,13 +362,12 @@ class CopyIdAndUserTests(unittest.TestCase):
         )
 
     def test_rejected_key_gets_a_copy_id_command_for_the_probed_port(self) -> None:
-        """A node on a non-22 port is told to install the key on that port."""
         key = KeyCandidate(
             "0123456789ab", "/home/u/.ssh/id_ed25519", "~/.ssh/id_ed25519", "", True, ""
         )
 
         class RejectingBackend(FakeDiscoveryBackend):
-            def identify(self, target, known_hosts_options):
+            def identify(self, target, *, known_hosts_options):
                 return NodeIdentity.failed(target, "auth_failed", "rejected")
 
         with (
@@ -443,42 +388,41 @@ class CopyIdAndUserTests(unittest.TestCase):
         )
 
     def test_copy_id_validation(self) -> None:
-        """Bad users, hosts, and ports never produce a command."""
         key = Path("/home/u/.ssh/id_ed25519")
         for args, kwargs, code in (
             (("Root", "spark"), {}, "invalid_ssh_user"),
-            (("luca", "-oProxyCommand=x"), {}, "invalid_host"),
-            (("luca", "spark; rm -rf ~"), {}, "invalid_host"),
-            (("luca", "spark"), {"port": 0}, "invalid_port"),
-            (("luca", "spark"), {"port": True}, "invalid_port"),
+            (("operator", "-oProxyCommand=x"), {}, "invalid_host"),
+            (("operator", "spark; rm -rf ~"), {}, "invalid_host"),
+            (("operator", "spark"), {"port": 0}, "invalid_port"),
+            (("operator", "spark"), {"port": True}, "invalid_port"),
         ):
             with (
                 self.subTest(args=args, kwargs=kwargs),
-                self.assertRaises(DiscoveryError) as caught,
+                assert_discovery_error(self, code),
             ):
                 copy_id_command(*args, key, **kwargs)
-            self.assertEqual(caught.exception.code, code)
 
     def test_validate_username(self) -> None:
-        """POSIX-style names pass; anything else is ``invalid_ssh_user``."""
-        for name in ("luca", "_svc", "a-b_c1", "a" * 32):
+        for name in ("operator", "_svc", "a-b_c1", "a" * 32):
             with self.subTest(name=name):
                 self.assertEqual(validate_username(name), name)
         for bad in (
             "",
-            "Luca",
+            "Operator",
             "1abc",
             "-x",
             "a" * 33,
             "root$",
             "a b",
             "a@b",
-            "luca\n",
+            "operator\n",
             None,
         ):
-            with self.subTest(bad=bad), self.assertRaises(DiscoveryError) as caught:
+            with (
+                self.subTest(bad=bad),
+                assert_discovery_error(self, "invalid_ssh_user"),
+            ):
                 validate_username(bad)  # type: ignore[arg-type]
-            self.assertEqual(caught.exception.code, "invalid_ssh_user")
 
 
 if __name__ == "__main__":

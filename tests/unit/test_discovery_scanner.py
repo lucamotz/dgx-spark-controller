@@ -10,6 +10,7 @@ Every scan uses injected fakes. The only real sockets are loopback servers on
 import contextlib
 import ipaddress
 import json
+import queue
 import socket
 import threading
 import time
@@ -18,9 +19,10 @@ from collections.abc import Callable
 from typing import Any
 from unittest import mock
 
+from discovery_fakes import assert_discovery_error
+
 from controller.discovery import probes, scanner
 from controller.discovery.mdns import MdnsService
-from controller.discovery.network import DiscoveryError
 from controller.discovery.probes import fetch_json, read_ssh_banner, tcp_connect
 from controller.discovery.scanner import (
     Candidate,
@@ -37,7 +39,6 @@ NET = ipaddress.IPv4Network("192.168.1.0/29")
 
 
 def candidate(**overrides: Any) -> Candidate:
-    """Classify a host with neutral defaults."""
     arguments: dict[str, Any] = {
         "hostname": None,
         "ssh_banner": None,
@@ -49,10 +50,7 @@ def candidate(**overrides: Any) -> Candidate:
 
 
 class ClassifyTests(unittest.TestCase):
-    """Heuristic scoring."""
-
     def test_factory_and_oem_hostnames_are_high(self) -> None:
-        """Factory/OEM patterns with SSH give high confidence."""
         for name in (
             "spark-1a2b",
             "SPARK-1A2B.local.",
@@ -91,7 +89,6 @@ class ClassifyTests(unittest.TestCase):
         self.assertFalse(candidate(hostname="nas.lan").likely_spark)
 
     def test_ssh_is_required(self) -> None:
-        """Without SSH, even a factory hostname is low."""
         result = candidate(hostname="spark-1a2b", open_ports=())
         self.assertFalse(result.ssh_open)
         self.assertEqual(result.confidence, "low")
@@ -103,7 +100,6 @@ class ClassifyTests(unittest.TestCase):
         self.assertTrue(from_banner.ssh_open)
 
     def test_mdns_name_can_supply_the_match(self) -> None:
-        """The strongest name wins, whether from reverse DNS or mDNS."""
         result = candidate(
             hostname="192-168-1-10.isp.example.",
             mdns_names=["spark-c0de.local.", "spark-c0de.local"],
@@ -130,7 +126,6 @@ class ClassifyTests(unittest.TestCase):
         self.assertLessEqual(len(result.served_models[0]), scanner.MAX_MODEL_ID_CHARS)
 
     def test_ports_and_address_are_normalized(self) -> None:
-        """Ports are deduplicated and sorted; invalid addresses raise."""
         result = classify(
             " 192.168.1.10 ",
             hostname=None,
@@ -148,7 +143,6 @@ class ClassifyTests(unittest.TestCase):
                 )
 
     def test_to_dict(self) -> None:
-        """Serialization uses lists for sequences."""
         data = candidate(hostname="spark-1a2b", ssh_banner=UBUNTU_BANNER).to_dict()
         self.assertEqual(data["address"], "192.168.1.10")
         self.assertEqual(data["open_ports"], [22])
@@ -158,16 +152,12 @@ class ClassifyTests(unittest.TestCase):
 
 
 class TextHygieneTests(unittest.TestCase):
-    """Banner and text sanitizers."""
-
     def test_safe_text(self) -> None:
-        """Control and format characters are removed and length is capped."""
         self.assertEqual(safe_text("a\x00b\u200bc\n"), "abc")
         self.assertEqual(safe_text("x" * 10, 5), "xx...")
         self.assertEqual(len(safe_text("y" * 500)), 120)
 
     def test_sanitize_banner(self) -> None:
-        """The SSH line wins, output is printable ASCII, capped at 255."""
         self.assertIsNone(sanitize_banner(None))
         self.assertIsNone(sanitize_banner(b""))
         self.assertIsNone(sanitize_banner("\r\n\x00\x01"))
@@ -182,10 +172,7 @@ class TextHygieneTests(unittest.TestCase):
 
 
 class ModelIdsTests(unittest.TestCase):
-    """Parsing ``/v1/models`` documents."""
-
     def test_valid_and_invalid_documents(self) -> None:
-        """Only ``data[].id`` strings are used, capped per port."""
         document = {"object": "list", "data": [{"id": "mimo"}, {"id": "glm"}, {"x": 1}]}
         self.assertEqual(model_ids(document), ("mimo", "glm"))
         bad_documents: tuple[Any, ...] = (
@@ -204,8 +191,6 @@ class ModelIdsTests(unittest.TestCase):
 
 
 class ExpandTargetsTests(unittest.TestCase):
-    """Target expansion and safety caps."""
-
     def test_host_enumeration(self) -> None:
         """Network/broadcast are skipped below /31; excludes and overlaps apply."""
         hosts = expand_targets([ipaddress.IPv4Network("192.168.1.0/24")])
@@ -225,33 +210,25 @@ class ExpandTargetsTests(unittest.TestCase):
         )
 
     def test_targets_are_revalidated(self) -> None:
-        """Public or oversized targets are refused."""
         for target, code in (
             (ipaddress.IPv4Network("8.8.8.0/24"), "scan_target_not_private"),
             (ipaddress.IPv4Network("10.0.0.0/16"), "scan_target_too_large"),
             ("not a network", "invalid_scan_target"),
         ):
-            with (
-                self.subTest(target=target),
-                self.assertRaises(DiscoveryError) as caught,
-            ):
+            with self.subTest(target=target), assert_discovery_error(self, code):
                 expand_targets([target])  # type: ignore[list-item]
-            self.assertEqual(caught.exception.code, code)
 
     def test_total_host_cap(self) -> None:
-        """More than four /22s in total is refused."""
         four = [f"10.0.{block * 4}.0/22" for block in range(4)]
         self.assertEqual(len(expand_targets(four)), 4 * 1022)
-        with self.assertRaises(DiscoveryError) as caught:
+        with assert_discovery_error(self, "scan_target_too_large"):
             expand_targets([*four, "10.0.16.0/22"])
-        self.assertEqual(caught.exception.code, "scan_target_too_large")
 
 
 class FakeNetwork:
     """Thread-safe scripted probes for ``scan``."""
 
     def __init__(self) -> None:
-        """Script a small LAN."""
         self.lock = threading.Lock()
         self.connects: list[tuple[str, int]] = []
         self.urls: list[str] = []
@@ -267,7 +244,6 @@ class FakeNetwork:
         }
 
     def connect(self, address: str, port: int, timeout: float) -> bool:
-        """Report scripted open ports."""
         with self.lock:
             self.connects.append((address, port))
         return (address, port) in self.open
@@ -275,7 +251,6 @@ class FakeNetwork:
     def read_banner(
         self, address: str, port: int, timeout: float
     ) -> str | bytes | None:
-        """Return scripted banners."""
         with self.lock:
             self.banner_calls.append(address)
         return {
@@ -284,11 +259,9 @@ class FakeNetwork:
         }.get(address, "SSH-2.0-OpenSSH_9.2")
 
     def reverse_dns(self, address: str) -> str | None:
-        """Return scripted PTR names."""
         return {"192.168.1.2": "spark-1a2b.lan", "192.168.1.6": "nas.lan"}.get(address)
 
     def http_get_json(self, url: str, timeout: float) -> Any:
-        """Return scripted ``/v1/models`` documents."""
         with self.lock:
             self.urls.append(url)
         if url == "http://192.168.1.4:8888/v1/models":
@@ -309,7 +282,6 @@ class FakeNetwork:
         ]
 
     def kwargs(self) -> dict[str, Any]:
-        """Return the injectable probe arguments."""
         return {
             "connect": self.connect,
             "read_banner": self.read_banner,
@@ -320,10 +292,7 @@ class FakeNetwork:
 
 
 class ScanTests(unittest.TestCase):
-    """End-to-end orchestration with fakes."""
-
     def test_full_scan(self) -> None:
-        """Responders are probed, merged with mDNS, classified, and ranked."""
         fake = FakeNetwork()
         progress: list[tuple[int, int]] = []
         results = scan(
@@ -359,19 +328,15 @@ class ScanTests(unittest.TestCase):
             sorted(fake.urls),
             ["http://192.168.1.3:8000/v1/models", "http://192.168.1.4:8888/v1/models"],
         )
-        self.assertEqual(progress[0], (0, 5))
-        self.assertEqual(progress[-1], (5, 5))
-        self.assertEqual([done for done, _ in progress], list(range(6)))
+        self.assertEqual(progress, [(done, 5) for done in range(6)])
 
     def test_no_responders(self) -> None:
-        """A silent network returns nothing and skips phase 2."""
         fake = FakeNetwork()
         fake.open = set()
         self.assertEqual(scan([NET], **fake.kwargs()), [])
         self.assertEqual(fake.banner_calls, [])
 
     def test_sorting_is_numeric(self) -> None:
-        """Likely sparks first, then numeric address order."""
         open_hosts = {"10.0.0.9", "10.0.0.10", "10.0.0.100"}
         results = scan(
             ["10.0.0.0/25"],  # type: ignore[list-item]
@@ -386,7 +351,6 @@ class ScanTests(unittest.TestCase):
         )
 
     def test_invalid_input_fails_before_probing(self) -> None:
-        """Bad targets or options raise before any connection attempt."""
         fake = FakeNetwork()
         for kwargs, code in (
             (
@@ -398,16 +362,11 @@ class ScanTests(unittest.TestCase):
             ({"targets": [NET], "workers": 0}, "invalid_scan_options"),
             ({"targets": [NET], "workers": True}, "invalid_scan_options"),
         ):
-            with (
-                self.subTest(kwargs=kwargs),
-                self.assertRaises(DiscoveryError) as caught,
-            ):
+            with self.subTest(kwargs=kwargs), assert_discovery_error(self, code):
                 scan(**kwargs, **fake.kwargs())
-            self.assertEqual(caught.exception.code, code)
         self.assertEqual(fake.connects, [])
 
     def test_pre_cancelled_scan_does_nothing(self) -> None:
-        """A cancel set before starting returns immediately."""
         fake = FakeNetwork()
         cancel = threading.Event()
         cancel.set()
@@ -415,7 +374,6 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(fake.connects, [])
 
     def test_cancel_during_phase_one(self) -> None:
-        """Cancelling drops the queued port-22 probes and skips phase 2."""
         fake = FakeNetwork()
         cancel = threading.Event()
         reported: list[int] = []
@@ -445,7 +403,6 @@ class ScanTests(unittest.TestCase):
         self.assertTrue(all(c.ssh_banner is None for c in results))
 
     def test_slow_reverse_dns_and_mdns_are_bounded(self) -> None:
-        """Stuck resolver or mDNS calls are abandoned after their deadlines."""
         release = threading.Event()
         self.addCleanup(release.set)
 
@@ -475,21 +432,16 @@ class ScanTests(unittest.TestCase):
         self.assertIsNone(results[0].hostname)
 
     def test_worker_limit(self) -> None:
-        """Workers are clamped to the maximum and the descriptor budget."""
         self.assertEqual(scanner._worker_limit(1), 1)
         self.assertLessEqual(scanner._worker_limit(10_000), scanner.MAX_WORKERS)
-        if scanner.resource is not None:
-            with mock.patch.object(
-                scanner.resource, "getrlimit", return_value=(256, 1024)
-            ):
-                self.assertEqual(scanner._worker_limit(128), 96)
+        with mock.patch.object(scanner.resource, "getrlimit", return_value=(256, 1024)):
+            self.assertEqual(scanner._worker_limit(128), 96)
 
 
 class LoopbackServer:
     """A one-connection TCP server on 127.0.0.1 driven by a handler."""
 
     def __init__(self, handler: Callable[[socket.socket], None]) -> None:
-        """Start listening and serve one connection in a thread."""
         self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         self.listener.bind(("127.0.0.1", 0))
         self.listener.listen(1)
@@ -507,13 +459,11 @@ class LoopbackServer:
             self.handler(conn)
 
     def close(self) -> None:
-        """Stop the server."""
         self.listener.close()
         self.thread.join(5)
 
 
 def read_request(conn: socket.socket) -> bytes:
-    """Read an HTTP request head."""
     data = b""
     while b"\r\n\r\n" not in data:
         chunk = conn.recv(4096)
@@ -527,13 +477,11 @@ class LoopbackProbeTests(unittest.TestCase):
     """Default probes against local loopback servers only."""
 
     def serve(self, handler: Callable[[socket.socket], None]) -> int:
-        """Start a server and return its port."""
         server = LoopbackServer(handler)
         self.addCleanup(server.close)
         return server.port
 
     def http(self, response: bytes) -> tuple[int, list[bytes]]:
-        """Serve one HTTP response and capture the request."""
         requests: list[bytes] = []
 
         def handler(conn: socket.socket) -> None:
@@ -543,7 +491,6 @@ class LoopbackProbeTests(unittest.TestCase):
         return self.serve(handler), requests
 
     def test_tcp_connect(self) -> None:
-        """Open ports connect; closed ports do not."""
         port = self.serve(lambda conn: None)
         self.assertTrue(tcp_connect("127.0.0.1", port, 1.0))
         probe = socket.socket()
@@ -552,21 +499,20 @@ class LoopbackProbeTests(unittest.TestCase):
         probe.close()
         self.assertFalse(tcp_connect("127.0.0.1", closed_port, 0.5))
 
-    def test_read_ssh_banner(self) -> None:
-        """The banner is read without sending anything."""
-        received: list[bytes] = []
+    def test_read_ssh_banner_sends_nothing(self) -> None:
+        received: queue.SimpleQueue[bytes] = queue.SimpleQueue()
 
         def handler(conn: socket.socket) -> None:
             conn.sendall(UBUNTU_BANNER.encode() + b"\r\n")
             conn.settimeout(2)
-            received.append(conn.recv(10))
+            received.put(conn.recv(10))
 
         port = self.serve(handler)
         banner = read_ssh_banner("127.0.0.1", port, 1.0)
         self.assertEqual(sanitize_banner(banner), UBUNTU_BANNER)
+        self.assertEqual(b"", received.get(timeout=2))
 
     def test_silent_banner_times_out(self) -> None:
-        """A server that never speaks yields ``None`` within the deadline."""
         done = threading.Event()
 
         def hold_open(conn: socket.socket) -> None:
@@ -579,7 +525,6 @@ class LoopbackProbeTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 2.0)
 
     def test_fetch_json_content_length(self) -> None:
-        """A 200 JSON response is parsed; the request is a fixed HTTP/1.0 GET."""
         body = json.dumps({"data": [{"id": "mimo"}]}).encode()
         port, requests = self.http(
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
@@ -592,7 +537,6 @@ class LoopbackProbeTests(unittest.TestCase):
         self.assertIn(b"Connection: close", requests[0])
 
     def test_fetch_json_chunked(self) -> None:
-        """Chunked transfer encoding is decoded."""
         port, _ = self.http(
             b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
             b'5\r\n{"dat\r\n10\r\na": [{"id": "x"}\r\n2\r\n]}\r\n0\r\n\r\n'
@@ -620,7 +564,6 @@ class LoopbackProbeTests(unittest.TestCase):
                 self.assertIsNone(fetch_json(f"http://127.0.0.1:{port}/v1/models", 1.5))
 
     def test_slow_drip_is_cut_off(self) -> None:
-        """One overall deadline bounds a server that trickles bytes."""
         stop = threading.Event()
 
         def handler(conn: socket.socket) -> None:
@@ -637,7 +580,6 @@ class LoopbackProbeTests(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 2.0)
 
     def test_fetch_json_refuses_non_literal_or_non_http_urls(self) -> None:
-        """Names (DNS), other schemes, and missing ports are refused offline."""
         for url in (
             "http://localhost:8000/v1/models",
             "https://127.0.0.1:8000/v1/models",

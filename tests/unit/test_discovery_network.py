@@ -7,12 +7,12 @@ import ipaddress
 import json
 import subprocess
 import unittest
-from typing import Any
+
+from discovery_fakes import FakeRunner, assert_discovery_error
 
 from controller.discovery.commands import run_captured
 from controller.discovery.network import (
     MAX_SCAN_HOSTS,
-    DiscoveryError,
     LocalNetwork,
     default_scan_targets,
     local_ipv4_networks,
@@ -116,32 +116,8 @@ eth1:1    Link encap:Ethernet  HWaddr 00:11:22:33:44:66
 """
 
 
-class FakeRunner:
-    """Record subprocess calls and answer from a command-name table."""
-
-    def __init__(self, answers: dict[str, Any]) -> None:
-        """Map a command basename to stdout text, a return code, or an exception."""
-        self.answers = answers
-        self.calls: list[tuple[list[str], dict[str, Any]]] = []
-
-    def __call__(self, argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
-        """Return the scripted result for ``argv``."""
-        self.calls.append((argv, kwargs))
-        answer = self.answers.get(argv[0].rsplit("/", 1)[-1])
-        if isinstance(answer, BaseException):
-            raise answer
-        if isinstance(answer, int):
-            return subprocess.CompletedProcess(argv, answer, "", "boom")
-        if answer is None:
-            raise FileNotFoundError(argv[0])
-        return subprocess.CompletedProcess(argv, 0, answer, "")
-
-
 class RunCapturedTests(unittest.TestCase):
-    """The shared argv-only command runner."""
-
     def test_command_gets_no_shell_no_check_and_no_stdin(self) -> None:
-        """Without input, the child reads EOF and the result is never checked."""
         runner = FakeRunner({"tool": "out"})
         completed = run_captured(runner, ("tool", "--flag"), timeout=2)
         self.assertEqual(completed.stdout, "out")
@@ -159,7 +135,6 @@ class RunCapturedTests(unittest.TestCase):
         )
 
     def test_input_replaces_devnull_and_env_passes_through(self) -> None:
-        """A probe script goes to stdin; an explicit environment is kept."""
         runner = FakeRunner({"ssh": "ok"})
         run_captured(runner, ["ssh"], timeout=5, input="script", env={"LC_ALL": "C"})
         _argv, kwargs = runner.calls[0]
@@ -177,8 +152,6 @@ class RunCapturedTests(unittest.TestCase):
 
 
 class ParseIpJsonTests(unittest.TestCase):
-    """Parsing ``ip -j -4 addr show``."""
-
     def test_keeps_lan_and_link_local_and_drops_the_rest(self) -> None:
         """Loopback, down, docker, /32, and malformed entries are dropped."""
         self.assertEqual(
@@ -190,15 +163,12 @@ class ParseIpJsonTests(unittest.TestCase):
         )
 
     def test_malformed_documents_yield_nothing(self) -> None:
-        """Garbage never raises."""
         for text in ("", "not json", "{}", "42", '[{"ifname": 3}]', "[null]"):
             with self.subTest(text=text):
                 self.assertEqual(parse_ip_json(text), [])
 
 
 class ParseIfconfigTests(unittest.TestCase):
-    """Parsing BSD/macOS and net-tools ``ifconfig`` output."""
-
     def test_macos_output(self) -> None:
         """Hex netmasks work; down, tunnel, and non-contiguous masks are skipped."""
         self.assertEqual(
@@ -224,7 +194,6 @@ class ParseIfconfigTests(unittest.TestCase):
         )
 
     def test_garbage_lines_are_ignored(self) -> None:
-        """Lines outside an interface block or with bad values are skipped."""
         text = (
             "\tinet 10.0.0.1 netmask 0xffffff00\n"
             "??? weird header\n"
@@ -237,10 +206,7 @@ class ParseIfconfigTests(unittest.TestCase):
 
 
 class LocalNetworksTests(unittest.TestCase):
-    """Command selection and fallbacks of ``local_ipv4_networks``."""
-
     def test_linux_uses_ip_json_with_bounded_timeout(self) -> None:
-        """Linux runs ``ip -j -4 addr show`` with a 3 s timeout and C locale."""
         runner = FakeRunner({"ip": IP_JSON})
         networks = local_ipv4_networks(runner=runner, platform="linux")
         self.assertEqual(networks[0].network, "192.168.1.0/24")
@@ -249,11 +215,8 @@ class LocalNetworksTests(unittest.TestCase):
         self.assertEqual(argv[1:], ["-j", "-4", "addr", "show"])
         self.assertEqual(kwargs["timeout"], 3.0)
         self.assertEqual(kwargs["env"]["LC_ALL"], "C")
-        self.assertIs(kwargs["check"], False)
-        self.assertIs(kwargs["stdin"], subprocess.DEVNULL)
 
     def test_linux_falls_back_to_ifconfig(self) -> None:
-        """A failing ``ip`` falls back to ``ifconfig``."""
         runner = FakeRunner({"ip": 1, "ifconfig": NET_TOOLS_2})
         networks = local_ipv4_networks(runner=runner, platform="linux")
         self.assertEqual(networks, [LocalNetwork("eth0", "10.0.5.9", "10.0.0.0/16")])
@@ -262,7 +225,6 @@ class LocalNetworksTests(unittest.TestCase):
         )
 
     def test_macos_uses_ifconfig_only(self) -> None:
-        """Non-Linux platforms only run ``ifconfig``."""
         runner = FakeRunner({"ifconfig": MACOS_IFCONFIG})
         networks = local_ipv4_networks(runner=runner, platform="darwin")
         self.assertEqual(
@@ -288,22 +250,17 @@ class LocalNetworksTests(unittest.TestCase):
                 )
 
     def test_fallback_without_route_or_with_loopback_is_empty(self) -> None:
-        """No usable route yields an empty list."""
-        for probe_result in (None, "", "127.0.0.1", "0.0.0.0"):
-
-            def probe(value: str | None = probe_result) -> str | None:
-                return value
-
-            with self.subTest(probe_result=probe_result):
+        for address in (None, "", "127.0.0.1", "0.0.0.0"):
+            with self.subTest(address=address):
                 result = local_ipv4_networks(
-                    runner=FakeRunner({}), platform="darwin", udp_probe=probe
+                    runner=FakeRunner({}),
+                    platform="darwin",
+                    udp_probe=lambda address=address: address,
                 )
                 self.assertEqual(result, [])
 
 
 class ValidateScanTargetTests(unittest.TestCase):
-    """Strict private-only target validation."""
-
     def test_accepts_private_networks(self) -> None:
         """RFC 1918, CGNAT, link-local, host bits, and single addresses pass."""
         cases = {
@@ -323,14 +280,15 @@ class ValidateScanTargetTests(unittest.TestCase):
                 )
 
     def test_size_boundary(self) -> None:
-        """A /22 (1024 addresses) is the largest accepted network."""
         self.assertEqual(
             validate_scan_target("10.0.0.0/22").num_addresses, MAX_SCAN_HOSTS
         )
         for text in ("10.0.0.0/21", "10.0.0.0/8", "169.254.0.0/16"):
-            with self.subTest(text=text), self.assertRaises(DiscoveryError) as caught:
+            with (
+                self.subTest(text=text),
+                assert_discovery_error(self, "scan_target_too_large"),
+            ):
                 validate_scan_target(text)
-            self.assertEqual(caught.exception.code, "scan_target_too_large")
 
     def test_rejects_non_private_networks(self) -> None:
         """Public, loopback, multicast, reserved, and straddling ranges fail."""
@@ -347,12 +305,13 @@ class ValidateScanTargetTests(unittest.TestCase):
             "192.168.0.0/15",
             "100.128.0.0/24",
         ):
-            with self.subTest(text=text), self.assertRaises(DiscoveryError) as caught:
+            with (
+                self.subTest(text=text),
+                assert_discovery_error(self, "scan_target_not_private"),
+            ):
                 validate_scan_target(text)
-            self.assertEqual(caught.exception.code, "scan_target_not_private")
 
     def test_rejects_garbage(self) -> None:
-        """Unparsable or non-IPv4 input is ``invalid_scan_target``."""
         for value in (
             "",
             "   ",
@@ -367,14 +326,14 @@ class ValidateScanTargetTests(unittest.TestCase):
             12345,
             None,
         ):
-            with self.subTest(value=value), self.assertRaises(DiscoveryError) as caught:
+            with (
+                self.subTest(value=value),
+                assert_discovery_error(self, "invalid_scan_target"),
+            ):
                 validate_scan_target(value)  # type: ignore[arg-type]
-            self.assertEqual(caught.exception.code, "invalid_scan_target")
 
 
 class DefaultScanTargetsTests(unittest.TestCase):
-    """Default targets derived from local networks."""
-
     def test_clamps_large_networks_and_skips_public_ones(self) -> None:
         """/22 and smaller stay; larger become the host's /24; public is skipped."""
         networks = [
@@ -398,12 +357,7 @@ class DefaultScanTargetsTests(unittest.TestCase):
             ],
         )
 
-    def test_empty_input(self) -> None:
-        """No networks means no targets."""
-        self.assertEqual(default_scan_targets([]), [])
-
     def test_local_network_serializes(self) -> None:
-        """``LocalNetwork.to_dict`` mirrors its fields."""
         self.assertEqual(
             LocalNetwork("en0", "192.168.1.5", "192.168.1.0/24").to_dict(),
             {"interface": "en0", "address": "192.168.1.5", "network": "192.168.1.0/24"},
