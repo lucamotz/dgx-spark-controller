@@ -176,6 +176,26 @@ class PlacementVerifier:
                 ),
             )
 
+    def wait_idle(self, operation_id: str, spec: DeploymentSpec) -> None:
+        """Wait until no model runs on the nodes of ``spec``, which is to restart.
+
+        The start scripts look only for their own container, not for another model.
+        """
+        for node_id in spec.node_ids:
+            self._wait_until(
+                operation_id,
+                node_id,
+                lambda observation: observation.stopped_for(spec.deployment_id, 0),
+                timeout_seconds=spec.stop_timeout_seconds,
+                poll_seconds=self._poll_interval_seconds,
+                timeout_error=VerificationFailed(
+                    "memory_release_unverified",
+                    f"{spec.deployment_id} was not started again, because {node_id} "
+                    "may still run a model.",
+                    "Inspect the node before another mutation.",
+                ),
+            )
+
     def _wait_rank_ready(
         self, operation_id: str, spec: DeploymentSpec, assignment: NodeAssignment
     ) -> None:

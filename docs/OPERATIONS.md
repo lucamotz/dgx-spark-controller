@@ -76,14 +76,17 @@ sequenceDiagram
 10. Persist `ready` and release the leases. A failed journal write is repeated
     once. If that fails too, the proven model keeps running and the operation
     ends in `needs-attention`.
-11. On failure, stop every partially started unit. Restore the previous
-    placement on all of its nodes, including those outside the new placement,
-    only if its readiness can be proven again; otherwise record it `unknown`
-    and end in `needs-attention`. A failed stop counts as a change, because it
-    may take effect although its answer was lost. The restore first waits for
-    that, up to the stop timeout. It then leaves a deployment that is still ready
-    alone; otherwise it repeats the stops that were not confirmed before it
-    starts any rank.
+11. On failure, stop every partially started unit and prove its release; if
+    that fails, try once more, because a lost node can answer again. Restore the
+    previous placement on all of its nodes, including those outside the new
+    placement, only if none of these nodes may still run a model and if its
+    readiness can be proven again; otherwise record it `unknown` and end in
+    `needs-attention`. The message then names the node that may still run a
+    model. A failed stop counts as a change, because it may take effect
+    although its answer was lost. The restore first waits for that, up to the
+    stop timeout. It then leaves a deployment that is still ready alone;
+    otherwise it repeats the stops that were not confirmed before it starts any
+    rank.
 
 If preflight observation proves the requested placement is already ready, the
 operation commits without any remote mutation.

@@ -5,8 +5,9 @@
 
 A model consumes memory, and an endpoint can be healthy with the wrong alias.
 ``stop`` checks only the deployment id: refusing an unmanaged process is the
-orchestrator's task. Without timers, a delayed readiness advances on successive
-observations.
+orchestrator's task. ``start`` checks, like the start scripts, only that its own
+deployment does not exist yet, so it accepts a start beside another model.
+Without timers, a delayed readiness advances on successive observations.
 """
 
 from __future__ import annotations
@@ -51,6 +52,8 @@ class FakeNode:
     active_deployment_id: str | None = None
     active_alias: str | None = None
     active_memory_bytes: int = 0
+    # Deployments started while another one was active; they never get ready.
+    started_beside: list[str] = field(default_factory=list)
     managed: bool = False
     unit_state: UnitState = UnitState.STOPPED
     endpoint_healthy: bool = False
@@ -200,21 +203,14 @@ class FakeNodeTransport:
         if node.fail_start:
             node._logs.append(f"failed to start {spec.deployment_id}")
             return CommandResult(False, "simulated start failure", "start_failed")
-        if (
-            node.active_deployment_id
-            and node.active_deployment_id != spec.deployment_id
-        ):
-            return CommandResult(
-                False, "another deployment is still active", "conflicting_deployment"
-            )
-        required_memory = _required_memory(spec)
-        if node.free_memory_bytes < required_memory:
-            return CommandResult(
-                False, "insufficient free memory", "insufficient_memory"
-            )
+        if node.active_deployment_id == spec.deployment_id:
+            return CommandResult(False, "container already exists", "start_failed")
+        if node.active_deployment_id:
+            node.started_beside.append(spec.deployment_id)
+            return CommandResult(True, "start accepted")
         node.active_deployment_id = spec.deployment_id
         node.active_alias = spec.expected_alias
-        node.active_memory_bytes = required_memory
+        node.active_memory_bytes = _required_memory(spec)
         node.managed = True
         node.unit_state = (
             UnitState.STARTING if node.start_delay_observations else UnitState.RUNNING

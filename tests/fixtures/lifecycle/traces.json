@@ -448,6 +448,11 @@
         ""
       ],
       [
+        "observe",
+        "node-a",
+        ""
+      ],
+      [
         "start",
         "node-a",
         "first"
@@ -2287,6 +2292,16 @@
       [
         "observe",
         "node-a",
+        ""
+      ],
+      [
+        "observe",
+        "node-a",
+        ""
+      ],
+      [
+        "observe",
+        "node-b",
         ""
       ],
       [
@@ -4227,6 +4242,31 @@
         "observe",
         "node-a",
         "stuck"
+      ],
+      [
+        "stop",
+        "node-a",
+        "stuck"
+      ],
+      [
+        "stop-force",
+        "node-a",
+        "stuck"
+      ],
+      [
+        "observe",
+        "node-a",
+        "stuck"
+      ],
+      [
+        "observe",
+        "node-a",
+        "stuck"
+      ],
+      [
+        "observe",
+        "node-a",
+        "stuck"
       ]
     ],
     "deployments": [
@@ -4241,7 +4281,7 @@
       {
         "action": "load",
         "error_code": "rollback_incomplete",
-        "error_message": "Node node-a did not prove readiness for alias 'stuck-alias'. Rollback could not be proven: could not stop partial deployment on node-a: simulated stop failure. Node node-a did not prove process/endpoint/alias removal and memory recovery.",
+        "error_message": "Node node-a did not prove readiness for alias 'stuck-alias'. Rollback could not be proven: could not stop stuck on node-a: simulated stop failure. Node node-a did not prove process/endpoint/alias removal and memory recovery.",
         "events": [
           [
             "queued",
@@ -4326,7 +4366,7 @@
           [
             "complete",
             "operation_needs_attention",
-            "Node node-a did not prove readiness for alias 'stuck-alias'. Rollback could not be proven: could not stop partial deployment on node-a: simulated stop failure. Node node-a did not prove process/endpoint/alias removal and memory recovery.",
+            "Node node-a did not prove readiness for alias 'stuck-alias'. Rollback could not be proven: could not stop stuck on node-a: simulated stop failure. Node node-a did not prove process/endpoint/alias removal and memory recovery.",
             {}
           ]
         ],
