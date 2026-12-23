@@ -73,7 +73,8 @@ class HTTPTestCase(unittest.TestCase):
         )
         self.addCleanup(self.host.close)
         self.journal = self.host.journal
-        server = create_server(self.host, port=0)
+        server = create_server(port=0)
+        server.host = self.host
         self.port = server.server_address[1]
         thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
@@ -156,7 +157,7 @@ class HTTPAPITests(HTTPTestCase):
 
     def test_server_refuses_a_non_loopback_bind(self) -> None:
         with self.assertRaises(ValueError):
-            create_server(self.host, host="0.0.0.0", port=8765)
+            create_server(host="0.0.0.0", port=8765)
 
     def test_malformed_requests_are_refused_with_a_stable_code(self) -> None:
         json_type = {"Content-Type": "application/json"}

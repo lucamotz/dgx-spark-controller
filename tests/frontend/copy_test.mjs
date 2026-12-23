@@ -14,6 +14,7 @@ const logsOf = (id) => async () => { await held.get(id); return { logs: [{ messa
 mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
 const page = openPage(readFileSync(new URL("../../controller/webui/index.html", import.meta.url), "utf8"));
 answerWith({
+  "GET /api/health": { status: "ok", loading: false },
   "GET /bootstrap": {
     nodes: [], models: [], profiles: [], deployments: [], warnings: [], watchdog: { paused: false, deployments: [] },
     operations: ["first", "second"].map((id) => operationResource({ id, state: "succeeded", phase: "complete" })),

@@ -112,18 +112,30 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 def main(argv: Sequence[str] | None = None) -> int:
     args = parse_args(argv)
     paths = resolve_app_paths().ensure()
-    host = ServiceHost(
-        paths=paths,
-        mode=args.mode,
-        nodes_path=args.nodes,
-        profile_dirs=tuple(args.profiles) if args.profiles else None,
-        database_path=args.database,
-        start_reconciliation=not args.no_startup_reconcile,
+    # The port comes first: if it is in use, another controller may own the journal.
+    # The service then asks every node, which takes long if some do not answer.
+    server = create_server(host=args.host, port=args.port)
+    serving = threading.Thread(
+        target=server.serve_forever,
+        kwargs={"poll_interval": 0.2},
+        name="dgx-controller-http",
+        daemon=True,
     )
+    serving.start()
+    if args.open_browser:
+        webbrowser.open(f"http://{args.host}:{server.server_address[1]}/")
     try:
-        server = create_server(host, host=args.host, port=args.port)
-    except Exception:
-        host.close()
+        host = ServiceHost(
+            paths=paths,
+            mode=args.mode,
+            nodes_path=args.nodes,
+            profile_dirs=tuple(args.profiles) if args.profiles else None,
+            database_path=args.database,
+            start_reconciliation=not args.no_startup_reconcile,
+        )
+    except BaseException:
+        server.shutdown()
+        server.server_close()
         raise
     shutdown_started = threading.Event()
 
@@ -140,10 +152,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         for number in (signal.SIGINT, signal.SIGTERM)
     }
     start_parent_watchdog(server, shutdown_started)
-    if args.open_browser:
-        webbrowser.open(f"http://{args.host}:{server.server_address[1]}/")
+    server.host = host
     try:
-        server.serve_forever(poll_interval=0.2)
+        serving.join()
     finally:
         for number, handler in previous_handlers.items():
             signal.signal(number, handler)
@@ -151,7 +162,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Local shutdown never unloads a remote model; interrupted lifecycle
         # work is resolved by startup reconciliation on the next run.
         host.close()
-    return 0
+    # Without a request to shut down, the server ended by an error.
+    return 0 if shutdown_started.is_set() else 1
 
 
 if __name__ == "__main__":  # pragma: no cover

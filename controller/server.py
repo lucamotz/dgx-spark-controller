@@ -9,6 +9,7 @@ import ipaddress
 import json
 import socket
 from collections.abc import Mapping
+from concurrent.futures import Future
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -88,17 +89,31 @@ def is_loopback_host(host: str) -> bool:
 
 
 class ControllerHTTPServer(ThreadingHTTPServer):
+    """Binds its port at once; requests that use ``host`` wait until it is set."""
+
     allow_reuse_address = True
     daemon_threads = True
 
-    def __init__(self, address: tuple[str, int], host: ServiceHost) -> None:
+    def __init__(self, address: tuple[str, int]) -> None:
         bind_host, _port = address
         if not is_loopback_host(bind_host):
             raise ValueError("controller server may bind only to a loopback address")
         if ":" in bind_host:
             self.address_family = socket.AF_INET6
-        self.host = host
+        self._service: Future[ServiceHost] = Future()
         super().__init__(address, ControllerRequestHandler)
+
+    @property
+    def loading(self) -> bool:
+        return not self._service.done() or self.host.loading
+
+    @property
+    def host(self) -> ServiceHost:
+        return self._service.result()
+
+    @host.setter
+    def host(self, service: ServiceHost) -> None:
+        self._service.set_result(service)
 
 
 class ControllerRequestHandler(BaseHTTPRequestHandler):
@@ -178,6 +193,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _api(
         self, path: str, query: Mapping[str, list[str]]
     ) -> tuple[dict[str, Any], HTTPStatus]:
+        if self.server.loading and self.command not in {"GET", "HEAD"}:
+            # It would run once the nodes answered, even if its client gave up.
+            raise ApplicationError(
+                "controller_loading",
+                "The controller is still contacting the nodes. Nothing was changed.",
+                "Try again when the controller is ready.",
+                status=503,
+                retryable=True,
+            )
         host = self.server.host
         # ``_dispatch`` already checked the ``/api/v1/`` prefix.
         tail = [part for part in path.split("/") if part][2:]
@@ -317,14 +341,17 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             )
 
     def _health(self) -> dict[str, Any]:
-        host = self.server.host
-        return {
+        """Never waits: the launcher takes a service without an answer for dead."""
+        health = {
             "status": "ok",
             "version": VERSION,
             "schema_version": SCHEMA_VERSION,
-            "mode": host.mode,
-            "setup_required": host.setup_required,
+            "loading": self.server.loading,
         }
+        if not health["loading"]:
+            host = self.server.host
+            health |= {"mode": host.mode, "setup_required": host.setup_required}
+        return health
 
     def _setup_bootstrap(self, host: ServiceHost) -> dict[str, Any]:
         return {
@@ -666,12 +693,9 @@ def _route_not_found() -> ApplicationError:
 
 
 def create_server(
-    service: ServiceHost,
-    *,
-    host: str = "127.0.0.1",
-    port: int = 18876,
+    *, host: str = "127.0.0.1", port: int = 18876
 ) -> ControllerHTTPServer:
-    """Create, but do not start, a loopback-only HTTP server."""
+    """Create, but do not start, a loopback-only HTTP server without its service."""
     if not 0 <= port <= 65535:
         raise ValueError("controller port must be between 0 and 65535")
-    return ControllerHTTPServer((host, port), service)
+    return ControllerHTTPServer((host, port))

@@ -224,6 +224,7 @@ export function statusTone(value) {
 // The header pill: a controller without configured nodes is reachable but not
 // ready to manage anything yet.
 export function controllerStatus(setup) {
+  if (setup.loading) return { state: "loading", label: "Contacting nodes" };
   if (setup.setup_required) return { state: "warning", label: "Setup required" };
   return { state: "ready", label: "Controller ready" };
 }

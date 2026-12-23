@@ -28,7 +28,7 @@ from test_setup_and_host import (
     temporary_paths,
 )
 
-from controller.config import load_nodes
+from controller.app import ControllerApplication
 from controller.host import ServiceHost
 from controller.server import create_server
 
@@ -41,14 +41,19 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
     def setUp(self) -> None:
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
+        self.paths = temporary_paths(directory.name)
+        self.start_service()
+
+    def start_service(self) -> None:
         self.host = ServiceHost(
-            paths=temporary_paths(directory.name),
+            paths=self.paths,
             mode="fake",
             catalog=fixture_catalog(),
             recipe_poll_interval_seconds=0,
         )
         self.addCleanup(self.host.close)
-        server = create_server(self.host, port=0)
+        server = create_server(port=0)
+        server.host = self.host
         self.port = server.server_address[1]
         thread = threading.Thread(
             target=server.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True
@@ -120,7 +125,7 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         answers: list[Future] = []
         health: list[dict] = []
 
-        def load_nodes_under_requests(path: Path):
+        def build_under_requests(**arguments) -> ControllerApplication:
             # Without an answer in time, the launcher takes the service for dead.
             answer = clients.submit(self.request, "GET", "/api/health")
             if wait([answer], timeout=2).done:
@@ -134,11 +139,11 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
             answers.append(clients.submit(self.host.current_nodes))
             # Ends early only if every request is answered in mid-reload.
             wait(answers, timeout=0.5)
-            return load_nodes(path)
+            return ControllerApplication(**arguments)
 
         with (
             ThreadPoolExecutor() as clients,
-            patch("controller.host.load_nodes", load_nodes_under_requests),
+            patch("controller.host.ControllerApplication", build_under_requests),
         ):
             self.host.request_reload()
             listed, operations, reconcile, recipe_nodes = (
@@ -151,6 +156,41 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         self.assertEqual(200, operations[0], operations)
         self.assertEqual(202, reconcile[0], reconcile)
         self.assertEqual(nodes, sorted(recipe_nodes))
+
+    def test_a_change_during_a_late_first_load_is_refused(self) -> None:
+        self.onboard(self.host.setup)
+        self.request("POST", "/api/v1/reconcile")  # So there is work to settle.
+        nodes = self.paths.nodes_file.read_bytes()
+        self.paths.nodes_file.write_text("{")
+        self.host.close()
+        self.start_service()
+        self.paths.nodes_file.write_bytes(nodes)
+        changes: list[tuple[int, dict]] = []
+        health: list[bool] = []
+
+        def contact_nodes_under_a_change(**arguments) -> ControllerApplication:
+            route = ("POST", "/api/v1/nodes/spark-1a2b/refresh")
+            answer = clients.submit(self.request, *route)
+            if wait([answer], timeout=2).done:
+                changes.append(answer.result())
+                health.append(self.request("GET", "/api/health")[1]["loading"])
+            return ControllerApplication(**arguments)
+
+        with (
+            ThreadPoolExecutor() as clients,
+            patch(
+                "controller.host.ControllerApplication", contact_nodes_under_a_change
+            ),
+        ):
+            status, listed = self.request("GET", "/api/v1/nodes")
+        self.assertEqual((200, 2), (status, len(listed["items"])))
+        self.assertTrue(changes, "the change waited for the nodes")
+        [(status, body)] = changes
+        self.assertEqual((503, "controller_loading"), (status, body["error"]["code"]))
+        self.assertEqual([True], health)
+        self.assertFalse(self.request("GET", "/api/health")[1]["loading"])
+        status, _ = self.request("POST", "/api/v1/nodes/spark-1a2b/refresh")
+        self.assertEqual(200, status)
 
     def test_requests_name_the_reason_of_a_failed_reload_until_it_recovers(
         self,
