@@ -324,6 +324,33 @@ class ManagedSSHTransportTests(unittest.TestCase):
         )
         self.assertFalse(observed.stopped_for("anything", 0))
 
+    def test_model_list_that_names_no_model_counts_as_an_empty_one(self) -> None:
+        def observe(body: str):
+            output = _idle_observation(health=404, alias="").replace(
+                "MODELS_B64=", f"MODELS_B64={_b64(body)}"
+            )
+            output += f"\nFOREIGN_ENDPOINTS= 8001={_b64(body)}"
+            transport, _ = _unit_transport(StubExecutor(output))
+            return transport.observe("spark-1")
+
+        empty = observe('{"data": []}')
+        self.assertEqual((), empty.served_aliases)
+        self.assertEqual({}, empty.facts["foreign_endpoints"])
+        self.assertFalse(empty.shows_workload)
+        for body in (
+            '{"object": "list", "data": null}',
+            '{"data": 5}',
+            '{"data": {"id": "model"}}',
+            '{"data": "model"}',
+            '{"data": ["model", null, {"id": 3}, {}]}',
+            "null",
+            "<html></html>",
+            "[" * 100_000,
+            '{"data": ' + "9" * 5_000 + "}",
+        ):
+            with self.subTest(body[:40]):
+                self.assertEqual(empty, observe(body))
+
     def test_host_gpu_process_is_named_without_its_pid(self) -> None:
         output = (
             _idle_observation(alias="")
