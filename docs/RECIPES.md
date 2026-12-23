@@ -106,7 +106,9 @@ defaults the inspect response suggests:
 | `startup_timeout_s` | 2,400 | 120–14,400 (API only) |
 
 For the four vLLM names, `null`, an empty text and `none` all mean that the
-option is not set.
+option is not set. If an older controller prepared a recipe with `none` as
+`tokenizer_mode` or `moe_backend`, its profile never becomes ready: prepare the
+recipe again.
 
 Enable `trust_remote_code` only after reviewing the repository's code: vLLM
 then runs that code on every node.
