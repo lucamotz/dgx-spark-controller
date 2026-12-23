@@ -423,13 +423,17 @@ class UpdateRoutesTests(HTTPTestCase):
             request.result(timeout=5)
         self.assertEqual(code, caught.exception.code)
 
-    def check_while_queuing(self, start: Callable[[UpdateService], object]) -> Future:
-        """Ask for a check at the moment ``start`` queues its update."""
+    def request_while_queuing(
+        self,
+        start: Callable[[UpdateService], object],
+        call: Callable[[UpdateService], object] = UpdateService.start_check,
+    ) -> Future:
+        """Make a ``call``, by default a check, while ``start`` queues its update."""
         service = self.scheduled_service()
-        checks = []
+        requests = []
 
         def queue(_body: dict, *, idempotency_key: str, **_options: object) -> dict:
-            checks.append(self.meanwhile(service, service.start_check))
+            requests.append(self.meanwhile(service, lambda: call(service)))
             self.journal.create_or_get_operation(
                 action=OperationAction.UPDATE,
                 idempotency_key=idempotency_key,
@@ -440,16 +444,16 @@ class UpdateRoutesTests(HTTPTestCase):
 
         with patch.object(self.host.app, "submit_update", queue):
             start(service)
-        return checks[0]
+        return requests[0]
 
     def test_no_check_starts_while_an_update_is_being_queued(self) -> None:
-        check = self.check_while_queuing(
+        check = self.request_while_queuing(
             lambda service: service.submit_update({}, idempotency_key="update-now")
         )
         self.assert_request_refused("update_in_progress", check)
 
     def test_no_check_starts_while_a_due_slot_is_being_queued(self) -> None:
-        check = self.check_while_queuing(UpdateService.tick)
+        check = self.request_while_queuing(UpdateService.tick)
         self.assert_request_refused("update_in_progress", check)
 
     def test_no_update_is_queued_while_a_check_is_starting(self) -> None:
@@ -476,6 +480,32 @@ class UpdateRoutesTests(HTTPTestCase):
             service.start_check()
 
         self.assert_request_refused("update_check_running", updates[0])
+
+    def test_no_helper_install_starts_while_an_update_is_being_queued(self) -> None:
+        install = self.request_while_queuing(
+            lambda service: service.submit_update({}, idempotency_key="update-now"),
+            lambda service: service.install_helper({"password": "correct-horse-7"}),
+        )
+        self.assert_request_refused("update_in_progress", install)
+
+    def test_no_update_starts_while_a_helper_is_installed(self) -> None:
+        service = self.scheduled_service()
+        ops = self.host.current_update_ops()
+        install_helper = ops.install_helper
+
+        def install_meanwhile(node_id: str, password: str) -> None:
+            with self.assertRaises(ApplicationError) as caught:
+                service.submit_update({}, idempotency_key="update-now")
+            self.assertEqual("helper_install_running", caught.exception.code)
+            service.tick()
+            self.assertEqual([], self.journal.list_operations())
+            install_helper(node_id, password)
+
+        with patch.object(ops, "install_helper", install_meanwhile):
+            service.install_helper({"password": "correct-horse-7"})
+        service.tick()
+
+        self.assertEqual(1, len(self.journal.list_operations()))
 
     def test_only_one_of_two_updates_at_once_is_queued(self) -> None:
         service = self.scheduled_service()

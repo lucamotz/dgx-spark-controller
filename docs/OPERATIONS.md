@@ -177,7 +177,8 @@ starts from the Updates page or from the [schedule](#update-schedule), and
 holds the cluster lease and every node lease from its first check to its
 end. While it is queued or running, another update and a recipe prepare are
 refused with `update_in_progress`; while a check runs, an update is refused
-with `update_check_running`. Nodes need no Internet access: every download
+with `update_check_running`, and during a helper install with
+`helper_install_running`. Nodes need no Internet access: every download
 goes through the [update relay](#update-relay).
 
 ```mermaid
@@ -322,7 +323,7 @@ The schedule is a set of weekdays and one local time of the controller host.
 The update service looks every 30 seconds for a due slot and submits one
 `update` operation per slot (idempotency key
 `scheduled-update-<yyyymmddTHHMM>Z` in UTC, requester `schedule`); while a
-check runs it waits for the next look. A slot starts only while the
+check or a helper install runs it waits for the next look. A slot starts only while the
 controller runs within one hour after it, and never when the settings were
 saved after it, so the controller host must be running and awake then; a
 missed slot is skipped. While an update runs, the controller holds a macOS

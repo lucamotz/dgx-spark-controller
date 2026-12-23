@@ -11,9 +11,10 @@ on the lifecycle worker of the current
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import threading
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from datetime import datetime
 from typing import Any
 
@@ -71,6 +72,7 @@ class UpdateService:
         self._checked_at: str | None = None
         self._checking = False
         self._check_error: str | None = None
+        self._helper_installs = 0
         self._schedule_error: str | None = None
         # The newest finished update whose effects the cached facts reflect.
         self._settled_update: str | None = None
@@ -157,7 +159,7 @@ class UpdateService:
         idempotency_key: str,
         requester: str | None = None,
     ) -> dict[str, Any]:
-        """Queue an update unless a check holds the nodes' relay port."""
+        """Queue an update unless a check or a helper install is running."""
         app = self._app()
         if app is None:
             raise _setup_required()
@@ -167,6 +169,13 @@ class UpdateService:
                     "update_check_running",
                     "An update check is running.",
                     "Wait for the check to finish, then start the update.",
+                    status=409,
+                )
+            if self._helper_installs:
+                raise ApplicationError(
+                    "helper_install_running",
+                    "The update helper is being installed.",
+                    "Wait for the installation to finish, then start the update.",
                     status=409,
                 )
             return app.submit_update(
@@ -191,7 +200,6 @@ class UpdateService:
     def install_helper(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Install the helper on the given nodes, or on every node that lacks it."""
         app, ops = self._require_configured()
-        _require_no_update(app)
         if set(body) - {"password", "node_ids"}:
             raise ApplicationError(
                 "invalid_request",
@@ -225,22 +233,35 @@ class UpdateService:
                 status=404,
             )
         results = []
-        for node_id in node_ids:
-            try:
-                ops.install_helper(node_id, password)
-                results.append({"node_id": node_id, "state": "installed"})
-            except UpdateNodeError as error:
-                results.append(
-                    {
-                        "node_id": node_id,
-                        "state": "failed",
-                        "code": error.code,
-                        "message": safe_text(error.message),
-                    }
-                )
+        with self._installing_helper(app):
+            for node_id in node_ids:
+                try:
+                    ops.install_helper(node_id, password)
+                    results.append({"node_id": node_id, "state": "installed"})
+                except UpdateNodeError as error:
+                    results.append(
+                        {
+                            "node_id": node_id,
+                            "state": "failed",
+                            "code": error.code,
+                            "message": safe_text(error.message),
+                        }
+                    )
         del password
         self._probe(ops, node_ids or app.nodes)
         return {"results": results, "updates": self.overview()}
+
+    @contextlib.contextmanager
+    def _installing_helper(self, app: ControllerApplication) -> Iterator[None]:
+        """Keep updates from starting while the body replaces helpers."""
+        with self._mutex:
+            _require_no_update(app)
+            self._helper_installs += 1
+        try:
+            yield
+        finally:
+            with self._mutex:
+                self._helper_installs -= 1
 
     def _require_configured(self) -> tuple[ControllerApplication, UpdateNodeOps]:
         app, ops = self._app(), self._node_ops()
@@ -336,8 +357,8 @@ class UpdateService:
         if slot is None or app is None:
             return
         with self._mutex:
-            if self._checking:
-                # The check holds the nodes' relay port; retry next tick.
+            if self._checking or self._helper_installs:
+                # Either one is in the update's way; retry next tick.
                 return
             try:
                 app.submit_update(

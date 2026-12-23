@@ -324,7 +324,8 @@ They appear in event messages only.
 Updates page requests fail with `invalid_schedule` (weekdays or time),
 `invalid_update_source` (source or directory), `invalid_sudo_password`,
 `update_in_progress` (an update is queued or running), `update_check_running`
-(an update was requested during a check) or `updates_unavailable`.
+(an update was requested during a check), `helper_install_running` (an update
+was requested during a helper install) or `updates_unavailable`.
 `invalid_update_settings` appears only in `settings_error`, for a settings
 file that cannot be read. A helper install reports per node
 `sudo_authentication_failed` (wrong password, or the user may not use
