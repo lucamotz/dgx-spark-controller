@@ -203,6 +203,7 @@ class ParseLinkTests(unittest.TestCase):
             "https://user@huggingface.co/Qwen/Qwen3-8B",
             "https://huggingface.co:443/Qwen/Qwen3-8B",
             "https://huggingface.co:8080/Qwen/Qwen3-8B",
+            "https://[huggingface.co/Qwen/Qwen3-8B",
             "https://huggingface.co/Qwen/Qwen3-8B/discussions/3",
             "https://huggingface.co/Qwen/Qwen3-8B/settings",
             "https://huggingface.co/Qwen/Qwen3-8B/tree",
