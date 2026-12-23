@@ -37,14 +37,14 @@ async function openRecipes(routes) {
     "POST /recipes": {},
     ...routes,
   });
-  const nodes = ["spark-a", "spark-b"].map((id) => normalizeNode(nodeResource(id)));
+  const state = { nodes: ["spark-a", "spark-b"].map((id) => normalizeNode(nodeResource(id))), setup: {} };
   const failures = [];
-  mountRecipes(root, { state: { nodes }, toast: (message, tone) => { if (tone === "danger") failures.push(message); }, refresh() {} });
+  mountRecipes(root, { state, toast: (message, tone) => { if (tone === "danger") failures.push(message); }, refresh() {} });
   await refreshRecipes();
   await settle();
   const act = (action) => root.querySelector(`[data-recipe-action="${action}"]`);
   const save = async () => { act("save").click(); await settle(); return requests.findLast(([route]) => route === "POST /recipes")[1]; };
-  return { page, root, requests, failures, act, save };
+  return { page, root, state, requests, failures, act, save };
 }
 
 // The releases are loaded once and then kept, so this test comes first.
@@ -245,4 +245,12 @@ test("a form that stays open after a failed inspection is saved for its own mode
   await settle();
   assert.equal((await save()).model_link, `Qwen/Qwen3-8B@${recipe.model.revision}`);
   assert.equal(root.querySelector("#recipe-link").value, "org/other");
+});
+
+test("a prepared recipe can be loaded once the first snapshot is there", async () => {
+  const { state, act } = await openRecipes({ "GET /recipes": { items: [{ ...recipe, status: "prepared", profile_id: "r-1" }] } });
+  assert.equal(act("load").disabled, false);
+  state.setup = null;
+  await refreshRecipes();
+  assert.equal(act("load").disabled, true);
 });

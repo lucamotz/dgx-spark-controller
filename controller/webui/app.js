@@ -226,13 +226,14 @@ async function controllerLoaded() {
 
 async function loadSnapshot({ quiet = false } = {}) {
   if (state.syncing) return;
+  const first = !state.setup;
   state.syncing = true;
   if (!quiet) {
     setApiStatus("loading", "Syncing");
     elements.refreshButton.classList.add("is-spinning");
   }
   try {
-    if (!state.setup) await controllerLoaded();
+    if (first) await controllerLoaded();
     applySnapshot(await apiFetch("/bootstrap"));
   } catch (error) {
     setApiStatus("error", "Controller offline");
@@ -259,7 +260,9 @@ async function loadSnapshot({ quiet = false } = {}) {
   }
   elements.dashboardLoadButton.disabled = false;
   elements.recoverButton.disabled = false;
+  elements.copySupport.disabled = false;
   renderAll();
+  if (first && state.page === "recipes") refreshRecipes(); // It was drawn without the nodes.
   watchActiveOperation();
 }
 

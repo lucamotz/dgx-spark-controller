@@ -496,7 +496,7 @@ function renderRecipe(recipe) {
         <button class="text-button" type="button" data-recipe-action="copy" data-recipe="${id}">Edit as new</button>
         <button class="text-button" type="button" data-recipe-action="delete" data-recipe="${id}" ${busy ? "disabled" : ""}>Delete</button>
         ${status === "prepared" && recipe.profile_id
-          ? `<button class="button button-primary" type="button" data-recipe-action="load" data-recipe="${id}">Load…</button>`
+          ? `<button class="button button-primary" type="button" data-recipe-action="load" data-recipe="${id}" ${ctx.state.setup ? "" : "disabled"}>Load…</button>`
           : `<button class="button button-secondary" type="button" data-recipe-action="prepare" data-recipe="${id}" ${busy ? "disabled" : ""}>${status === "preparing" ? "Preparing…" : "Prepare"}</button>`}
       </div>
     </article>`;
