@@ -465,6 +465,18 @@ esac""",
         memory = next(check for check in checks if check.name == "memory")
         self.assertTrue(memory.message.startswith("memory check deferred"))
 
+    def test_preflight_refuses_a_runtime_of_another_version(self) -> None:
+        preflight = _preflight_output(
+            RUNTIME_VERSION_B64=_b64("version: 10035 (a1b2c3d4e)")
+        )
+        transport, _ = _unit_transport(StubExecutor(preflight, _idle_observation()))
+
+        checks = transport.preflight("spark-1", unit_spec(), SINGLE)
+
+        passed = {check.name: check.passed for check in checks}
+        self.assertIs(False, passed["runtime_revision"])
+        self.assertIs(False, passed["runtime_commit"])
+
     def test_preflight_enforces_the_swap_limit_of_the_profile(self) -> None:
         for spec, assignment, limit in (
             (unit_spec(), SINGLE, 1024**3),
