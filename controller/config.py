@@ -60,6 +60,9 @@ _GIT_COMMIT_RE = re.compile(r"[0-9a-fA-F]{40}|[0-9a-fA-F]{64}")
 _RELATIVE_PATH_RE = re.compile(
     r"[A-Za-z0-9_][A-Za-z0-9._-]{0,99}(?:/[A-Za-z0-9_][A-Za-z0-9._-]{0,99}){0,15}\Z"
 )
+# Half of a character outside the basic plane, such as an emoji. JSON can escape it,
+# but UTF-8 cannot encode it, so it fails in a command, a file or an answer.
+_LONE_SURROGATE_RE = re.compile(r"[\ud800-\udfff]")
 _REQUIRED: Any = object()  # sentinel: read the key without a default
 
 
@@ -108,7 +111,16 @@ def _string(value: Any, path: str) -> str:
         _invalid(path, "expected a string")
     if not value.strip():
         _invalid(path, "must not be empty")
+    if _LONE_SURROGATE_RE.search(value):
+        _invalid(path, "contains an incomplete character, such as half an emoji")
     return value
+
+
+def _display_name(value: Any, path: str) -> str:
+    """Return text that is only shown; earlier versions saved half an emoji in it."""
+    if isinstance(value, str):
+        value = _LONE_SURROGATE_RE.sub("?", value)
+    return _string(value, path)
 
 
 def _boolean(value: Any, path: str) -> bool:
@@ -361,7 +373,7 @@ def _parse_node(value: Any, path: str, *, seen: set[str]) -> NodeConfig:
         return NodeConfig(
             schema_version=NODE_SCHEMA_VERSION,
             node_id=node_id,
-            display_name=node.string("display_name"),
+            display_name=node.parse("display_name", _display_name),
             ssh=node.parse("ssh", _parse_ssh),
             management_address=node.string("management_address"),
             cluster_addresses=node.strings("cluster_addresses", []),
@@ -427,7 +439,7 @@ def _parse_local_image(value: Any, path: str, *, seen: set[str]) -> LocalImage:
     features = image.array("features", _local_image_feature, [])
     return LocalImage(
         image_id=image_id,
-        display_name=image.string("display_name"),
+        display_name=image.parse("display_name", _display_name),
         release_tag=image.string("release_tag"),
         base_image=image.string("base_image"),
         context=image.parse("context", _relative_path),
@@ -473,7 +485,7 @@ def _parse_artifact(value: Any, path: str) -> ModelArtifact:
     with _domain_errors(path):
         return ModelArtifact(
             artifact_id=artifact.parse("artifact_id", _id),
-            display_name=artifact.string("display_name"),
+            display_name=artifact.parse("display_name", _display_name),
             format=artifact.enum("format", ArtifactFormat),
             primary_path=artifact.parse("primary_path", _absolute_path),
             required_files=required_files,
@@ -837,7 +849,7 @@ def parse_profile_document(value: Any) -> ModelProfile:
             schema_version=PROFILE_SCHEMA_VERSION,
             profile_id=profile_id,
             revision=profile.integer("revision", 1, minimum=1),
-            display_name=profile.string("display_name"),
+            display_name=profile.parse("display_name", _display_name),
             artifact=profile.parse("artifact", _parse_artifact),
             api_alias=api_alias,
             backend=profile.enum("backend", Backend),
@@ -879,6 +891,10 @@ def _load_json(path: Path) -> Any:
             ErrorCode.CONFIG_INVALID_JSON,
             str(path),
             f"invalid JSON at line {exc.lineno}, column {exc.colno}",
+        ) from exc
+    except ValueError as exc:
+        raise ConfigError(
+            ErrorCode.CONFIG_INVALID_JSON, str(path), "a number has too many digits"
         ) from exc
     except RecursionError:
         raise ConfigError(

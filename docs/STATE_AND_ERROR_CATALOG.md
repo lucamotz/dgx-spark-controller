@@ -95,7 +95,7 @@ carry `schedule`.
 | `config-schema-unsupported` | unsupported `schema_version` | migrate explicitly |
 | `config-unknown-key` | fail-closed key rejection | remove the key, or implement it with tests and docs |
 | `config-missing-key` | required key absent | add the field |
-| `config-invalid-value` | wrong type, range, path or enum | correct the value |
+| `config-invalid-value` | wrong type, range, path or enum, or an incomplete character such as half an emoji | correct the value |
 | `duplicate-id` | node or profile ID collision | assign a unique ID |
 | `config_invalid` | only in `setup.config_error`: each file is valid, but the controller cannot use them together, for example two `independent` endpoints for one node | correct the profile |
 

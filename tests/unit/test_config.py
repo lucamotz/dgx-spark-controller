@@ -141,6 +141,50 @@ class ConfigContractTests(unittest.TestCase):
         data = {"schema_version": 1, "images": [image, image]}
         self.assert_rejected(parse_local_images_document, data, ErrorCode.DUPLICATE_ID)
 
+    def test_half_an_emoji_is_replaced_in_a_name_and_refused_elsewhere(self):
+        half = "Lab \ud83d"
+        nodes, profile = _json(NODES_PATH), _json(PROFILE_PATH)
+        nodes["nodes"][0]["display_name"] = half
+        profile["display_name"] = profile["artifact"]["display_name"] = half
+        images = _json(LOCAL_IMAGES_PATH)
+        images["images"][0]["display_name"] = half
+        parsed = parse_profile_document(profile)
+        for record in (
+            *parse_nodes_document(nodes),
+            parsed,
+            parsed.artifact,
+            parse_local_images_document(images)[0],
+        ):
+            with self.subTest(type(record).__name__):
+                self.assertEqual("Lab ?", record.display_name)
+
+        for parse, path, keys in (
+            (parse_nodes_document, NODES_PATH, ("nodes", 0, "management_address")),
+            (parse_nodes_document, NODES_PATH, ("nodes", 0, "ssh", "user")),
+            (parse_profile_document, PROFILE_PATH, ("runner", "working_directory")),
+            (
+                parse_profile_document,
+                PROFILE_PATH,
+                ("runner", "required_environment", "MODEL_REVISION"),
+            ),
+        ):
+            with self.subTest(keys):
+                data = _json(path)
+                parent = data
+                for key in keys[:-1]:
+                    parent = parent[key]
+                parent[keys[-1]] += "\ud83d"
+                self.assert_rejected(parse, data, ErrorCode.CONFIG_INVALID_VALUE)
+
+    def test_a_number_with_too_many_digits_names_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "local-images.json"
+            path.write_text('{"schema_version": ' + "1" * 5_000 + "}")
+            with self.assertRaises(ConfigError) as context:
+                load_local_images(path)
+        self.assertEqual(ErrorCode.CONFIG_INVALID_JSON, context.exception.code)
+        self.assertIn(str(path), str(context.exception))
+
     def test_a_byte_order_mark_is_accepted(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "nodes.json"
