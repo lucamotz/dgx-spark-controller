@@ -286,6 +286,22 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertEqual(OperationState.SUCCEEDED, operation.state)
         self.assertIn(("node-b", "reboot"), self.updates.calls)
 
+    def test_an_unexpected_error_leaves_its_traceback_but_no_secret_in_the_log(
+        self,
+    ) -> None:
+        def broken_reboot(*_args):
+            raise RuntimeError("HF_TOKEN=abc123")
+
+        self.updates.reboot = broken_reboot
+
+        with self.assertLogs("controller", "ERROR") as logs:
+            operation = self.update()
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("internal_error", operation.error_code)
+        self.assertIn("in broken_reboot", logs.output[0])
+        self.assertNotIn("abc123", logs.output[0])
+
     def test_node_that_never_returns_needs_attention_and_restores_nothing(
         self,
     ) -> None:
@@ -341,6 +357,7 @@ class ClusterUpdateTests(LifecycleTestCase):
         locked = sqlite3.OperationalError("database is locked")
         for failure in (
             failing_call(self.transport, "stop", KeyError("node-b"), number=2),
+            failing_call(self.transport, "stop", OSError("no process"), number=2),
             failing_call(self.journal, "save_deployment", locked),
         ):
             with self.subTest(failure=failure), failure:
@@ -356,6 +373,7 @@ class ClusterUpdateTests(LifecycleTestCase):
         locked = sqlite3.OperationalError("database is locked")
         for failure in (
             failing_call(self.transport, "completion_canary", KeyError("node-a")),
+            failing_call(self.transport, "completion_canary", OSError("no process")),
             # The stop saves it once, the restore before and after the start.
             failing_call(self.journal, "save_deployment", locked, number=3),
         ):

@@ -66,7 +66,11 @@ from controller.quality_watch import (
     describe_degradation,
     evidence_to_judge_again,
 )
-from controller.resources import operation_deployment_id, safe_text
+from controller.resources import (
+    operation_deployment_id,
+    redacted_traceback,
+    safe_text,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -410,9 +414,9 @@ class DeploymentWatchdog:
         while not self._stop.wait(PROBE_SECONDS):
             try:
                 self.tick()
-            except Exception:
+            except Exception as error:
                 # The watchdog must outlive one bad tick (e.g. a reload).
-                logger.exception("watchdog tick failed")
+                logger.error("watchdog tick failed:\n%s", redacted_traceback(error))
 
 
 def _submit_report(
