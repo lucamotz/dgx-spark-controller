@@ -71,9 +71,8 @@ environment so it can read `config.json` and the shard headers, and run
   digest and stores the immutable reference
   `vllm/vllm-openai@sha256:<digest>`. A release without an arm64 image fails
   with `runtime_image_unavailable`.
-- **CUDA build.** `default` or `cu129` in the UI; the API also accepts
-  `cu130`. These map to the image tags `vX.Y.Z`, `vX.Y.Z-cu129` and
-  `vX.Y.Z-cu130`.
+- **CUDA build.** `default`, `cu129` or `cu130`. These map to the image tags
+  `vX.Y.Z`, `vX.Y.Z-cu129` and `vX.Y.Z-cu130`.
 - **Local image.** Instead of a release, a draft can name an operator-pinned
   local image by its id; see [Local images](#local-images).
 - **Nodes.** One to eight configured nodes, one rank per node; the

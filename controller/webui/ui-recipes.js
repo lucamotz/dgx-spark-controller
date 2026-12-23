@@ -46,7 +46,7 @@ const NAME_SETTINGS = [
 ];
 const KV_DTYPES = ["auto", "fp8", "fp8_e4m3", "fp8_e5m2"];
 const PARALLELISM_MODES = ["tensor", "expert"];
-const CUDA_VARIANTS = ["default", "cu129"];
+const CUDA_VARIANTS = ["default", "cu129", "cu130"];
 
 const STATUS_TONES = { prepared: "success", preparing: "working", deleting: "working", failed: "danger" };
 

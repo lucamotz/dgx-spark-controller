@@ -80,6 +80,16 @@ test("a copied recipe shows and keeps a release that is not in the list", async 
   act("discard").click();
 });
 
+test("a copied recipe shows and keeps each CUDA build that the controller accepts", async () => {
+  for (const cuda of ["default", "cu129", "cu130"]) {
+    const old = { ...recipe, runtime: { ...recipe.runtime, cuda_variant: cuda } };
+    const { root, act, save } = await openRecipes({ "GET /recipes": { items: [old] } });
+    act("copy").click();
+    assert.equal(root.querySelector(`[data-recipe-field="cuda_variant"]`).value, cuda);
+    assert.equal((await save()).cuda_variant, cuda);
+  }
+});
+
 test("a copied recipe uses only nodes that are still configured", async () => {
   const old = { ...recipe, node_count: 2, placement: { node_ids: ["spark-gone", "spark-b"], head_node_id: "spark-gone" } };
   const { root, act, save } = await openRecipes({ "GET /recipes": { items: [old] } });

@@ -96,7 +96,7 @@ of a generated profile is its provenance, for example
   (at most eight) for each placement, Engram variant included, or *cannot be
   estimated* when a size is unknown.
 - The form offers the release list (stable releases, with retry on error), a
-  CUDA build (`default`, `cu129`), served model name, recipe name, node
+  CUDA build (`default`, `cu129`, `cu130`), served model name, recipe name, node
   checkboxes with a head-node choice for multi-node placements, the bounded
   settings prefilled with the controller's create-time defaults
   (`suggested.settings`), and toggles for prefix caching, eager mode and trust
