@@ -106,12 +106,12 @@ test("an emptied field stays empty, and shows a default that is filled in later"
   await refreshSetup();
   assert.equal(field("port").value, "");
   assert.ok(page.activeElement === field("port"));
-  await run("host-keys");
-  assert.deepEqual(requests.at(-1), ["POST /setup/host-keys", { host: "192.0.2.10", port: 22 }]);
   enter(field("user"), "");
   await refreshSetup();
   assert.equal(field("user").value, "operator");
   assert.ok(page.activeElement === field("user"));
+  await run("identify");
+  assert.deepEqual(requests.at(-1), ["POST /setup/identify", { host: "192.0.2.10", port: 22, user: "operator", key_id: "key-1" }]);
 });
 
 test("each known_hosts comparison has its own note", () => {

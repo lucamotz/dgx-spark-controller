@@ -38,12 +38,13 @@ async function openRecipes(routes) {
     ...routes,
   });
   const nodes = ["spark-a", "spark-b"].map((id) => normalizeNode(nodeResource(id)));
-  mountRecipes(root, { state: { nodes }, toast() {}, refresh() {} });
+  const failures = [];
+  mountRecipes(root, { state: { nodes }, toast: (message, tone) => { if (tone === "danger") failures.push(message); }, refresh() {} });
   await refreshRecipes();
   await settle();
   const act = (action) => root.querySelector(`[data-recipe-action="${action}"]`);
   const save = async () => { act("save").click(); await settle(); return requests.findLast(([route]) => route === "POST /recipes")[1]; };
-  return { page, root, requests, act, save };
+  return { page, root, requests, failures, act, save };
 }
 
 test("a preparing recipe shows one progress bar per node", () => {
@@ -141,6 +142,16 @@ test("the field in use shows the new model once its inspection has answered", as
   assert.ok(page.activeElement === alias());
   const { model_link, served_alias } = await save();
   assert.deepEqual({ model_link, served_alias }, { model_link: "org/model-b", served_alias: "model-b" });
+});
+
+test("typing while a recipe is saved does not touch the closed form", async () => {
+  const { root, failures, act } = await openRecipes({});
+  act("copy").click();
+  act("save").click();
+  enter(root.querySelector(`[data-recipe-field="served_alias"]`), "too-late");
+  await settle();
+  assert.equal(root.querySelector("#recipe-form"), null);
+  assert.deepEqual(failures, []);
 });
 
 test("a form that stays open after a failed inspection is saved for its own model", async () => {

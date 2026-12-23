@@ -270,8 +270,6 @@ function onChange(event) {
     render();
   } else if (field.id === "setup-replace") {
     wizard.replace = field.checked;
-  } else {
-    updateField(field);
   }
 }
 

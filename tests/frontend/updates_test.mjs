@@ -95,3 +95,25 @@ test("the refresh during a check keeps the focus and the typed password", async 
   await refresh();
   assert.equal(page.activeElement?.attributes.value, "directory");
 });
+
+test("the directory shown after a save is the one that the next save sends", async () => {
+  const root = openPage(`<section id="page-updates"></section>`).querySelector("#page-updates");
+  const overview = (directory) => ({
+    nodes: [node], checking: false, checked_at: null, check_error: null, active_operation_id: null, last_operation: null,
+    settings: { enabled: false, weekdays: ["sun"], time: "03:00", source: "directory", directory },
+    settings_error: null, schedule_error: null, next_run_at: null, timezone: "CET",
+  });
+  const requests = answerWith({ "GET /updates": overview("/mirror"), "POST /updates/settings": ({ directory }) => overview(directory) });
+  mountUpdates(root, { state: { page: "updates" }, toast() {} });
+  await refreshUpdates();
+  const directory = () => root.querySelector(`[data-updates-field="directory"]`);
+  const save = () => root.querySelector(`[data-updates-action="save"]`).click();
+  enter(directory(), "/mirror/a");
+  save();
+  enter(directory(), "/mirror/ab");
+  await settle();
+  const shown = directory().value;
+  save();
+  await settle();
+  assert.equal(requests.at(-1)[1].directory, shown);
+});

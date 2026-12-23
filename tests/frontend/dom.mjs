@@ -129,7 +129,11 @@ class Element {
 
   removeAttribute(name) { delete this.attributes[name]; }
 
-  focus() { if (!this.disabled) globalThis.document.focused = this; }
+  focus() {
+    if (this.disabled || globalThis.document.focused === this) return;
+    blur();
+    globalThis.document.focused = this;
+  }
 
   select() {}
 
@@ -151,11 +155,20 @@ class Element {
   }
 }
 
+// Takes the focus away. A text field that was typed in sends its change event only then.
+function blur() {
+  const { document } = globalThis;
+  const field = document.focused;
+  document.focused = null;
+  if (!field?.edited) return;
+  field.edited = false;
+  field.dispatch("change");
+}
+
 // A removed element loses the focus, and does not get it back when it returns.
 function detach(node) {
   if (!(node instanceof Element)) return;
-  const { document } = globalThis;
-  if (node.contains(document.focused)) document.focused = null;
+  if (node.contains(globalThis.document.focused)) blur();
   node.parent = null;
 }
 
@@ -187,8 +200,9 @@ export function openPage(markup) {
 export function enter(field, text) {
   field.focus();
   field.value = text;
+  field.edited = field.tagName !== "SELECT";
   field.dispatch("input");
-  if (field.tagName === "SELECT") field.dispatch("change");
+  if (!field.edited) field.dispatch("change");
 }
 
 export function check(box, checked) {

@@ -286,7 +286,6 @@ function onChange(event) {
   }
   if (field.matches("[data-recipe-runtime]")) selectRuntime(field.value);
   else if (field.matches("[data-recipe-node]")) toggleNode(field.dataset.recipeNode, field.checked);
-  else updateField(field);
   if (field.tagName === "SELECT" || field.type === "checkbox") render();
 }
 

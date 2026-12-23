@@ -48,8 +48,8 @@ export function mountUpdates(element, context) {
   root = element;
   ctx = context;
   root.addEventListener("click", onClick);
-  root.addEventListener("change", onField);
-  root.addEventListener("input", onField);
+  root.addEventListener("change", (event) => { if (event.target.type === "radio") render(); });
+  root.addEventListener("input", (event) => updateField(event.target));
 }
 
 export async function refreshUpdates() {
@@ -194,16 +194,13 @@ function onClick(event) {
   else if (action === "open-operation") ctx.selectOperation(button.dataset.operation);
 }
 
-// Bound to both input and change, so every branch must be idempotent.
-function onField(event) {
-  const field = event.target;
+function updateField(field) {
   const { updatesDay: day, updatesField: key } = field.dataset;
   const { form } = page;
   if (day) form.weekdays = field.checked ? [...new Set([...form.weekdays, day])] : form.weekdays.filter((item) => item !== day);
   else if (key) form[key] = field.type === "checkbox" ? field.checked : field.value;
   else return;
   page.dirty = true;
-  if (event.type === "change" && field.type === "radio") render();
 }
 
 /* The active update, else the last one. The overview may not carry an active

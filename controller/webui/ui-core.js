@@ -349,7 +349,8 @@ function sameValue(field, other) {
  * keeps the focus. A text field also keeps its element, and so the caret and a
  * half-typed number, unless the page's state now has another value for it or
  * locks it: the page always shows what it will send. The state therefore has to
- * follow every input event. */
+ * follow every input event, but not the change event of a text field: a browser
+ * can send that one while the field is removed, after the state has changed. */
 export function redraw(root, markup) {
   const used = root.contains(document.activeElement) ? document.activeElement : null;
   root.innerHTML = markup;
