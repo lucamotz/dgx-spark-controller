@@ -162,6 +162,20 @@ class LoadAndUnloadTests(LifecycleTestCase):
             [event["message"] for event in resource["events"]],
         )
 
+    def test_failed_restart_of_an_unhealthy_deployment_keeps_its_record(self) -> None:
+        self.load_ready(spec("dep-a"))
+        self.transport.node("node-a").endpoint_healthy = False
+        self.transport.node("node-a").canary_completion_tokens = 0
+
+        operation = self.load(spec("dep-a", canary=CANARY))
+
+        self.assertEqual(OperationState.FAILED, operation.state)
+        self.assertEqual("restored", operation.result["rollback"])
+        self.assertTrue(
+            self.transport.observe("node-a").ready_for("dep-a", "dep-a-alias")
+        )
+        self.assertEqual(("ready", "ready"), self.journaled_states("dep-a"))
+
     def test_unmanaged_process_is_never_stopped_by_switch(self) -> None:
         self.transport.seed_deployment(
             "node-a", deployment_id="foreign", alias="foreign", managed=False
@@ -537,13 +551,37 @@ class ClusterPlacementTests(LifecycleTestCase):
             )
 
 
+class LostStopAnswer(FakeNodeTransport):
+    """Loses the answer of the first stop, after or before it takes effect."""
+
+    def __init__(self, nodes, *, takes_effect: bool) -> None:
+        super().__init__(nodes)
+        self.takes_effect = takes_effect
+        self.answer_lost = False
+
+    def stop(self, node_id, deployment_id, **options):
+        if self.answer_lost:
+            return super().stop(node_id, deployment_id, **options)
+        self.answer_lost = True
+        if self.takes_effect:
+            super().stop(node_id, deployment_id, **options)
+        return CommandResult(False, "SSH timed out", "ssh_execution_failed")
+
+    def start(self, node_id, spec, assignment):
+        if self.node(node_id).active_deployment_id:
+            # The start scripts never replace or adopt an existing container.
+            return CommandResult(False, "container already exists", "boom")
+        return super().start(node_id, spec, assignment)
+
+
 class CrossPlacementSwitchTests(LifecycleTestCase):
     """A switch replaces a deployment on every node it uses, never on part."""
 
     def setUp(self) -> None:
         super().setUp()
         self.use_transport(FakeNodeTransport(fake_nodes("node-a", "node-b")))
-        self.load_ready(spec("tp", *HEAD_AND_WORKER, post_stop_free=32))
+        self.cluster = spec("tp", *HEAD_AND_WORKER, post_stop_free=32)
+        self.load_ready(self.cluster)
         self.loaded_calls = len(self.transport.calls)
         self.single = spec("single", post_stop_free=32)
 
@@ -617,6 +655,71 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
             self.assertEqual("tp", self.transport.observe(node_id).deployment_id)
         self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
         self.assertEqual(("stopped", "failed"), self.journaled_states("single"))
+
+    def test_lost_stop_answer_restores_the_replaced_deployment(self) -> None:
+        for takes_effect in (True, False):
+            with self.subTest(takes_effect=takes_effect):
+                self.use_transport(
+                    LostStopAnswer(
+                        fake_nodes("node-a", "node-b"), takes_effect=takes_effect
+                    )
+                )
+                self.load_ready(self.cluster)
+                before = len(self.transport.calls)
+
+                operation = self.load(self.single)
+
+                self.assertEqual(OperationState.FAILED, operation.state)
+                self.assertEqual("ssh_execution_failed", operation.error_code)
+                self.assertEqual("restored", operation.result["rollback"])
+                self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+                for assignment in self.cluster.assignments:
+                    self.assertTrue(
+                        self.transport.observe(assignment.node_id).ready_for_assignment(
+                            assignment, self.cluster
+                        )
+                    )
+                # A deployment the stop did not reach keeps serving.
+                self.assertEqual(
+                    takes_effect,
+                    ("start", "node-a", "tp") in self.changes_since(before),
+                )
+                self.unload("tp")
+
+    def test_unproven_stop_leaves_the_replaced_deployment_unknown(self) -> None:
+        def lose_the_node(node_id, *_args, **_options):
+            self.transport.node(node_id).reachable = False
+            return CommandResult(False, "SSH connection lost", "ssh_execution_failed")
+
+        with patch.object(self.transport, "stop", lose_the_node):
+            operation = self.load(self.single)
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("rollback_incomplete", operation.error_code)
+        self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+
+    def test_unreleased_memory_restores_the_replaced_deployment(self) -> None:
+        operation = self.load(spec("single", post_stop_free=33))
+
+        self.assertEqual(OperationState.FAILED, operation.state)
+        self.assertEqual("memory_release_unverified", operation.error_code)
+        self.assertEqual("restored", operation.result["rollback"])
+        self.assertNotIn(("start", "node-a", "single"), self.transport.calls)
+        self.assertEqual("tp", self.transport.observe("node-a").deployment_id)
+        self.assertEqual("tp", self.transport.observe("node-b").deployment_id)
+        self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+
+    def test_replaced_deployment_stops_within_its_own_timeout(self) -> None:
+        self.load_ready(replace(self.cluster, stop_timeout_seconds=300))
+
+        with patch.object(
+            self.transport, "stop", side_effect=self.transport.stop
+        ) as stop:
+            self.load_ready(replace(self.single, stop_timeout_seconds=120))
+
+        self.assertEqual(
+            [300, 300], [call.kwargs["timeout_seconds"] for call in stop.mock_calls]
+        )
 
     def test_lease_held_on_the_extra_node_refuses_before_any_mutation(self) -> None:
         other, _ = self.journal.create_or_get_operation(

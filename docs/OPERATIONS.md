@@ -60,8 +60,8 @@ sequenceDiagram
 4. Record the previous placement, including the nodes outside the selection,
    and mark a conflicting managed deployment draining.
 5. Stop the conflicting deployment on every node it uses through its own named
-   unit or pinned stop script, head before workers. Never use a broad process
-   match.
+   unit or pinned stop script and within its own stop timeout, head before
+   workers. Never use a broad process match.
 6. Verify the old process or container is gone, the endpoint is closed, the
    alias is absent, and free memory and swap satisfy both profiles before
    starting anything. Nodes outside the new placement pass the release checks
@@ -78,8 +78,11 @@ sequenceDiagram
     ends in `needs-attention`.
 11. On failure, stop every partially started unit. Restore the previous
     placement on all of its nodes, including those outside the new placement,
-    only if its readiness can be proven again; otherwise end in
-    `needs-attention`.
+    only if its readiness can be proven again; otherwise record it `unknown`
+    and end in `needs-attention`. A failed stop counts as a change, because it
+    may have taken effect before its answer was lost. The restore leaves a
+    deployment that is still ready alone; otherwise it repeats the stops that
+    were not confirmed before it starts any rank.
 
 If preflight observation proves the requested placement is already ready, the
 operation commits without any remote mutation.

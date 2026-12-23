@@ -68,6 +68,8 @@ class _Progress:
     proven: bool = False
     started: list[_Rank] = field(default_factory=list)
     replaced: list[DeploymentSpec] = field(default_factory=list)
+    # Ranks of the replaced deployments that no answer confirmed as stopped.
+    unstopped: list[_Rank] = field(default_factory=list)
 
 
 class OperationOrchestrator:
@@ -401,7 +403,7 @@ class OperationOrchestrator:
         progress.replaced = [
             DeploymentSpec.from_dict(record.spec) for record in conflicts
         ]
-        self._stop_replaced(operation_id, spec, progress)
+        self._stop_replaced(operation_id, progress)
         self._verify_released_before_start(operation_id, spec, progress.replaced)
         self._record_handover(operation_id, spec, progress.replaced)
         progress.mutated = True
@@ -583,9 +585,7 @@ class OperationOrchestrator:
             )
         return record
 
-    def _stop_replaced(
-        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
-    ) -> None:
+    def _stop_replaced(self, operation_id: str, progress: _Progress) -> None:
         """Drain, then stop every rank of each replaced deployment."""
         ranks = _ranks_of(progress.replaced)
         if not ranks:
@@ -607,18 +607,16 @@ class OperationOrchestrator:
             message="Stopping conflicting managed deployments on "
             f"{', '.join(node_ids)}.",
         )
-        for replaced, assignment in sorted(ranks, key=_serving_first):
+        progress.unstopped = sorted(ranks, key=_serving_first)
+        # A stop can take effect and then lose its SSH response.
+        progress.mutated = True
+        for rank in list(progress.unstopped):
             _require_ok(
-                self.transport.stop(
-                    assignment.node_id,
-                    replaced.deployment_id,
-                    timeout_seconds=spec.stop_timeout_seconds,
-                    force=False,
-                ),
+                self._stop_gracefully(rank.spec, rank.assignment.node_id),
                 "Verify the named unit and stop it safely before starting "
                 "another model.",
             )
-            progress.mutated = True
+            progress.unstopped.remove(rank)
             self.heartbeat(operation_id)
 
     def _verify_released_before_start(
@@ -683,22 +681,28 @@ class OperationOrchestrator:
                 code="rollback_started",
                 message="Cleaning up partial deployment and restoring prior placement.",
             )
+            for previous in progress.replaced:
+                self._save_deployment(
+                    operation_id, previous, desired="ready", observed="unknown"
+                )
             self._stop_started_ranks(
                 operation_id, progress.started, problems, label="partial deployment"
             )
             stopped = not problems
             for previous in progress.replaced:
-                self._restore_previous(operation_id, previous)
+                self._restore_previous(operation_id, previous, progress.unstopped)
         except Exception as error:
             # Rollback must report any uncertainty, never hide it.
             problems.append(_as_operation_error(error).message)
 
-        self._save_deployment(
-            operation_id,
-            spec,
-            desired="stopped",
-            observed="failed" if stopped else "unknown",
-        )
+        # A load can restart its own deployment, whose record is settled above.
+        if spec.deployment_id not in {item.deployment_id for item in progress.replaced}:
+            self._save_deployment(
+                operation_id,
+                spec,
+                desired="stopped",
+                observed="failed" if stopped else "unknown",
+            )
         evidence: dict[str, Any] = {}
         if isinstance(original_error, CompletionCanaryFailed):
             evidence["completion_canary"] = original_error.evidence
@@ -725,17 +729,28 @@ class OperationOrchestrator:
             },
         )
 
-    def _restore_previous(self, operation_id: str, spec: DeploymentSpec) -> None:
-        """Start a replaced deployment again, workers first, and prove it ready."""
-        for assignment in sorted(
-            spec.assignments, key=lambda item: (not item.is_worker, item.node_id)
-        ):
-            _require_ok(
-                self.transport.start(assignment.node_id, spec, assignment),
-                "Prior placement restoration failed. Inspect the node before another "
-                "mutation.",
-            )
-        self._verifier.wait_ready(operation_id, spec)
+    def _restore_previous(
+        self, operation_id: str, spec: DeploymentSpec, unstopped: Sequence[_Rank]
+    ) -> None:
+        """Start a replaced deployment again, workers first, and prove it ready.
+
+        One that is still ready, because its stop had no effect, is left alone.
+        """
+        unstopped = [rank for rank in unstopped if rank.spec == spec]
+        if not unstopped or not self._is_ready(spec):
+            for rank in unstopped:
+                # A start refuses a container that still exists. Readiness, not
+                # this answer, decides whether the restart worked.
+                self._stop_gracefully(spec, rank.assignment.node_id)
+            for assignment in sorted(
+                spec.assignments, key=lambda item: (not item.is_worker, item.node_id)
+            ):
+                _require_ok(
+                    self.transport.start(assignment.node_id, spec, assignment),
+                    "Prior placement restoration failed. Inspect the node before "
+                    "another mutation.",
+                )
+            self._verifier.wait_ready(operation_id, spec)
         self._save_deployment(operation_id, spec, desired="ready", observed="ready")
 
     def _run_unload(
@@ -907,6 +922,14 @@ class OperationOrchestrator:
         _require_reachable(observations)
         return observations
 
+    def _is_ready(self, spec: DeploymentSpec) -> bool:
+        return all(
+            self.transport.observe(assignment.node_id).ready_for_assignment(
+                assignment, spec
+            )
+            for assignment in spec.assignments
+        )
+
     def _start_ranks(
         self,
         operation_id: str,
@@ -976,17 +999,20 @@ class OperationOrchestrator:
             except OperationError as error:
                 problems.append(error.message)
 
-    def _stop_escalating(self, spec: DeploymentSpec, node_id: str) -> CommandResult:
-        """Stop one rank gracefully, then by force; both stop only that deployment.
-
-        Force follows at once: the graceful stop has already waited out its timeout.
-        """
-        result = self.transport.stop(
+    def _stop_gracefully(self, spec: DeploymentSpec, node_id: str) -> CommandResult:
+        return self.transport.stop(
             node_id,
             spec.deployment_id,
             timeout_seconds=spec.stop_timeout_seconds,
             force=False,
         )
+
+    def _stop_escalating(self, spec: DeploymentSpec, node_id: str) -> CommandResult:
+        """Stop one rank gracefully, then by force; both stop only that deployment.
+
+        Force follows at once: the graceful stop has already waited out its timeout.
+        """
+        result = self._stop_gracefully(spec, node_id)
         if not result.ok:
             result = self.transport.stop(
                 node_id,
