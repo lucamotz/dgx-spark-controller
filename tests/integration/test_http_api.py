@@ -7,13 +7,14 @@ from __future__ import annotations
 
 import http.client
 import json
+import socket
 import tempfile
 import threading
 import time
 import unittest
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
@@ -187,6 +188,94 @@ class HTTPAPITests(HTTPTestCase):
                 )
                 self.assert_refused(expected, (status, json.loads(raw)))
         self.assertEqual([], self.journal.list_operations())
+
+    def test_a_request_body_is_never_taken_for_the_next_request(self) -> None:
+        text, chunked = "Content-Type: text/plain", "Transfer-Encoding: chunked"
+        json_type, length = "Content-Type: application/json", "Content-Length: {}"
+        for start, *headers in (
+            ("POST /api/v1/deployments", text, length),
+            ("POST /api/v1/deployments", text, length, "Expect: 100-continue"),
+            ("POST /api/v1/deployments", text, chunked),
+            ("POST /api/v1/deployments", json_type, chunked, length),
+            ("POST /api/v1/deployments", json_type, "Content-Length: 65537"),
+            ("POST /api/v1/deployments", json_type, "Content-Length: 1"),
+            ("POST /api/v1/deployments", json_type, "Content-Length: 0", length),
+            ("POST /api/v1/deployments", json_type, "Content-Length: -5"),
+            ("POST /api/v1/deployments", json_type, "Content-Length: many"),
+            ("POST /api/v1/deployments", json_type, f"Content-Length: {'9' * 5000}"),
+            ("POST /api/v1/deployments", json_type),
+            ("POST /api/v1/reconcile", "Content-Length: 0"),
+            ("POST /api/v1/reconcile", "Host: example.org", length),
+            ("POST /api/v1/nope", json_type, length),
+            ("POST /", json_type, length),
+            ("OPTIONS /api/v1/nodes", length),
+            ("PUT /api/v1/nodes", length),
+            ("GET /", length),
+            ("GET /", chunked),
+            ("GET / two", length),
+            ("GET /api/health", length),
+            ("GET /api/v1/nodes", length),
+            ("HEAD /api/v1/nodes", length),
+        ):
+            with self.subTest(start=start, headers=headers):
+                self.assert_answers_once(start, headers)
+
+    def test_an_error_does_not_leave_a_body_for_the_next_request(self) -> None:
+        handler = "controller.server.ControllerRequestHandler._api"
+        headers = ["Content-Length: {}"]
+        with patch(handler, side_effect=RuntimeError):
+            self.assert_answers_once("POST /api/v1/reconcile", headers)
+        # A lost connection gets no answer.
+        with patch(handler, side_effect=ConnectionResetError):
+            self.assert_answers_once("POST /api/v1/reconcile", headers, answers=0)
+
+    def assert_answers_once(
+        self, start: str, headers: list[str], *, answers: int = 1
+    ) -> None:
+        """Send a body that looks like a request; only the first one may count."""
+        host = f"Host: 127.0.0.1:{self.port}"
+        body = "\r\n".join(
+            ("POST /api/v1/reconcile HTTP/1.1", host, "Idempotency-Key: in-a-body")
+        )
+        body += "\r\n\r\n"
+        lines = [f"{start} HTTP/1.1", *headers]
+        if not any(line.startswith("Host:") for line in headers):
+            lines.append(host)
+        head = "\r\n".join(line.replace("{}", str(len(body))) for line in lines)
+        received = b""
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as client:
+            client.sendall(f"{head}\r\n\r\n{body}".encode())
+            # Ends when the server closes the connection.
+            with suppress(ConnectionResetError):
+                while chunk := client.recv(65536):
+                    received += chunk
+        received = received.replace(b"HTTP/1.1 100 Continue\r\n\r\n", b"")
+        self.assertEqual(answers, received.count(b"HTTP/1.1 "), received)
+        self.assertEqual(answers, received.count(b"\r\nConnection: close\r\n"))
+        keys = [record.idempotency_key for record in self.journal.list_operations()]
+        self.assertNotIn("in-a-body", keys)
+
+    def test_a_body_that_is_too_short_is_refused(self) -> None:
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as client:
+            client.sendall(
+                b"POST /api/v1/recover HTTP/1.1\r\nHost: localhost\r\n"
+                b"Content-Type: application/json\r\nContent-Length: 9\r\n\r\n{}"
+            )
+            client.shutdown(socket.SHUT_WR)
+            with client.makefile("rb") as answer:
+                received = answer.read()
+        self.assertIn(b" 400 ", received.splitlines()[0])
+        self.assertIn(b"\r\nConnection: close\r\n", received)
+
+    def test_requests_without_a_body_share_a_connection(self) -> None:
+        connection = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        with closing(connection):
+            connection.connect()
+            used = connection.sock
+            for path in ("/", "/api/health", "/api/v1/nodes", "/api/v1/nope", "/"):
+                connection.request("GET", path)
+                connection.getresponse().read()
+                self.assertIs(used, connection.sock, path)
 
     def test_telemetry_is_cached_read_only_and_marks_simulated_values(self) -> None:
         transport = self.host.app.transport
