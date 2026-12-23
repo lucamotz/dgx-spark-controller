@@ -792,8 +792,11 @@ class OperationOrchestrator:
             for rank in unstopped:
                 # A start refuses a container that still exists. Readiness, not
                 # this answer, decides whether the restart worked.
-                self._stop_gracefully(spec, rank.assignment.node_id)
-            self._verifier.wait_idle(operation_id, spec)
+                node_id = rank.assignment.node_id
+                self._stop_gracefully(spec, node_id)
+                # A rank that may still run must keep the ranks it needs.
+                self._verifier.wait_idle(operation_id, spec, [node_id])
+            self._verifier.wait_idle(operation_id, spec, spec.node_ids)
             for assignment in sorted(
                 spec.assignments, key=lambda item: (not item.is_worker, item.node_id)
             ):

@@ -175,12 +175,14 @@ class PlacementVerifier:
                 ),
             )
 
-    def wait_idle(self, operation_id: str, spec: DeploymentSpec) -> None:
-        """Wait until no model runs on the nodes of ``spec``, which is to restart.
+    def wait_idle(
+        self, operation_id: str, spec: DeploymentSpec, node_ids: Iterable[str]
+    ) -> None:
+        """Wait until no model runs on ``node_ids``, where ``spec`` is to restart.
 
         The start scripts look only for their own container, not for another model.
         """
-        for node_id in spec.node_ids:
+        for node_id in node_ids:
             self._wait_startable(
                 operation_id,
                 spec,

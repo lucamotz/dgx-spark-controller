@@ -139,10 +139,10 @@ class LoadAndUnloadTests(LifecycleTestCase):
                     ),
                 ):
                     if observations:
-                        getattr(verifier, wait)("operation", old)
+                        getattr(verifier, wait)("operation", old, old.node_ids)
                         continue
                     with self.assertRaises(VerificationFailed) as raised:
-                        getattr(verifier, wait)("operation", old)
+                        getattr(verifier, wait)("operation", old, old.node_ids)
                     self.assertEqual("memory_release_unverified", raised.exception.code)
 
     def test_stopped_verification_ignores_stale_exit_evidence(self) -> None:
@@ -887,6 +887,27 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
         self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
         self.assertEqual("rollback_incomplete", operation.error_code)
         self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+
+    def test_rollback_stops_no_worker_whose_head_may_still_run(self) -> None:
+        self.use_transport(self.transport, monotonic=itertools.count().__next__)
+        self.load_ready(replace(self.cluster, stop_timeout_seconds=5))
+
+        stop = self.transport.stop
+
+        def lose_the_head(node_id, *args, **options):
+            if node_id != "node-a":
+                return stop(node_id, *args, **options)
+            self.transport.node(node_id).reachable = False
+            return CommandResult(False, "The node did not answer.", "stop_failed")
+
+        with patch.object(self.transport, "stop", side_effect=lose_the_head) as stops:
+            operation = self.load(self.single)
+
+        self.assertEqual("rollback_incomplete", operation.error_code)
+        self.assertEqual({"node-a"}, {call.args[0] for call in stops.mock_calls})
+        self.transport.node("node-a").reachable = True
+        self.reconcile()
+        self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
 
     def test_replaced_deployment_is_unknown_when_its_rollback_cannot_begin(
         self,
