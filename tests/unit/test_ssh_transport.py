@@ -13,7 +13,13 @@ from unittest.mock import patch
 
 from harness import install_stubs
 
-from controller.transport.ssh import SSHExecutionError, SSHExecutor, SSHNode
+from controller.resources import safe_text
+from controller.transport.ssh import (
+    SSHExecution,
+    SSHExecutionError,
+    SSHExecutor,
+    SSHNode,
+)
 
 
 class SSHTransportTests(unittest.TestCase):
@@ -72,6 +78,109 @@ class SSHTransportTests(unittest.TestCase):
             self.executor().run_script(
                 "spark-1", "false\n", timeout_seconds=5, check=True
             )
+
+    def _failed_script(self, returncode: int, stdout: str, stderr: str) -> SSHExecution:
+        completed = CompletedProcess([], returncode, stdout, stderr)
+        with patch("controller.transport.ssh.subprocess.run", return_value=completed):
+            return self.executor().run_script("spark-1", "x", timeout_seconds=5)
+
+    def test_a_connection_never_made_names_the_node_and_the_reason(self) -> None:
+        refused = "SSH is not accepting connections on this host and port."
+        silent = "The node did not answer on the network."
+        own = "The controller host's own network is down or has no usable address."
+        connect = "ssh: connect to host 192.0.2.10 port 22:"
+        for stderr, reason in (
+            (f"{connect} Connection refused", refused),
+            (f"{connect} Operation timed out", silent),
+            (f"{connect} Network is down", own),
+            (f"{connect} Can't assign requested address", own),
+            (
+                "ssh: Could not resolve hostname 192.0.2.10: Name not known",
+                "The host name could not be resolved.",
+            ),
+            (
+                "Connection timed out during banner exchange\r\n"
+                "Connection to 192.0.2.10 port 22 timed out",
+                silent,
+            ),
+            (
+                "kex_exchange_identification: read: Connection reset by peer\r\n"
+                "Connection reset by 192.0.2.10 port 22",
+                "The node closed the SSH connection.",
+            ),
+            (
+                "Authorized use only. Permission denied to others.\r\n"
+                "operator@192.0.2.10: Permission denied (publickey).",
+                "The node rejected this SSH key. Authorise the key on the node first.",
+            ),
+            (
+                "No ED25519 host key is known for [192.0.2.10]:2222 and you have "
+                "requested strict checking.\r\nHost key verification failed.",
+                "The node's SSH host key has not been confirmed yet.",
+            ),
+        ):
+            with self.subTest(stderr):
+                message = f"the SSH connection to node spark-1 failed: {reason}"
+                result = self._failed_script(255, "", stderr + "\r\n")
+                self.assertEqual((255, message), (result.returncode, result.detail))
+                self.assertEqual(message, safe_text(message))
+
+    def test_a_failed_connection_is_not_blamed_on_the_script(self) -> None:
+        stderr = "ssh: connect to host 192.0.2.10 port 22: Connection refused\r\n"
+        failed = CompletedProcess([], 255, "", stderr)
+        with (
+            patch("controller.transport.ssh.subprocess.run", return_value=failed),
+            self.assertRaisesRegex(
+                SSHExecutionError, "^the SSH connection to node spark-1 failed: SSH is"
+            ),
+        ):
+            self.executor().run_script("spark-1", "x", timeout_seconds=5, check=True)
+
+    def test_every_other_failure_keeps_its_own_text(self) -> None:
+        refused = "ssh: connect to host 192.0.2.10 port 22: Connection refused"
+        inner = "ssh: connect to host 192.0.2.101 port 22: Connection refused"
+        for returncode, stdout, stderr in (
+            (1, "", refused),
+            (255, "step 1 done", refused),
+            # A script can end with a failed ssh to another node.
+            (255, "", inner),
+            (255, "", "operator@node-2: Permission denied (publickey)."),
+            (
+                255,
+                "",
+                "curl: (7) connect to 192.0.2.10 port 8888 failed: Connection refused\n"
+                f"{inner}",
+            ),
+            (
+                255,
+                "",
+                "sudo: unable to resolve host 192.0.2.10: Name or service not known\n"
+                f"{inner}",
+            ),
+            # The connection was lost while the script ran.
+            (255, "", "Read from remote host 192.0.2.10: Operation timed out"),
+            (255, "", "Connection to 192.0.2.10 closed by remote host."),
+            (255, "", "Timeout, server 192.0.2.10 not responding."),
+        ):
+            with self.subTest(returncode=returncode, stderr=stderr):
+                result = self._failed_script(returncode, stdout, stderr)
+                self.assertEqual(
+                    (returncode, stderr), (result.returncode, result.detail)
+                )
+
+    def test_a_changed_host_key_keeps_the_warning_of_openssh(self) -> None:
+        warning = (
+            "@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @\r\n"
+            "SHA256:0123456789abcdef.\r\n"
+            "Host key for 192.0.2.10 has changed and you have requested strict "
+            "checking.\r\nHost key verification failed."
+        )
+        for stderr in (
+            warning,
+            f"{warning}\r\noperator@192.0.2.10: Permission denied (publickey).",
+        ):
+            with self.subTest(stderr):
+                self.assertEqual(stderr, self._failed_script(255, "", stderr).detail)
 
     def test_reverse_tunnel_binds_node_loopback_and_ends_with_stdin(self) -> None:
         executor = self.executor()

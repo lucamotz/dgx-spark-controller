@@ -10,6 +10,7 @@ recipe and update node operations hold those allowlists.
 from __future__ import annotations
 
 import os
+import re
 import shlex
 import subprocess
 import tempfile
@@ -22,6 +23,8 @@ from controller.domain import DEFAULT_SSH_PORT
 
 MAX_REMOTE_SCRIPT_BYTES = 64 * 1024
 PIPELINE_POLL_SECONDS = 0.2
+SSH_FAILED = 255  # the exit status of ssh for its own failures
+_HOST_KEY_CHANGED = "remote host identification has changed"
 
 
 class SSHExecutionError(RuntimeError):
@@ -40,6 +43,56 @@ def batch_options(connect_timeout_seconds: int) -> tuple[str, ...]:
         "-o",
         "ServerAliveCountMax=2",
     )
+
+
+def ssh_failure_reason(stderr: str) -> tuple[str, str] | None:
+    """Return a stable code and a message for a known OpenSSH error, if it is one."""
+    lowered = stderr.lower()
+
+    def reports(*errors: str) -> bool:
+        return any(error in lowered for error in errors)
+
+    if reports(_HOST_KEY_CHANGED):
+        return (
+            "host_key_changed",
+            "The node's SSH host key changed since it was trusted. Verify the node "
+            "before continuing.",
+        )
+    if reports(
+        "host key verification failed",
+        "no ed25519 host key is known",
+        "host key is not known",
+    ):
+        return (
+            "host_key_untrusted",
+            "The node's SSH host key has not been confirmed yet.",
+        )
+    if reports("permission denied"):
+        return (
+            "auth_failed",
+            "The node rejected this SSH key. Authorise the key on the node first.",
+        )
+    if reports("could not resolve hostname", "name or service not known"):
+        return "host_unresolvable", "The host name could not be resolved."
+    if reports("connection refused"):
+        return "ssh_refused", "SSH is not accepting connections on this host and port."
+    if reports("connection reset"):
+        return "ssh_failed", "The node closed the SSH connection."
+    if reports(
+        "timed out",
+        "no route to host",
+        "host is down",
+        "network is unreachable",
+    ):
+        return "unreachable", "The node did not answer on the network."
+    if reports("network is down", "assign requested address"):
+        return (
+            "ssh_failed",
+            "The controller host's own network is down or has no usable address.",
+        )
+    if reports("identity file") and reports("not accessible"):
+        return "ssh_key_not_found", "The selected SSH key file is not accessible."
+    return None
 
 
 @dataclass(frozen=True)
@@ -178,12 +231,41 @@ class SSHExecutor:
             raise SSHExecutionError(
                 f"could not start ssh for node {node_id}: {exc}"
             ) from exc
+        failure = self._connection_failure(node_id, result)
+        if failure:
+            result = SSHExecution(result.returncode, result.stdout, failure)
         if check and not result.ok:
             raise SSHExecutionError(
-                f"the remote script on node {node_id} exited with status "
+                failure
+                or f"the remote script on node {node_id} exited with status "
                 f"{result.returncode}: {result.detail or 'no remote detail'}"
             )
         return result
+
+    def _connection_failure(self, node_id: str, result: SSHExecution) -> str | None:
+        """Why the controller never reached the node, if that is what failed.
+
+        The exit status alone does not tell: a script passes on that of an ssh to
+        another node, and a connection can drop while the script runs. So the text
+        must have a line that OpenSSH prints for a connection to this node that was
+        never made. A changed host key keeps OpenSSH's warning and fingerprint.
+        """
+        if result.returncode != SSH_FAILED or result.stdout:
+            return None
+        node = self.node(node_id)
+        address = re.escape(node.host)
+        never_made = re.search(
+            rf"(?im)^(?:ssh: connect to host {address} port "
+            rf"|ssh: Could not resolve hostname {address}:"
+            rf"|{re.escape(node.user)}@{address}: Permission denied"
+            rf"|Connection (?:reset by|to) {address} port "
+            rf"|No \S+ host key is known for \[?{address}[] ]).*",
+            result.stderr,
+        )
+        if never_made is None or _HOST_KEY_CHANGED in result.stderr.lower():
+            return None
+        reason = ssh_failure_reason(never_made[0])
+        return reason and f"the SSH connection to node {node_id} failed: {reason[1]}"
 
     def pipeline(
         self,
