@@ -99,6 +99,15 @@ test("the connection of a node cannot change while a request for it runs", async
   await settle();
 });
 
+test("an SSH port that is no number is not taken for port 22", async () => {
+  const { requests, field, run, text } = await openIdentifiedNode("192.0.2.12");
+  enter(field("port"), "2222e");
+  assert.doesNotMatch(text(), /trusted|SHA256:|DGX Spark identified/);
+  await run("host-keys");
+  assert.deepEqual(requests.at(-1), ["POST /setup/host-keys", { host: "192.0.2.12", port: null }], "the controller refuses it");
+  assert.equal(field("port").value, "2222e", "and the text is there to correct");
+});
+
 test("what surrounds the field in use follows a new identification", async () => {
   const { page, root, field } = await openIdentifiedNode("192.0.2.11");
   const card = () => field("nodeId").closest(".setup-identity").getAttribute("data-spark");

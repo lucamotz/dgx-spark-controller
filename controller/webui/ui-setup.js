@@ -111,7 +111,7 @@ function nodeEntry(host) {
   return wizard.selected.get(host);
 }
 
-// The part of a request that names a node's SSH server.
+// The part of a request that names a node's SSH server. The controller refuses a port that is no number.
 function sshServer({ host, port }) {
   return { host, port: Number(port || 22) };
 }
@@ -388,7 +388,7 @@ function renderNode(entry) {
       </div>
       <div class="setup-grid">
         ${nodeInput(entry, "user", "SSH user", `placeholder="the Linux user on the Spark" autocomplete="off" ${locked}`)}
-        ${nodeInput(entry, "port", "SSH port", `type="number" min="1" max="65535" placeholder="22" ${locked}`)}
+        ${nodeInput(entry, "port", "SSH port", `inputmode="numeric" placeholder="22" autocomplete="off" ${locked}`)}
         ${labelledField("SSH key", `<select class="select-input" data-node-field="keyId" data-host="${host}" ${locked}>${keyOptions(entry.keyId)}</select>`)}
       </div>
       <div class="setup-step">

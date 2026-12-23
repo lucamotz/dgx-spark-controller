@@ -62,7 +62,7 @@ class RecipeError(ControllerError, ValueError):
         super().__init__(
             code,
             message,
-            remediation or "Correct the highlighted recipe field and save again.",
+            remediation or "Correct the value and save again.",
         )
 
 
