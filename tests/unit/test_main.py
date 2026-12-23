@@ -5,12 +5,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import socket
 import tempfile
 import threading
 import unittest
+import urllib.error
 import urllib.request
 from unittest.mock import patch
 
@@ -55,6 +57,7 @@ class StartTests(unittest.TestCase):
     def test_health_answers_during_the_start_and_requests_after_it(self) -> None:
         healthy_during_the_start = []
         requests = []
+        change = {"method": "POST", "headers": {"Idempotency-Key": "during-the-start"}}
 
         def create(**options):
             self.server = create_server(**options)
@@ -74,6 +77,16 @@ class StartTests(unittest.TestCase):
         def start(**options):
             client.start()
             healthy_during_the_start.append(check_health(self.url))
+            # Its client may be gone long before the service could run it.
+            request = urllib.request.Request(f"{self.url}/api/v1/reconcile", **change)
+            with self.assertRaises(urllib.error.HTTPError) as refused:
+                urllib.request.urlopen(request, timeout=2)
+            with refused.exception as answer:
+                error = json.load(answer)["error"]
+            self.assertEqual(
+                (503, "controller_loading", True),
+                (answer.status, error["code"], error["retryable"]),
+            )
             client.join(0.3)
             self.assertEqual([], requests, "answered before the service exists")
             return ServiceHost(**options)

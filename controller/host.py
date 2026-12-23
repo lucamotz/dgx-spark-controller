@@ -133,9 +133,10 @@ class ServiceHost:
             app=lambda: self.app, state_path=paths.data_dir / "watchdog.json"
         )
         self._build(start_reconciliation=start_reconciliation)
-        # As of the last finished build. The health route reads it without the mutex:
-        # the launcher takes a service that does not answer in time for a dead one.
+        # The health route reads these without the mutex: the launcher takes a
+        # service that does not answer in time for a dead one.
         self.setup_required = self._app is None
+        self.loading = False
         self.recipes.recover_interrupted()
         self.updates.start()
         self.watchdog.start()
@@ -201,6 +202,7 @@ class ServiceHost:
             else:
                 self._reload_pending = False
             self.setup_required = self._app is None
+            self.loading = False
 
     def close(self) -> None:
         """Stop local workers; remote deployments are intentionally left running."""
@@ -232,6 +234,8 @@ class ServiceHost:
                 if self.mode == "fake"
                 else build_live_transport(nodes, profiles, self.paths)
             )
+            # The startup reconciliation asks every node; a normal reload is short.
+            self.loading = start_reconciliation
             app = ControllerApplication(
                 nodes=nodes,
                 profiles=profiles,

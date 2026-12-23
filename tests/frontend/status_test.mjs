@@ -38,6 +38,7 @@ test("the shared markup helpers escape the text they are given", () => {
 
 test("a controller without nodes is reachable but not ready to manage anything", () => {
   assert.deepEqual(controllerStatus({ setup_required: true }), { state: "warning", label: "Setup required" });
+  assert.deepEqual(controllerStatus({ loading: true }), { state: "loading", label: "Contacting nodes" });
   assert.deepEqual(controllerStatus({ setup_required: false }), { state: "ready", label: "Controller ready" });
 });
 

@@ -137,11 +137,13 @@ These routes also answer `409 setup_required` while no node is configured.
 {"status": "ok", "version": "0.2.0", "schema_version": 1, "loading": false, "mode": "live", "setup_required": false}
 ```
 
-`loading` is true while the service starts and contacts the nodes. `mode` and
-`setup_required` are missing until then, and every request under `/api/v1/`
-waits. `mode` is `live` or `fake`. `setup_required` is true while no valid
-`nodes.json` is loaded. The route also answers while the configuration is loaded
-again; requests that need the nodes wait for that.
+`loading` is true while the service starts and contacts the nodes, and when it
+does so later because the configuration could not be loaded at the start. Until
+then `mode` and `setup_required` are missing, GET requests under `/api/v1/` wait,
+and POST and DELETE answer `503 controller_loading` and change nothing. `mode` is
+`live` or `fake`. `setup_required` is true while no valid `nodes.json` is loaded.
+The route also answers while the configuration is loaded again; requests that
+need the nodes wait for that.
 
 `GET /api/v1/bootstrap` returns `nodes`, `models`, `profiles`, `deployments`,
 `operations` (latest 50), `warnings`, `watchdog` (as `GET /api/v1/watchdog`),
@@ -792,7 +794,7 @@ Status codes:
 | `415` | `invalid_content_type` |
 | `500` | `internal_error`, `static_asset_missing` |
 | `502` | `upstream_unavailable`, `upstream_rate_limited`, `upstream_unauthorized` |
-| `503` | `controller_shutting_down` (lifecycle) |
+| `503` | `controller_loading`, `controller_shutting_down` (lifecycle) |
 
 Setup, catalog and recipe errors set `retryable` to true for `409` and `502`.
 Codes are listed in the [state and error catalog](STATE_AND_ERROR_CATALOG.md).

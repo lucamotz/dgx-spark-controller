@@ -105,7 +105,7 @@ class ControllerHTTPServer(ThreadingHTTPServer):
 
     @property
     def loading(self) -> bool:
-        return not self._service.done()
+        return not self._service.done() or self.host.loading
 
     @property
     def host(self) -> ServiceHost:
@@ -193,6 +193,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
     def _api(
         self, path: str, query: Mapping[str, list[str]]
     ) -> tuple[dict[str, Any], HTTPStatus]:
+        if self.server.loading and self.command not in {"GET", "HEAD"}:
+            # It would run once the nodes answered, even if its client gave up.
+            raise ApplicationError(
+                "controller_loading",
+                "The controller is still contacting the nodes. Nothing was changed.",
+                "Try again when the controller is ready.",
+                status=503,
+                retryable=True,
+            )
         host = self.server.host
         # ``_dispatch`` already checked the ``/api/v1/`` prefix.
         tail = [part for part in path.split("/") if part][2:]

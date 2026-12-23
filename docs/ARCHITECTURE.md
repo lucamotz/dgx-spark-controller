@@ -85,8 +85,8 @@ watchdog, and the update service and relay for the whole process. It builds a
 - **Start.** The server binds its port first. If the port is in use, the start
   ends before the journal is opened. The host then runs the startup
   reconciliation, which takes long if nodes do not answer. Until it is done, only
-  the page and `GET /api/health` are served and other requests wait. An
-  unexpected error ends the service.
+  the page and `GET /api/health` are served, other reads wait, and changes are
+  refused with `503 controller_loading`. An unexpected error ends the service.
 - **Setup mode.** Without a valid `nodes.json` there is no application. Setup,
   catalog and recipe routes work; lifecycle routes answer `409
   setup_required`; `GET /api/v1/bootstrap` returns empty collections and a

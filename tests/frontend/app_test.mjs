@@ -52,6 +52,9 @@ test("while the controller loads, the page says that it contacts the nodes", asy
   assert.equal(notice.dataset.tone, "neutral");
   assert.equal(page.querySelector("#api-status .connection-label").textContent, "Syncing");
   assert.equal(nodes.textContent, "", "not that there are no nodes");
+  page.querySelector("#health-refresh-button").click();
+  await settle();
+  assert.equal(page.querySelector("#api-status .connection-label").textContent, "Contacting nodes");
   loading = false;
   await pass(1000);
   assert.ok(notice.hidden);
