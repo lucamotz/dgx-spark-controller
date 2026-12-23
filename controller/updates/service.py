@@ -63,6 +63,8 @@ class UpdateService:
         self._node_ops = node_ops
         self._tick_seconds = tick_seconds
         self._now = now
+        # Also held to queue an update or start a check: both need the nodes'
+        # relay port, so only one may get through.
         self._mutex = threading.Lock()
         self._facts: dict[str, NodeFacts] = {}
         self._checks: dict[str, UpdateCheck] = {}
@@ -159,20 +161,23 @@ class UpdateService:
         app = self._app()
         if app is None:
             raise _setup_required()
-        if self._checking:
-            raise ApplicationError(
-                "update_check_running",
-                "An update check is running.",
-                "Wait for the check to finish, then start the update.",
-                status=409,
+        with self._mutex:
+            if self._checking:
+                raise ApplicationError(
+                    "update_check_running",
+                    "An update check is running.",
+                    "Wait for the check to finish, then start the update.",
+                    status=409,
+                )
+            return app.submit_update(
+                body, idempotency_key=idempotency_key, requester=requester
             )
-        return app.submit_update(
-            body, idempotency_key=idempotency_key, requester=requester
-        )
 
     def start_check(self) -> dict[str, Any]:
-        app, ops = self._require_ready()
+        """Start a check unless an update needs the nodes' relay port."""
+        app, ops = self._require_configured()
         with self._mutex:
+            _require_no_update(app)
             if not self._checking:
                 self._checking = True
                 threading.Thread(
@@ -185,7 +190,8 @@ class UpdateService:
 
     def install_helper(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Install the helper on the given nodes, or on every node that lacks it."""
-        app, ops = self._require_ready()
+        app, ops = self._require_configured()
+        _require_no_update(app)
         if set(body) - {"password", "node_ids"}:
             raise ApplicationError(
                 "invalid_request",
@@ -236,19 +242,10 @@ class UpdateService:
         self._probe(ops, node_ids)
         return {"results": results, "updates": self.overview()}
 
-    def _require_ready(self) -> tuple[ControllerApplication, UpdateNodeOps]:
+    def _require_configured(self) -> tuple[ControllerApplication, UpdateNodeOps]:
         app, ops = self._app(), self._node_ops()
         if app is None or ops is None:
             raise _setup_required()
-        active, _last = _update_operation_ids(app)
-        if active:
-            raise ApplicationError(
-                "update_in_progress",
-                "A cluster update is running.",
-                "Wait for it to finish.",
-                status=409,
-                operation_id=active,
-            )
         return app, ops
 
     def _node_row(self, node_id: str, display_name: str) -> dict[str, Any]:
@@ -337,17 +334,20 @@ class UpdateService:
         """Start the due slot's update; a slot's key makes this idempotent."""
         slot = self.settings().due_slot(self._now())
         app = self._app()
-        if slot is None or app is None or self._checking:
-            # A running check holds the nodes' relay port; retry next tick.
+        if slot is None or app is None:
             return
-        try:
-            app.submit_update({}, idempotency_key=slot_key(slot), requester="schedule")
-            error = None
-        except ApplicationError as failure:
-            error = failure.message
-            logger.warning("scheduled update not started: %s", failure.code)
         with self._mutex:
-            self._schedule_error = error
+            if self._checking:
+                # The check holds the nodes' relay port; retry next tick.
+                return
+            try:
+                app.submit_update(
+                    {}, idempotency_key=slot_key(slot), requester="schedule"
+                )
+                self._schedule_error = None
+            except ApplicationError as failure:
+                self._schedule_error = failure.message
+                logger.warning("scheduled update not started: %s", failure.code)
 
 
 def _setup_required() -> ApplicationError:
@@ -357,6 +357,18 @@ def _setup_required() -> ApplicationError:
         "Open Setup to connect your DGX Spark nodes.",
         status=409,
     )
+
+
+def _require_no_update(app: ControllerApplication) -> None:
+    active, _last = _update_operation_ids(app)
+    if active:
+        raise ApplicationError(
+            "update_in_progress",
+            "A cluster update is running.",
+            "Wait for it to finish.",
+            status=409,
+            operation_id=active,
+        )
 
 
 def _update_operation_ids(
