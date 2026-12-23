@@ -40,6 +40,12 @@ _COMMAND_LINE_RE = re.compile(
     r"(?i)^\s*(?:ssh|bash|sh|systemctl|systemd-run|journalctl|curl)\b"
 )
 _REDACTED_COMMAND = "Remote command detail redacted."
+# What the packaged stop.sh prints for a container of another deployment. Its hash
+# is pinned in profiles, so the semicolon cannot change there.
+_STOP_REFUSAL_RE = re.compile(
+    r"(container dgxc-g-[a-z0-9-]{1,40}-[0-9a-f]{6} is not owned by this recipe);"
+    r"(?= leaving it untouched)"
+)
 _MAX_EVENTS = 100
 _PROFILE_PROVENANCE_KEYS = (
     "hf_repo",
@@ -125,6 +131,7 @@ def safe_text(
         return fallback
     if _COMMAND_LINE_RE.search(text):
         return _REDACTED_COMMAND
+    text = _STOP_REFUSAL_RE.sub(r"\1,", text)
     text = redact_secrets(text)
     text = _ABSOLUTE_PATH_RE.sub("[redacted path]", text)
     # Remote output can contain shell fragments without starting with a command.

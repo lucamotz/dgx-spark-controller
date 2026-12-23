@@ -355,8 +355,10 @@ facts of the reply, never its text. See
   secret-looking `KEY=value` pairs and command fragments are replaced before
   they reach the browser. Text with a shell fragment (`;`, `$(`, or `--`
   after a space) or a leading command word is replaced as a whole, so
-  controller-authored messages avoid them. Prompt contents, private keys, tokens and full
-  environments are never journaled.
+  controller-authored messages avoid them. The one exception is the sentence
+  `stop.sh` prints when it refuses to stop a container of another deployment:
+  its semicolon is shown as a comma. Prompt contents, private keys, tokens and
+  full environments are never journaled.
 - A crash or quality report's support bundle
   (`<logs>/crash-reports/<id>.json`) keeps each rank's last 200 log lines and
   last 50 kernel GPU fault lines and the serving rank's `vllm:` metrics, with
