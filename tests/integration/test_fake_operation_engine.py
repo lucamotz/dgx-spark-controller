@@ -350,9 +350,16 @@ class CrossPlacementSwitchTests(LifecycleTestCase):
     def test_two_node_to_one_node_switch_stops_both_ranks_then_starts_one(
         self,
     ) -> None:
-        switched = self.load(self.single)
+        with patch.object(
+            self.journal, "acquire_locks", wraps=self.journal.acquire_locks
+        ) as acquire:
+            switched = self.load(self.single)
 
         self.assertEqual(OperationState.SUCCEEDED, switched.state, switched.error_code)
+        # The extension and every renewal after it cover both nodes.
+        first, *later = [call.args[1] for call in acquire.call_args_list]
+        self.assertEqual(("node-a",), first)
+        self.assertEqual({("node-a", "node-b")}, set(later))
         self.assertEqual(
             [
                 ("drain", "node-a", "tp"),

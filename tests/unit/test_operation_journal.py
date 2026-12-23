@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import sqlite3
 import unittest
+from dataclasses import replace
 
 from controller.operations import (
+    DeploymentRecord,
     IllegalTransition,
     LockConflict,
     OperationAction,
@@ -117,6 +119,33 @@ class OperationJournalTests(unittest.TestCase):
                 code="reopen",
                 message="Not permitted.",
             )
+
+    def test_saving_a_deployment_again_keeps_its_first_created_at(self) -> None:
+        first = DeploymentRecord(
+            id="dep-a",
+            profile_id="profile",
+            expected_alias="alias",
+            node_ids=("node-a",),
+            desired_state="ready",
+            observed_state="starting",
+            spec={},
+            endpoint=None,
+            owning_operation_id=None,
+            created_at="2026-01-01",
+            updated_at="2026-01-01",
+        )
+        self.journal.save_deployment(first)
+        again = replace(
+            first,
+            observed_state="ready",
+            created_at="2026-01-02",
+            updated_at="2026-01-02",
+        )
+
+        saved = self.journal.save_deployment(again)
+
+        self.assertEqual(replace(again, created_at="2026-01-01"), saved)
+        self.assertEqual(saved, self.journal.get_deployment("dep-a"))
 
 
 if __name__ == "__main__":  # pragma: no cover
