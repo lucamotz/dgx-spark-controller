@@ -58,12 +58,14 @@ The wizard follows [Setup](SETUP.md) in three cards:
 2. **Connect and identify**: per node, SSH user (prefilled with the
    controller host's login name from `default_ssh_user`, editable), port and
    key. Another port can lead to another SSH server, so a changed port clears
-   the host key and everything **Identify** found; a changed user or key
-   clears only the identification. The host-key step lists one key per line (key type and `SHA256:`
-   fingerprint, wrapping monospace) with how it compares with the operator's
-   `~/.ssh/known_hosts`: "matches your ~/.ssh/known_hosts", "differs from
-   your ~/.ssh/known_hosts" (or revoked there), or "not in your
-   known_hosts". A differing or revoked key adds a danger-toned warning.
+   the host key and everything **Identify** found. A changed key clears only
+   the identification. A changed user clears the identification and the model
+   root, also one that was typed by hand. The host-key step lists one key per
+   line (key type and `SHA256:` fingerprint, wrapping monospace) with how it
+   compares with the operator's `~/.ssh/known_hosts`: "matches your
+   ~/.ssh/known_hosts", "differs from your ~/.ssh/known_hosts" (or revoked
+   there), or "not in your known_hosts". A differing or revoked key adds a
+   danger-toned warning.
    **Trust fingerprint…** opens a confirmation with the same list and
    warning that tells the operator to compare against
    `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the node's console.
