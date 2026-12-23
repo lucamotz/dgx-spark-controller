@@ -457,7 +457,11 @@ class RecipeDraft:
             return cls(
                 schema_version=int(value.get("schema_version", 0)),
                 draft_id=str(value["draft_id"]),
-                display_name=str(value["display_name"]),
+                # Earlier versions saved incomplete characters, which the journal
+                # cannot store.
+                display_name=str(value["display_name"])
+                .encode(errors="replace")
+                .decode(),
                 served_alias=str(value["served_alias"]),
                 model=RecipeModel(**model),
                 runtime=RecipeRuntime(**runtime),

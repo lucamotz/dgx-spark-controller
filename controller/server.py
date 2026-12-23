@@ -471,6 +471,15 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
                 "The JSON request body must be an object.",
                 "Send the documented JSON request object.",
             )
+        try:
+            json.dumps(value, ensure_ascii=False).encode()
+        except UnicodeEncodeError as error:
+            # JSON can escape a lone surrogate, which UTF-8 cannot encode.
+            raise ApplicationError(
+                "invalid_json",
+                "The request contains an incomplete character, such as half an emoji.",
+                "Remove the character or type it again, then retry.",
+            ) from error
         return value
 
     def _optional_json_body(self) -> Mapping[str, Any]:
@@ -572,7 +581,9 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         return value
 
     def _json(self, status: HTTPStatus, value: Mapping[str, Any]) -> None:
-        body = json.dumps(value, separators=(",", ":"), ensure_ascii=False).encode()
+        text = json.dumps(value, separators=(",", ":"), ensure_ascii=False)
+        # One incomplete character in a saved file must not fail the whole answer.
+        body = text.encode(errors="replace")
         self._send(status, body, "application/json; charset=utf-8", "no-store")
 
     def _error(self, error: ApplicationError) -> None:
