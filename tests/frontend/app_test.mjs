@@ -21,7 +21,10 @@ const bootstrap = () => ({
   models: [], profiles: [], deployments: [], operations, warnings: [], watchdog: { paused: false, deployments: [] }, health: { status: "ok" },
   setup: { setup_required: false, config_error: null },
 });
-const routes = { "GET /bootstrap": bootstrap, "GET /telemetry": { items: [] } };
+const routes = {
+  "GET /bootstrap": bootstrap, "GET /telemetry": { items: [] },
+  "GET /recipes": { items: [] }, "GET /catalog/vllm-releases": { items: [] }, "GET /catalog/local-images": { items: [] },
+};
 const serve = (operation) => {
   routes[`GET /operations/${operation.id}`] = async () => { await held.get(operation.id); return find(operation.id); };
 };
@@ -91,4 +94,19 @@ test("a new operation is shown when the user opens Operations, but does not repl
   openPageNamed("operations");
   await pass(1800);
   assert.equal(shown(), "fourth");
+});
+
+test("an operation that begins on another page while a load runs is shown and followed", async () => {
+  openPageNamed("recipes");
+  operations.unshift(operationResource({ id: "prepare", profile_id: "p-prepare" }));
+  serve(find("prepare"));
+  await pass(15000);
+  openPageNamed("operations");
+  assert.equal(shown(), "prepare");
+  const before = polls("prepare");
+  await pass(1800);
+  assert.equal(polls("prepare"), before + 1);
+  row("fourth").click();
+  await pass(15000);
+  assert.equal(shown(), "fourth", "on the page, the user's choice counts");
 });

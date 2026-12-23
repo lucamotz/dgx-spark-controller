@@ -455,13 +455,13 @@ function startOperationPolling(operationId) {
   }, 1800);
 }
 
-// Follows the selected operation while it runs, else the newest running one.
+// Follows the newest running operation, or on the Operations page the selected one while it runs.
 function watchActiveOperation() {
   const running = state.operations.filter((operation) => !isTerminalOperation(operation));
-  const active = running.find((operation) => operation.id === state.selectedOperationId) || running[0];
+  const reading = state.page === "operations";
+  const active = (reading && running.find((operation) => operation.id === state.selectedOperationId)) || running[0];
   if (!active || active.id === followed?.id) return;
-  // The Operations page keeps what the user reads there.
-  if (state.page !== "operations" || !state.selectedOperationId) state.selectedOperationId = active.id;
+  if (!reading || !state.selectedOperationId) state.selectedOperationId = active.id;
   startOperationPolling(active.id);
 }
 
