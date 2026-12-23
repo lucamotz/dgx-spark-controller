@@ -175,9 +175,9 @@ class ControllerApplication:
         self.transport = transport
         self.telemetry = TelemetryCache(tuple(self.nodes), transport.sample_telemetry)
         self.orchestrator = OperationOrchestrator(journal, transport)
-        self.reconciler = Reconciler(
-            journal, transport, live_operations=live_operations
-        )
+        # It skips recipe operations itself, so it need not ask for the live ones:
+        # the host may start it while a recipe request waits for the host.
+        self.reconciler = Reconciler(journal, transport)
         self.update_engine = (
             ClusterUpdateEngine(
                 journal,

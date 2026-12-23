@@ -202,7 +202,8 @@ Next: build and prepare a model in [Recipes](RECIPES.md).
 Run the wizard again to add nodes, or edit `nodes.json` by hand (the format is
 in [Configuration](CONFIGURATION.md#nodes-document)) and restart the
 controller. An invalid file does not crash the service: it stays in setup mode
-and `GET /api/v1/setup` reports `config_error`.
+and `GET /api/v1/setup` reports `config_error`. Correct the file; the controller
+loads it with the next request, without another restart.
 
 ## Fake mode
 

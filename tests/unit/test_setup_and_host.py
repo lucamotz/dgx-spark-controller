@@ -620,6 +620,38 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
             "failed", self.host.recipes.get_draft(draft["draft_id"])["status"]
         )
 
+    def test_a_file_repaired_after_the_start_settles_the_work_of_the_last_run(
+        self,
+    ) -> None:
+        self.onboard(self.host.setup)
+        nodes = self.paths.nodes_file.read_bytes()
+        journal = self.host.journal
+        running, queued = (
+            journal.create_or_get_operation(
+                action=OperationAction.LOAD,
+                idempotency_key=key,
+                request={"kind": "load"},
+                node_ids=("spark-1a2b",),
+            )[0]
+            for key in ("running-before-restart", "queued-before-restart")
+        )
+        journal.claim_operation(running.id)
+        self.host.close()
+        self.paths.nodes_file.write_text("{")
+        host = self.start_host()
+        self.assertIsNone(host.app)
+
+        self.paths.nodes_file.write_bytes(nodes)
+        host.watchdog.tick()
+
+        self.assertTrue(host.status()["configured"])
+        states = [
+            host.journal.get_operation(operation.id).state.value
+            for operation in (running, queued)
+        ]
+        self.assertEqual(["needs-attention", "cancelled"], states)
+        self.assertTrue(host.app.lifecycle_idle())
+
 
 if __name__ == "__main__":
     unittest.main()

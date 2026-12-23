@@ -175,15 +175,34 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         self.assertEqual((200, 2), (status, len(nodes["items"])))
         self.assertIsNone(self.host.status()["config_error"])
 
-    def test_requests_name_the_invalid_configuration_file(self) -> None:
+    def test_requests_name_the_invalid_configuration_file_until_its_repair(
+        self,
+    ) -> None:
         self.onboard(self.host.setup)
+        nodes = self.host.nodes_path.read_bytes()
         self.host.nodes_path.write_text("{")
-        self.host.request_reload()
+        with self.assertLogs("controller.host", "WARNING") as logs:
+            self.host.request_reload()
+            for _ in range(2):
+                status, body = self.request("GET", "/api/v1/nodes")
+        error = body["error"]
+        self.assertEqual((409, "setup_required"), (status, error["code"]))
+        self.assertTrue(error["retryable"])
+        self.assertIn("invalid JSON at line 1", error["message"])
+        self.assertIn("tries again", error["remediation"])
+        self.assertNotIn("redacted", error["remediation"])
+        self.assertTrue(self.host.status()["reload_pending"])
+        self.assertEqual(1, len(logs.records))
+
+        # An editor may remove the file for a moment while it saves.
+        self.host.nodes_path.unlink()
         status, body = self.request("GET", "/api/v1/nodes")
-        self.assertEqual((409, "setup_required"), (status, body["error"]["code"]))
-        self.assertIn("invalid JSON at line 1", body["error"]["message"])
-        self.assertIn("restart the controller", body["error"]["remediation"])
-        self.assertNotIn("redacted", body["error"]["remediation"])
+        self.assertIn("No nodes are configured", body["error"]["message"])
+
+        self.host.nodes_path.write_bytes(nodes)
+        status, listed = self.request("GET", "/api/v1/nodes")
+        self.assertEqual((200, 2), (status, len(listed["items"])))
+        self.assertFalse(self.host.status()["reload_pending"])
 
     def test_service_errors_map_to_a_status_and_the_stable_envelope(self) -> None:
         for method, path, body, expected in (

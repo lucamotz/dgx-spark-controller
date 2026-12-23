@@ -96,6 +96,9 @@ class ServiceHost:
         self._update_ops: UpdateNodeOps | None = None
         self._config_error: dict[str, str] | None = None
         self._reload_pending = False
+        # Work of an earlier controller, until an application has settled it. A new
+        # journal has none, and the first save in Setup need not wait for the nodes.
+        self._unsettled = start_reconciliation and bool(self.journal.list_operations())
         self._closed = False
         self.setup = SetupService(
             paths=paths,
@@ -159,7 +162,8 @@ class ServiceHost:
                 "mode": self.mode,
                 "configured": configured,
                 "setup_required": not configured,
-                "reload_pending": self._reload_pending,
+                "reload_pending": self._reload_pending
+                or self._config_error is not None,
                 "config_error": self._config_error,
                 "nodes_path": str(self.nodes_path),
             }
@@ -171,20 +175,20 @@ class ServiceHost:
         self.maybe_reload()
 
     def maybe_reload(self) -> None:
+        """Rebuild if a change waits for it, or as long as there is no application."""
         # Held for the whole rebuild, so a request waits for the new application
         # instead of finding none.
         with self._mutex:
-            if not self._reload_pending or self._closed:
+            if self._closed or (self._app is not None and not self._reload_pending):
                 return
             # The old worker must be done before a new one may touch the nodes.
             if self._app is not None and not self._app.close_if_idle():
                 return
             self._app = self._node_ops = self._update_ops = None
+            self._reload_pending = False
             try:
-                self._build(start_reconciliation=False)
+                self._build(start_reconciliation=self._unsettled)
             except Exception as error:
-                # No fault of the configuration, so the reload stays pending and
-                # the next request tries again.
                 problem = {
                     "code": "internal_error",
                     "message": f"{type(error).__name__}: {error}",
@@ -192,8 +196,6 @@ class ServiceHost:
                 if problem != self._config_error:
                     logger.exception("the reload failed and will be tried again")
                 self._config_error = problem
-            else:
-                self._reload_pending = False
 
     def close(self) -> None:
         """Stop local workers; remote deployments are intentionally left running."""
@@ -239,18 +241,21 @@ class ServiceHost:
                 crash_reports_dir=self.paths.log_dir / "crash-reports",
             )
         except ValueError as error:
-            logger.warning("controller configuration is invalid: %s", error)
+            problem = {
+                "code": error.code.value
+                if isinstance(error, ConfigError)
+                else "config_invalid",
+                "message": str(error),
+            }
+            if problem != self._config_error:
+                logger.warning("controller configuration is invalid: %s", error)
             with self._mutex:
-                self._config_error = {
-                    "code": error.code.value
-                    if isinstance(error, ConfigError)
-                    else "config_invalid",
-                    "message": str(error),
-                }
+                self._config_error = problem
             return
         with self._mutex:
             self._app, self._node_ops, self._config_error = app, node_ops, None
             self._update_ops = update_ops
+            self._unsettled = False
         if not start_reconciliation:
             # A rebuild skips reconciliation; refresh the read-only view instead.
             threading.Thread(

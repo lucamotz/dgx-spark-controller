@@ -94,10 +94,11 @@ watchdog, and the update service and relay for the whole process. It builds a
   `setup.reload_pending` is true. A rebuild reloads `nodes.json` and every
   profile directory, does not run startup reconciliation again, and refreshes
   node observations in the background. A request that arrives during a rebuild
-  waits for the new application. If the configuration is invalid by then, the
-  controller is in setup mode until the next successful rebuild, and requests
-  are told why. After any other error the rebuild stays pending and the next
-  request tries it again. The journal, wizard state and the prepare worker
+  waits for the new application. If the rebuild fails, the controller is in
+  setup mode and requests are told why. Without an application, every request
+  and watchdog tick tries again, so a repaired or new `nodes.json` needs no
+  restart. If the service started without an application, the first one runs the
+  startup reconciliation. The journal, wizard state and the prepare worker
   survive rebuilds.
 
 Profiles are loaded from the hand-reviewed directory (`<config>/profiles`) and
