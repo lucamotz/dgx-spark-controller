@@ -90,8 +90,8 @@ def rank_problem(
     if not observation.reachable:
         return "node unreachable"
     if not observation.managed or observation.deployment_id != spec.deployment_id:
-        container = observation.container_of(spec.deployment_id)
-        status, code = container.get("status"), container.get("exit_code")
+        evidence = observation.evidence_of(spec.deployment_id)
+        status, code = evidence.get("status"), evidence.get("exit_code")
         if status and status != "running":
             return f"container {status}" + (
                 "" if code is None else f" with exit code {code}"
@@ -408,7 +408,7 @@ class CrashReporter:
     ) -> dict[str, Any]:
         node_id = assignment.node_id
         observation = case.observations[node_id]
-        container = observation.container_of(case.record.id)
+        evidence = observation.evidence_of(case.record.id)
         lines = self.transport.logs(node_id, case.record.id, limit=LOG_LINES).lines
         faults = self.transport.kernel_faults(node_id, KERNEL_FAULT_LINES).lines
         return {
@@ -422,8 +422,8 @@ class CrashReporter:
             "served_aliases": list(observation.served_aliases),
             "free_memory_bytes": observation.free_memory_bytes,
             "swap_used_bytes": observation.facts.get("swap_used_bytes"),
-            "container_status": container.get("status"),
-            "exit_code": container.get("exit_code"),
+            "container_status": evidence.get("status"),
+            "exit_code": evidence.get("exit_code"),
             "message": redact_secrets(observation.message),
             "log_tail": _bundle_lines(lines[-LOG_LINES:]),
             "kernel_faults": _bundle_lines(faults[-KERNEL_FAULT_LINES:]),

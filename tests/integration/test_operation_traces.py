@@ -228,7 +228,7 @@ def _launcher_failure_fails_readiness() -> Harness:
                     observed,
                     unit_state=UnitState.FAILED,
                     endpoint_healthy=False,
-                    facts={"launcher_failed": True},
+                    facts={"evidence": {"launcher": {"launcher_failed": True}}},
                 )
             return observed
 

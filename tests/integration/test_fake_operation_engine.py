@@ -70,12 +70,41 @@ class LoadAndUnloadTests(LifecycleTestCase):
         self.assertIn(("stop", "node-a", "exited"), self.transport.calls)
         self.assertEqual(32, self.transport.observe("node-a").free_memory_bytes)
 
+    def test_readiness_reads_the_evidence_of_its_own_deployment(self) -> None:
+        class LeftoverShown(FakeNodeTransport):
+            """After the start, the node shows what another launch left."""
+
+            evidence: dict[str, dict[str, bool]]
+
+            def observe(self, node_id):
+                observed = super().observe(node_id)
+                if observed.deployment_id != "new":
+                    return observed
+                return replace(
+                    observed,
+                    unit_state=UnitState.FAILED,
+                    deployment_id="another",
+                    facts={"evidence": self.evidence},
+                )
+
+        for owner, key, code in (
+            ("new", "launcher_failed", "cluster_launcher_failed"),
+            ("new", "exited", "cluster_container_exited"),
+            ("another", "launcher_failed", "readiness_timeout"),
+            ("another", "exited", "readiness_timeout"),
+        ):
+            with self.subTest(owner=owner, key=key):
+                self.use_transport(LeftoverShown(fake_nodes("node-a")))
+                self.transport.evidence = {owner: {key: True}}
+
+                self.assertEqual(code, self.load(spec("new")).error_code)
+
     def test_stopped_verification_ignores_stale_exit_evidence(self) -> None:
         class StaleExitTransport(FakeNodeTransport):
             def observe(self, node_id):
                 return replace(
                     super().observe(node_id),
-                    facts={"containers": {"fresh": {"exited": True}}},
+                    facts={"evidence": {"fresh": {"exited": True}}},
                 )
 
         self.use_transport(StaleExitTransport(fake_nodes("node-a")))

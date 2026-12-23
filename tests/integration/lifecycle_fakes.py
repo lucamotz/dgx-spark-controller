@@ -96,7 +96,7 @@ class ExitedContainer(FakeNodeTransport):
                 endpoint_healthy=False,
                 active_alias=None,
                 served_aliases=(),
-                facts={"containers": {"exited": {"status": "exited", "exited": True}}},
+                facts={"evidence": {"exited": {"status": "exited", "exited": True}}},
             )
         return observed
 

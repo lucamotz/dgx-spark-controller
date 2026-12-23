@@ -106,14 +106,14 @@ class NodeObservation:
             and self.free_memory_bytes >= minimum_free_memory_bytes
         )
 
-    def container_of(self, deployment_id: str) -> Mapping[str, Any]:
-        """``status`` and ``exit_code`` of a deployment's container, if it exists.
+    def evidence_of(self, deployment_id: str) -> Mapping[str, Any]:
+        """What a deployment left on the node, whatever workload the node shows.
 
-        ``exited`` is true only for a proven exit after a completed launch. The
-        node may show another workload meanwhile.
+        ``status`` and ``exit_code`` describe its container. ``exited`` is a proven
+        exit after a completed launch, ``launcher_failed`` a launch that failed.
         """
-        containers: Mapping[str, Any] = self.facts.get("containers", {})
-        return containers.get(deployment_id, {})
+        evidence: Mapping[str, Any] = self.facts.get("evidence", {})
+        return evidence.get(deployment_id, {})
 
 
 @dataclass(frozen=True)

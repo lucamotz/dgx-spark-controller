@@ -23,7 +23,6 @@ from controller.transport.base import (
     CanaryRequest,
     NodeObservation,
     NodeTransport,
-    UnitState,
     canary_request_for,
 )
 
@@ -161,6 +160,7 @@ class PlacementVerifier:
         for node_id in spec.node_ids if node_ids is None else node_ids:
             self._wait_until(
                 operation_id,
+                spec,
                 node_id,
                 lambda observation: observation.stopped_for(
                     spec.deployment_id, spec.stopped_free_memory_bytes
@@ -202,11 +202,9 @@ class PlacementVerifier:
         node_id = assignment.node_id
 
         def ready(observation: NodeObservation) -> bool:
-            if (
-                observation.reachable
-                and observation.unit_state is UnitState.STOPPED
-                and observation.container_of(spec.deployment_id).get("exited")
-            ):
+            if observation.ready_for_assignment(assignment, spec):
+                return True
+            if observation.evidence_of(spec.deployment_id).get("exited"):
                 raise VerificationFailed(
                     "cluster_container_exited",
                     f"The reviewed cluster container exited on node {node_id} after "
@@ -214,10 +212,11 @@ class PlacementVerifier:
                     "Inspect the bounded rank logs. Targeted rollback has been "
                     "attempted.",
                 )
-            return observation.ready_for_assignment(assignment, spec)
+            return False
 
         self._wait_until(
             operation_id,
+            spec,
             node_id,
             ready,
             timeout_seconds=spec.startup_timeout_seconds,
@@ -234,6 +233,7 @@ class PlacementVerifier:
     def _wait_until(
         self,
         operation_id: str,
+        spec: DeploymentSpec,
         node_id: str,
         is_proven: Callable[[NodeObservation], bool],
         *,
@@ -247,9 +247,7 @@ class PlacementVerifier:
             observation = self._transport.observe(node_id)
             if is_proven(observation):
                 return
-            if observation.unit_state is UnitState.FAILED and observation.facts.get(
-                "launcher_failed"
-            ):
+            if observation.evidence_of(spec.deployment_id).get("launcher_failed"):
                 raise VerificationFailed(
                     "cluster_launcher_failed",
                     f"The reviewed cluster launcher failed on node {node_id}.",

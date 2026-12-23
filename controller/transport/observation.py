@@ -226,16 +226,17 @@ def combine_observations(
     """Return the observation that decides what may happen on the node.
 
     A failed probe comes first, because it could hide anything. Then comes the
-    live runtime; two of them are refused. A stopped container never hides
-    another workload, whatever the order of the recipes; the ``containers`` fact
-    describes the container of every deployment.
+    live runtime; two of them are refused. Then comes any other trace of a
+    workload, one of nobody first. A stopped container never hides any of them.
+    The ``evidence`` fact keeps what every deployment left on the node.
     """
     for cluster in clusters:
         if not cluster.reachable:
             return cluster
     observations = (*clusters, unit)
-    live = [item for item in observations if item.is_process_running or item.managed]
+    live = _live_runtimes(observations)
     traces = [item for item in observations if item.shows_workload]
+    traces.sort(key=lambda item: item.managed)
     shown = (live or traces or observations)[0]
     if len(live) > 1:
         shown = NodeObservation(
@@ -248,10 +249,27 @@ def combine_observations(
             message="multiple model runtimes are active, so ownership is ambiguous",
             facts={"runtimes": [item.facts for item in live]},
         )
-    containers: dict[str, Any] = {}
+    evidence: dict[str, Any] = {}
     for cluster in clusters:
-        containers |= cluster.facts.get("containers", {})
-    return replace(shown, facts={**shown.facts, "containers": containers})
+        evidence |= cluster.facts["evidence"]
+    return replace(shown, facts={**shown.facts, "evidence": evidence})
+
+
+def _live_runtimes(observations: Sequence[NodeObservation]) -> list[NodeObservation]:
+    """The observations of running processes, one for each container.
+
+    Profiles can share a container name, and then each of them describes the
+    same container. The one that owns it speaks for it.
+    """
+    runtimes: dict[Any, NodeObservation] = {}
+    for item in observations:
+        # A failed launcher is no process, but its container can still run.
+        if item.is_process_running or item.facts.get("container_running"):
+            key = item.facts.get("container", id(item))
+            known = runtimes.get(key)
+            if known is None or (item.managed and not known.managed):
+                runtimes[key] = item
+    return list(runtimes.values())
 
 
 def cluster_observe_script(
@@ -396,13 +414,15 @@ def parse_cluster_observation(
         message=message,
         facts={
             "container": recipe.container_name,
-            "containers": {
+            "evidence": {
                 recipe.deployment_id: {
                     "status": fields.get("CONTAINER_STATUS"),
                     "exit_code": parse_int(fields.get("CONTAINER_EXIT_CODE")),
                     "exited": exited,
+                    "launcher_failed": launcher is UnitState.FAILED,
                 }
             },
+            "container_running": running,
             "image": fields.get("IMAGE"),
             "image_id": fields.get("IMAGE_ID"),
             "expected_image_id": expected_image_id,
@@ -416,7 +436,6 @@ def parse_cluster_observation(
             "process_command": command,
             "identity_matches": identity_matches,
             "ownership_matches": owned,
-            "launcher_failed": launcher is UnitState.FAILED,
             "launcher_unit": recipe.launcher_unit_name if reads_launcher else None,
             "swap_used_bytes": parse_int(fields.get("SWAP_USED")),
         },
@@ -454,7 +473,10 @@ def _launcher_only_observation(
         message="cluster launcher failed before containers became ready"
         if failed
         else "cluster launcher is starting",
-        facts={"launcher_failed": failed, "launcher_unit": recipe.launcher_unit_name},
+        facts={
+            "evidence": {recipe.deployment_id: {"launcher_failed": failed}},
+            "launcher_unit": recipe.launcher_unit_name,
+        },
     )
 
 

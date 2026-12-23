@@ -225,24 +225,38 @@ _OTHER_EXITED = _exited_cluster_output(
 )
 
 
-def _observe_in_both_orders(first: str, other: str, *, unit: str | None = None):
+# Probe output of a deployment whose launcher failed before it made a container.
+_FAILED_LAUNCH = {
+    "CONTAINER_PRESENT": "0",
+    "LAUNCHER_ACTIVE": "failed",
+    "LAUNCHER_SUB": "failed",
+    "LAUNCHER_RESULT": "exit-code",
+}
+
+
+def _observe_in_both_orders(
+    first: str,
+    other: str,
+    *,
+    unit: str | None = None,
+    node_id: str = "spark-1",
+    recipes: Sequence[ClusterScriptRecipe] | None = None,
+):
     """Observe a node with two recipes, once in each order of the catalog.
 
-    ``first`` and ``other`` are the probe outputs of `_identity_recipe` and
-    `_OTHER_RECIPE`; without ``unit`` no systemd unit runs.
+    ``first`` and ``other`` are the probe outputs of the two ``recipes``, by
+    default `_identity_recipe` and `_OTHER_RECIPE`; without ``unit`` no systemd
+    unit runs.
     """
     unit = unit or _idle_observation(health=0, alias="")
-    probes = [(_identity_recipe(), first), (_OTHER_RECIPE, other)]
+    recipes = recipes or (_identity_recipe(), _OTHER_RECIPE)
+    probes = list(zip(recipes, (first, other), strict=True))
+    nodes = {node_id: ManagedSSHNode(node_id, "192.0.2.10")}
     for ordered in (probes, probes[::-1]):
-        recipes = [recipe for recipe, _ in ordered]
+        catalog = [recipe for recipe, _ in ordered]
         executor = StubExecutor(unit, *(output for _, output in ordered))
-        nodes = {"spark-1": ManagedSSHNode("spark-1", "192.0.2.10")}
-        yield (
-            recipes[0].profile_id,
-            ManagedSSHTransport(executor, StubRunner(), nodes, recipes).observe(
-                "spark-1"
-            ),
-        )
+        transport = ManagedSSHTransport(executor, StubRunner(), nodes, catalog)
+        yield catalog[0].profile_id, transport.observe(node_id)
 
 
 def _unit_transport(executor, **node_options):
@@ -385,6 +399,89 @@ class ManagedSSHTransportTests(unittest.TestCase):
         for order, observed in _observe_in_both_orders(_cluster_output(), ""):
             with self.subTest(first=order):
                 self.assertFalse(observed.reachable)
+
+    def test_profiles_that_share_a_container_name_see_one_runtime(self) -> None:
+        # A candidate and its active profile usually share the name.
+        nodes = per_node_recipe().node_environment
+        for mode, changes in (
+            ("script", {}),
+            ("per-node", {"launch_mode": "per-node", "node_environment": nodes}),
+        ):
+            active = _identity_recipe(**changes)
+            candidate = replace(
+                active, profile_id="candidate", deployment_id="dep-candidate"
+            )
+            for rank, output in (
+                (HEAD, {}),
+                (WORKER, {"HEALTH_CODE": "000", "MODELS_B64": ""}),
+            ):
+                for order, observed in _observe_in_both_orders(
+                    _cluster_output(**output),
+                    # The candidate's own marker does not exist.
+                    _cluster_output(**{"OWNER": "", **output}),
+                    node_id=rank.node_id,
+                    recipes=(active, candidate),
+                ):
+                    with self.subTest(mode, role=rank.role, first=order):
+                        self.assertTrue(
+                            observed.ready_for_assignment(rank, cluster_spec()),
+                            observed.message,
+                        )
+
+    def test_one_container_is_one_runtime_whoever_owns_it(self) -> None:
+        candidate = _identity_recipe(
+            profile_id="candidate", deployment_id="dep-candidate"
+        )
+        recipes = (_identity_recipe(), candidate)
+        both_own = (_cluster_output(), _cluster_output(OWNER="dep-candidate"))
+        for order, observed in _observe_in_both_orders(*both_own, recipes=recipes):
+            with self.subTest("both own it", first=order):
+                self.assertEqual(f"dep-{order}", observed.deployment_id)
+        unowned = _cluster_output(OWNER="")
+        for order, observed in _observe_in_both_orders(
+            unowned, unowned, recipes=recipes
+        ):
+            with self.subTest("nobody owns it", first=order):
+                self.assertTrue(observed.is_process_running)
+                self.assertFalse(observed.managed)
+                self.assertNotIn("multiple", observed.message)
+
+    def test_a_failed_launch_is_a_runtime_only_with_its_container(self) -> None:
+        other = replace(
+            cluster_spec(),
+            deployment_id="dep-other-profile",
+            expected_alias="other-model",
+        )
+        failed = _cluster_output(**_FAILED_LAUNCH)
+        for order, observed in _observe_in_both_orders(failed, _OTHER_SERVING):
+            with self.subTest("no container", first=order):
+                self.assertTrue(observed.ready_for_assignment(HEAD, other))
+        for owner in ("dep-cluster-profile", ""):
+            running = _cluster_output(
+                **{**_FAILED_LAUNCH, "CONTAINER_PRESENT": "1", "OWNER": owner}
+            )
+            for order, observed in _observe_in_both_orders(running, _OTHER_SERVING):
+                with self.subTest("its container runs", owner=owner, first=order):
+                    own = observed.evidence_of("dep-cluster-profile")
+                    self.assertTrue(own["launcher_failed"])
+                    self.assertFalse(observed.managed)
+                    self.assertIn("multiple model runtimes", observed.message)
+
+    def test_a_failed_launch_does_not_hide_a_foreign_server(self) -> None:
+        # The exited container's probe finds the server on its own port.
+        foreign = _exited_cluster_output(
+            OWNER="dep-other-profile",
+            HEALTH_CODE="200",
+            MODELS_B64=_models_b64("someone"),
+        )
+        for order, observed in _observe_in_both_orders(
+            _cluster_output(**_FAILED_LAUNCH), foreign
+        ):
+            with self.subTest(first=order):
+                self.assertFalse(observed.stopped_for("another", 0))
+                self.assertFalse(observed.managed)
+                own = observed.evidence_of("dep-cluster-profile")
+                self.assertTrue(own["launcher_failed"])
 
     def test_two_running_recipes_leave_the_node_unmanaged(self) -> None:
         for order, observed in _observe_in_both_orders(
@@ -1077,7 +1174,7 @@ exec /usr/bin/awk "$@\"""",
 
         self.assertEqual(UnitState.FAILED, observed.unit_state)
         self.assertTrue(observed.managed)
-        self.assertTrue(observed.facts["launcher_failed"])
+        self.assertTrue(observed.evidence_of("dep-cluster-profile")["launcher_failed"])
 
     def test_completed_launcher_reports_exact_exited_container_without_adopting_it(
         self,
@@ -1087,14 +1184,19 @@ exec /usr/bin/awk "$@\"""",
                 observed = _observe_cluster(
                     _exited_cluster_output(CONTAINER_STATUS=status)
                 )
+                self.assertEqual("cluster-vllm-1", observed.facts["container"])
                 self.assertEqual(UnitState.STOPPED, observed.unit_state)
                 self.assertFalse(observed.managed)
                 self.assertIsNone(observed.deployment_id)
                 self.assertFalse(observed.is_process_running)
-                self.assertFalse(observed.facts["launcher_failed"])
                 self.assertEqual(
-                    {"status": status, "exit_code": 137, "exited": True},
-                    observed.container_of("dep-cluster-profile"),
+                    {
+                        "status": status,
+                        "exit_code": 137,
+                        "exited": True,
+                        "launcher_failed": False,
+                    },
+                    observed.evidence_of("dep-cluster-profile"),
                 )
 
     def test_an_unreadable_exit_code_is_unknown(self) -> None:
@@ -1103,7 +1205,7 @@ exec /usr/bin/awk "$@\"""",
                 observed = _observe_cluster(
                     _with_field(_exited_cluster_output(), "CONTAINER_EXIT_CODE", value)
                 )
-                container = observed.container_of("dep-cluster-profile")
+                container = observed.evidence_of("dep-cluster-profile")
                 self.assertEqual("exited", container["status"])
                 self.assertIsNone(container["exit_code"])
 
@@ -1116,12 +1218,12 @@ exec /usr/bin/awk "$@\"""",
                 _exited_cluster_output(), other
             ):
                 with self.subTest(name, first=order):
-                    own = observed.container_of("dep-cluster-profile")
+                    own = observed.evidence_of("dep-cluster-profile")
                     self.assertEqual(
                         ("exited", 137, True),
                         (own["status"], own["exit_code"], own["exited"]),
                     )
-                    container = observed.container_of("dep-other-profile")
+                    container = observed.evidence_of("dep-other-profile")
                     self.assertEqual(
                         expected, (container["status"], container["exit_code"])
                     )
@@ -1146,7 +1248,7 @@ exec /usr/bin/awk "$@\"""",
         ):
             with self.subTest(change=change):
                 observed = _observe_cluster(_exited_cluster_output(**change))
-                container = observed.container_of("dep-cluster-profile")
+                container = observed.evidence_of("dep-cluster-profile")
                 self.assertFalse(container.get("exited"))
 
     def test_cluster_recovery_rejects_mismatched_container_identity(self) -> None:
