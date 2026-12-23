@@ -196,6 +196,19 @@ esac""",
                 status = parse_run_status(self.helper_output("status", unit))
                 self.assertEqual(state, status.state)
 
+    def test_a_run_that_ends_during_the_status_call_keeps_its_result(self) -> None:
+        systemctl = self.root / "bin" / "systemctl"
+        for result in ("succeeded", "failed"):
+            self.state.write_text("STATE=running\nMODE=apply\n")
+            systemctl.write_text(
+                "#!/bin/sh\n"
+                f"printf 'STATE={result}\\nMODE=apply\\nPACKAGES=3\\n' > {self.state}\n"
+                "echo inactive\n"
+            )
+            with self.subTest(result):
+                status = parse_run_status(self.helper_output("status", "inactive"))
+                self.assertEqual((result, 3), (status.state, status.packages))
+
     def test_nothing_starts_or_changes_while_systemd_does_not_answer(self) -> None:
         commands = ("check", "download", "apply", "reboot", "install", "uninstall")
         for command in commands:
