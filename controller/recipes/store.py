@@ -13,6 +13,7 @@ from pathlib import Path
 from controller.operations import utc_now
 from controller.paths import write_private_json
 from controller.recipes.spec import DRAFT_ID_RE, RecipeDraft, RecipeError
+from controller.resources import redact_secrets
 
 
 class RecipeStore:
@@ -65,7 +66,8 @@ class RecipeStore:
         now = utc_now()
         stored = draft.with_status(
             draft.status,
-            message=draft.message,
+            # A failure message can quote an exception or the output of a node.
+            message=redact_secrets(draft.message),
             created_at=draft.created_at or now,
             updated_at=now,
         )
