@@ -122,6 +122,13 @@ code is `transport_failed`. In fake mode, simulated failures use
 `insufficient_memory`. `unsupported_action`, `illegal_phase_transition` and
 `illegal_state_transition` mean a defect in the controller.
 
+`internal_error` is an error that no step expects, for example a failed journal
+write; the log has its traceback. A load that has changed a node rolls back. An
+unload or a recovery that has started to stop ends `needs-attention`. A rollback
+begins only once the journal has recorded it: without the journal the operation
+can neither renew its leases nor record a change. The next reconciliation
+resolves an operation that could not be ended.
+
 `unmanaged_deployment` also covers an unload with no observed deployment ID
 but a remaining process, endpoint or alias. A missing ownership marker is not
 evidence of a stopped model. `already_stopped` is returned only after the

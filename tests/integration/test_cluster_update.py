@@ -9,7 +9,14 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from lifecycle_fakes import CANARY, HEAD_AND_WORKER, LifecycleTestCase, fake_nodes, spec
+from lifecycle_fakes import (
+    CANARY,
+    HEAD_AND_WORKER,
+    LifecycleTestCase,
+    failing_call,
+    fake_nodes,
+    spec,
+)
 
 from controller.operations import OperationAction, OperationRecord, OperationState
 from controller.resources import safe_text
@@ -248,6 +255,26 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertIsNone(self.transport.observe("node-b").deployment_id)
         self.assertEqual(("ready", "stopped"), self.journaled_states("tp"))
         self.assertReadable(operation)
+
+    def test_unexpected_stop_error_leaves_the_deployment_unknown(self) -> None:
+        with failing_call(self.transport, "stop", KeyError("node-b"), number=2):
+            operation = self.update()
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("internal_error", operation.error_code)
+        self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+
+    def test_unexpected_restore_error_stops_the_started_ranks(self) -> None:
+        with (
+            failing_call(self.transport, "start", KeyError("node-a"), number=2),
+            self.assertLogs("controller.orchestrator", "ERROR"),
+        ):
+            operation = self.update()
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("update_restore_failed", operation.error_code)
+        self.assertIsNone(self.transport.observe("node-b").deployment_id)
+        self.assertEqual(("ready", "stopped"), self.journaled_states("tp"))
 
     def test_unmanaged_workload_refuses_before_any_change(self) -> None:
         self.unload("tp")

@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import unittest
 from dataclasses import replace
 from unittest.mock import patch
@@ -15,6 +16,7 @@ from lifecycle_fakes import (
     ExitedContainer,
     FailingNewStart,
     LifecycleTestCase,
+    failing_call,
     fake_nodes,
     spec,
 )
@@ -278,6 +280,107 @@ class LoadAndUnloadTests(LifecycleTestCase):
             "completion_canary_failed",
             [event.code for event in self.journal.events(operation.id)],
         )
+
+
+class UnexpectedErrorTests(LifecycleTestCase):
+    """An error no step expects takes the same path as an ``OperationError``."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.load_ready(spec("old"))
+
+    def test_load_restores_the_replaced_deployment(self) -> None:
+        locked = sqlite3.OperationalError("database is locked")
+        for point, failure in (
+            ("stopped", failing_call(self.journal, "acquire_locks", locked, number=2)),
+            ("started", failing_call(self.journal, "acquire_locks", locked, number=3)),
+            ("start", failing_call(self.transport, "start", KeyError("node-a"))),
+            ("commit", failing_call(self.journal, "finish", locked)),
+        ):
+            with (
+                self.subTest(point=point),
+                failure,
+                self.assertLogs("controller.orchestrator", "ERROR") as logs,
+            ):
+                operation = self.load(spec("new"))
+
+                self.assertEqual(OperationState.FAILED, operation.state)
+                self.assertEqual("internal_error", operation.error_code)
+                self.assertEqual("restored", operation.result["rollback"])
+                self.assertEqual("old", self.transport.observe("node-a").deployment_id)
+                self.assertEqual(("ready", "ready"), self.journaled_states("old"))
+                self.assertEqual(("stopped", "failed"), self.journaled_states("new"))
+                self.assertIn("Traceback", logs.output[0])
+
+    def test_unload_and_recovery_end_uncertain(self) -> None:
+        for action, submit in (
+            (OperationAction.UNLOAD, self.engine.submit_unload),
+            (OperationAction.RECOVER, self.engine.submit_recover),
+        ):
+            target = "old" if action is OperationAction.UNLOAD else spec("old")
+            queued, _ = submit(target, idempotency_key=next(self.new_keys))
+            with (
+                self.subTest(action=action.value),
+                failing_call(self.transport, "stop", KeyError("node-a")),
+                self.assertLogs("controller.orchestrator", "ERROR"),
+            ):
+                operation = self.engine.run(queued.id)
+
+                self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+                self.assertEqual("internal_error", operation.error_code)
+                self.assertEqual(("stopped", "unknown"), self.journaled_states("old"))
+
+    def test_rollback_that_cannot_be_journaled_needs_attention(self) -> None:
+        save = self.journal.save_deployment
+
+        def refuse_the_failed_record(record):
+            if record.observed_state == "failed":
+                raise sqlite3.OperationalError("database or disk is full")
+            return save(record)
+
+        self.transport.node("node-a").canary_completion_tokens = 0
+        with (
+            patch.object(self.journal, "save_deployment", refuse_the_failed_record),
+            self.assertLogs("controller.orchestrator", "ERROR"),
+        ):
+            operation = self.load(spec("new", canary=CANARY))
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("internal_error", operation.error_code)
+        self.assertEqual("old", self.transport.observe("node-a").deployment_id)
+
+    def test_rollback_does_not_begin_without_the_journal(self) -> None:
+        full = sqlite3.OperationalError("database or disk is full")
+        start = self.transport.start
+
+        def start_and_break_journal(node_id, deployment, assignment):
+            journal_writes.start()
+            return start(node_id, deployment, assignment)
+
+        journal_writes = patch.object(self.journal, "_write", side_effect=full)
+        with (
+            patch.object(self.transport, "start", start_and_break_journal),
+            self.assertLogs("controller.orchestrator", "ERROR"),
+            self.assertRaises(sqlite3.OperationalError),
+        ):
+            self.load(spec("new"))
+        journal_writes.stop()
+
+        self.assertEqual(("start", "node-a", "new"), self.changes_since(0)[-1])
+        [operation] = self.journal.list_operations(states=[OperationState.RUNNING])
+        self.assertEqual((operation.id,), self.reconcile().completed_operations)
+        self.assertEqual(("stopped", "stopped"), self.journaled_states("old"))
+        self.assertEqual(("ready", "ready"), self.journaled_states("new"))
+
+    def test_killed_worker_leaves_the_operation_to_the_reconciler(self) -> None:
+        with (
+            failing_call(self.transport, "start", KeyboardInterrupt()),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            self.load(spec("new"))
+
+        [operation] = self.journal.list_operations(states=[OperationState.RUNNING])
+        self.assertEqual((operation.id,), self.reconcile().needs_attention_operations)
 
 
 class ClusterPlacementTests(LifecycleTestCase):

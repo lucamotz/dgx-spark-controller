@@ -7,8 +7,10 @@ from __future__ import annotations
 
 import itertools
 import unittest
+from contextlib import AbstractContextManager
 from dataclasses import replace
 from typing import Any
+from unittest.mock import patch
 
 from controller.operations import (
     DeploymentSpec,
@@ -96,6 +98,21 @@ class ExitedContainer(FakeNodeTransport):
                 facts={"exited_deployment_id": "exited"},
             )
         return observed
+
+
+def failing_call(
+    target: object, method: str, error: BaseException, *, number: int = 1
+) -> AbstractContextManager[Any]:
+    """Make the ``number``-th call of a method raise ``error``; the others work."""
+    real = getattr(target, method)
+    calls = itertools.count(1)
+
+    def call(*args: Any, **kwargs: Any) -> Any:
+        if next(calls) == number:
+            raise error
+        return real(*args, **kwargs)
+
+    return patch.object(target, method, call)
 
 
 class LifecycleTestCase(unittest.TestCase):

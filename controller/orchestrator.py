@@ -12,6 +12,7 @@ after a change stops the partial new deployment and restores the previous one.
 
 from __future__ import annotations
 
+import logging
 import time
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager
@@ -38,6 +39,8 @@ from controller.verification import (
     PreflightFailed,
     require_canary_request,
 )
+
+logger = logging.getLogger(__name__)
 
 # The code and message of a journal event.
 _Event = tuple[str, str]
@@ -143,36 +146,34 @@ class OperationOrchestrator:
         operation, claimed = self.journal.claim_operation(operation_id)
         if not claimed:
             return operation
+        progress = _Progress()
         try:
             if operation.action == OperationAction.LOAD:
                 return self._run_load(
                     operation.id,
                     DeploymentSpec.from_dict(operation.request["deployment"]),
+                    progress,
                 )
             if operation.action == OperationAction.UNLOAD:
                 return self._run_unload(
-                    operation.id, str(operation.request["deployment_id"])
+                    operation.id, str(operation.request["deployment_id"]), progress
                 )
             if operation.action == OperationAction.RECOVER:
                 return self._run_recover(
                     operation.id,
                     DeploymentSpec.from_dict(operation.request["deployment"]),
+                    progress,
                 )
             raise OperationError(
                 "unsupported_action", f"Cannot execute action {operation.action.value}."
             )
-        except OperationError as error:
-            return self.journal.finish_with_error(operation.id, error)
-        except Exception as error:  # pragma: no cover
-            # Last resort: a claimed operation must never stay running.
+        except Exception as error:
+            # Last resort: a claimed operation must never stay running or hide a
+            # change whose cleanup could not be journaled.
             return self.journal.finish_with_error(
                 operation.id,
-                OperationError(
-                    "internal_error",
-                    f"Unexpected operation engine error: {error}",
-                    "Inspect the operation events and run reconciliation before "
-                    "another mutation.",
-                ),
+                _as_operation_error(error),
+                needs_attention=progress.mutated,
             )
 
     def preflight(self, spec: DeploymentSpec) -> list[Mapping[str, str]]:
@@ -239,7 +240,7 @@ class OperationOrchestrator:
             )
             for spec in specs:
                 self._verifier.wait_released(operation_id, spec)
-        except OperationError:
+        except Exception:
             for spec in specs:
                 self._save_deployment(
                     operation_id, spec, desired="ready", observed="unknown"
@@ -287,8 +288,10 @@ class OperationOrchestrator:
                 "update may have changed the runtime.",
             )
             evidence = self._verifier.prove_ready(operation_id, placements)
-        except OperationError as error:
-            raise self._undo_restore(operation_id, specs, started, error) from None
+        except Exception as error:
+            raise self._undo_restore(
+                operation_id, specs, started, _as_operation_error(error)
+            ) from None
         for spec in specs:
             self._save_deployment(operation_id, spec, desired="ready", observed="ready")
         return [
@@ -328,17 +331,19 @@ class OperationOrchestrator:
             error.remediation,
         )
 
-    def _run_load(self, operation_id: str, spec: DeploymentSpec) -> OperationRecord:
-        progress = _Progress()
+    def _run_load(
+        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
+    ) -> OperationRecord:
         with self._leases.hold(
             operation_id, spec.node_ids, "Acquiring placement leases."
         ):
             try:
                 return self._load(operation_id, spec, progress)
-            except OperationError as error:
+            except Exception as error:
+                failure = _as_operation_error(error)
                 if progress.mutated:
-                    return self._rollback_load(operation_id, spec, progress, error)
-                return self.journal.finish_with_error(operation_id, error)
+                    return self._rollback_load(operation_id, spec, progress, failure)
+                return self.journal.finish_with_error(operation_id, failure)
 
     def _load(
         self, operation_id: str, spec: DeploymentSpec, progress: _Progress
@@ -694,7 +699,9 @@ class OperationOrchestrator:
         self._verifier.wait_ready(operation_id, spec)
         self._save_deployment(operation_id, spec, desired="ready", observed="ready")
 
-    def _run_unload(self, operation_id: str, deployment_id: str) -> OperationRecord:
+    def _run_unload(
+        self, operation_id: str, deployment_id: str, progress: _Progress
+    ) -> OperationRecord:
         deployment = self.journal.get_deployment(deployment_id)
         if deployment is None:
             raise OperationError(
@@ -703,14 +710,15 @@ class OperationOrchestrator:
                 "Refresh deployments and retry.",
             )
         spec = DeploymentSpec.from_dict(deployment.spec)
-        progress = _Progress()
         with self._leases.hold(
             operation_id, spec.node_ids, "Acquiring deployment leases."
         ):
             try:
                 return self._unload(operation_id, spec, progress)
-            except OperationError as error:
-                return self._finish_failed_stop(operation_id, spec, progress, error)
+            except Exception as error:
+                return self._finish_failed_stop(
+                    operation_id, spec, progress, _as_operation_error(error)
+                )
 
     def _unload(
         self, operation_id: str, spec: DeploymentSpec, progress: _Progress
@@ -777,15 +785,18 @@ class OperationOrchestrator:
             message="Deployment is stopped and memory release is verified.",
         )
 
-    def _run_recover(self, operation_id: str, spec: DeploymentSpec) -> OperationRecord:
-        progress = _Progress()
+    def _run_recover(
+        self, operation_id: str, spec: DeploymentSpec, progress: _Progress
+    ) -> OperationRecord:
         with self._leases.hold(
             operation_id, spec.node_ids, "Acquiring recovery leases."
         ):
             try:
                 return self._recover(operation_id, spec, progress)
-            except OperationError as error:
-                return self._finish_failed_stop(operation_id, spec, progress, error)
+            except Exception as error:
+                return self._finish_failed_stop(
+                    operation_id, spec, progress, _as_operation_error(error)
+                )
 
     def _recover(
         self, operation_id: str, spec: DeploymentSpec, progress: _Progress
@@ -1004,6 +1015,18 @@ class OperationOrchestrator:
                 updated_at=now,
             )
         )
+
+
+def _as_operation_error(error: Exception) -> OperationError:
+    """``error`` itself, or an ``internal_error`` once its traceback is logged."""
+    if isinstance(error, OperationError):
+        return error
+    logger.error("operation engine failed", exc_info=error)
+    return OperationError(
+        "internal_error",
+        f"Unexpected operation engine error: {error}",
+        "Inspect the operation events and run reconciliation before another mutation.",
+    )
 
 
 def _ranks_of(specs: Iterable[DeploymentSpec]) -> list[_Rank]:
