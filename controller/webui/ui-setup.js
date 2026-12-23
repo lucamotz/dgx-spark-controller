@@ -102,13 +102,18 @@ function nodeEntry(host) {
   if (!wizard.selected.has(host)) {
     wizard.selected.set(host, {
       host,
-      port: 22,
+      port: "22", // As typed; empty means 22.
       user: wizard.overview.default_ssh_user,
       keyId: wizard.overview.ssh_keys[0]?.id || "",
       ...unknownServer(),
     });
   }
   return wizard.selected.get(host);
+}
+
+// The part of a request that names a node's SSH server.
+function sshServer({ host, port }) {
+  return { host, port: Number(port || 22) };
 }
 
 function identifiedNodes() {
@@ -151,7 +156,7 @@ function pollScan() {
 }
 
 async function loadHostKeys(entry) {
-  entry.hostKeys = (await apiPost("/setup/host-keys", { host: entry.host, port: entry.port })).keys;
+  entry.hostKeys = (await apiPost("/setup/host-keys", sshServer(entry))).keys;
 }
 
 async function trustHostKeys(entry) {
@@ -165,7 +170,7 @@ async function trustHostKeys(entry) {
   if (!confirmed) return;
   await withBusy(`hostkey:${entry.host}`, async () => {
     const fingerprints = keys.map((key) => key.fingerprint_sha256);
-    await apiPost("/setup/host-keys/trust", { host: entry.host, port: entry.port, fingerprints });
+    await apiPost("/setup/host-keys/trust", { ...sshServer(entry), fingerprints });
     await loadHostKeys(entry);
   });
 }
@@ -177,8 +182,7 @@ async function identify(entry) {
   }
   await withBusy(`identify:${entry.host}`, async () => {
     const { identity } = await apiPost("/setup/identify", {
-      host: entry.host,
-      port: entry.port,
+      ...sshServer(entry),
       user: entry.user,
       key_id: entry.keyId,
     });
@@ -197,7 +201,7 @@ async function identify(entry) {
 
 async function checkLinks(entry) {
   await withBusy(`links:${entry.host}`, async () => {
-    entry.links = (await apiPost("/setup/links", { host: entry.host, port: entry.port })).links;
+    entry.links = (await apiPost("/setup/links", sshServer(entry))).links;
   });
 }
 
@@ -226,8 +230,7 @@ async function saveNodes() {
     await apiPost("/setup/nodes", {
       replace: wizard.replace,
       nodes: nodes.map((entry) => ({
-        host: entry.host,
-        port: entry.port,
+        ...sshServer(entry),
         key_id: entry.keyId,
         node_id: entry.nodeId,
         display_name: entry.displayName,
@@ -278,7 +281,7 @@ function updateField(field) {
   const { nodeField: name, host } = field.dataset;
   if (!name) return;
   const entry = nodeEntry(host);
-  const value = name === "port" ? Number(field.value) || 22 : field.value.trim();
+  const value = field.value.trim();
   if (value === entry[name]) return;
   entry[name] = value;
   if (!["user", "keyId", "port"].includes(name)) return;
@@ -395,7 +398,7 @@ function renderNode(entry) {
       </div>
       <div class="setup-grid">
         ${nodeInput(entry, "user", "SSH user", `placeholder="the Linux user on the Spark" autocomplete="off" ${locked}`)}
-        ${nodeInput(entry, "port", "SSH port", `type="number" min="1" max="65535" ${locked}`)}
+        ${nodeInput(entry, "port", "SSH port", `type="number" min="1" max="65535" placeholder="22" ${locked}`)}
         ${labelledField("SSH key", `<select class="select-input" data-node-field="keyId" data-host="${host}" ${locked}>${keyOptions(entry.keyId)}</select>`)}
       </div>
       <div class="setup-step">

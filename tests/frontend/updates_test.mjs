@@ -67,12 +67,12 @@ test("the refresh during a check keeps the focus and the typed password", async 
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const page = openPage(`<section id="page-updates"></section>`);
   const root = page.querySelector("#page-updates");
+  const settings = { enabled: false, weekdays: ["sun"], time: "03:00", source: "directory", directory: "/mirror" };
   answerWith({
-    "GET /updates": {
+    "GET /updates": () => ({
       nodes: [{ ...node, helper: "missing" }], checking: true, checked_at: null, check_error: null, active_operation_id: null, last_operation: null,
-      settings: { enabled: false, weekdays: ["sun"], time: "03:00", source: "directory", directory: "/mirror" },
-      settings_error: null, schedule_error: null, next_run_at: null, timezone: "CET",
-    },
+      settings, settings_error: null, schedule_error: null, next_run_at: null, timezone: "CET",
+    }),
   });
   mountUpdates(root, { state: { page: "updates" }, toast: assert.fail });
   await refreshUpdates();
@@ -80,6 +80,11 @@ test("the refresh during a check keeps the focus and the typed password", async 
   enter(root.querySelector("#update-sudo-password"), "secret");
   await refresh();
   assert.equal(page.activeElement?.id, "update-sudo-password");
+  root.querySelector(`[data-updates-field="directory"]`).focus();
+  settings.directory = "/mirror/new"; // Saved in another window.
+  await refresh();
+  assert.equal(page.activeElement?.dataset.updatesField, "directory");
+  assert.equal(page.activeElement.value, "/mirror/new");
   enter(root.querySelector(`[data-updates-field="directory"]`), "/mirror/up");
   await refresh();
   assert.equal(root.querySelector("#update-sudo-password").value, "secret");

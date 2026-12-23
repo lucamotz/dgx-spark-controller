@@ -114,7 +114,33 @@ test("the refresh during a prepare does not interrupt typing", async (t) => {
   await refresh();
   assert.equal(page.activeElement?.dataset.recipeSetting, "gpu_memory_utilization");
   assert.equal(page.activeElement.value, "0.");
+  enter(root.querySelector(`[data-recipe-setting="port"]`), "");
+  await refresh();
+  assert.equal(page.activeElement?.dataset.recipeSetting, "port");
+  assert.equal(page.activeElement.value, "");
   act("discard").click();
+});
+
+test("the field in use shows the new model once its inspection has answered", async () => {
+  const inspected = (name) => ({
+    model: { ...recipe.model, warnings: [] }, fit: [], suggested: { served_alias: name, display_name: name, settings },
+  });
+  let answer;
+  const answers = [inspected("model-a"), new Promise((resolve) => { answer = resolve; })];
+  const { page, root, act, save } = await openRecipes({ "POST /catalog/models/inspect": () => answers.shift() });
+  const alias = () => root.querySelector(`[data-recipe-field="served_alias"]`);
+  enter(root.querySelector("#recipe-link"), "org/model-a");
+  act("inspect").click();
+  await settle();
+  enter(root.querySelector("#recipe-link"), "org/model-b");
+  act("inspect").click();
+  enter(alias(), "typed-for-a");
+  answer(inspected("model-b"));
+  await settle();
+  assert.equal(alias().value, "model-b");
+  assert.ok(page.activeElement === alias());
+  const { model_link, served_alias } = await save();
+  assert.deepEqual({ model_link, served_alias }, { model_link: "org/model-b", served_alias: "model-b" });
 });
 
 test("a form that stays open after a failed inspection is saved for its own model", async () => {

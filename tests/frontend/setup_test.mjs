@@ -88,11 +88,30 @@ test("another SSH user keeps the host key but not the identity or the model root
 });
 
 test("the connection of a node cannot change while a request for it runs", async () => {
-  const { field, start } = await openIdentifiedNode("192.0.2.9");
+  const { root, field, start } = await openIdentifiedNode("192.0.2.9");
   start("identify");
   for (const name of ["user", "port", "keyId"]) assert.equal(field(name).disabled, true, name);
   await settle();
   assert.equal(field("port").disabled, false);
+  field("port").focus();
+  root.querySelector(`[data-setup-action="identify"][data-host="192.0.2.9"]`).dispatch("click"); // Without moving the focus.
+  assert.equal(field("port").disabled, true, "also in the field in use");
+  await settle();
+});
+
+test("an emptied field stays empty, and shows a default that is filled in later", async () => {
+  const { page, requests, field, run } = await openIdentifiedNode("192.0.2.10");
+  enter(field("port"), "2222");
+  enter(field("port"), "");
+  await refreshSetup();
+  assert.equal(field("port").value, "");
+  assert.ok(page.activeElement === field("port"));
+  await run("host-keys");
+  assert.deepEqual(requests.at(-1), ["POST /setup/host-keys", { host: "192.0.2.10", port: 22 }]);
+  enter(field("user"), "");
+  await refreshSetup();
+  assert.equal(field("user").value, "operator");
+  assert.ok(page.activeElement === field("user"));
 });
 
 test("each known_hosts comparison has its own note", () => {

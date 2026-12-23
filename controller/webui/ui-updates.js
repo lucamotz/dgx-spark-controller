@@ -326,6 +326,7 @@ function render() {
     || data.nodes.some((node) => node.helper !== "ready");
   // The sudo password lives only in its input, so a poll re-render keeps that element.
   const password = root.querySelector("#update-sudo-password");
+  const focused = password && document.activeElement === password;
   redraw(root, `
     <div class="page-intro split-intro">
       <div>
@@ -340,5 +341,8 @@ function render() {
     </div>
     ${data ? overviewMarkup(data) : ""}`);
   const slot = root.querySelector("#update-sudo-password");
-  if (password && slot !== password) slot?.replaceWith(password);
+  if (password && slot) {
+    slot.replaceWith(password);
+    if (focused) password.focus();
+  }
 }

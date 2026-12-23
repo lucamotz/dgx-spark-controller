@@ -340,18 +340,25 @@ function controlKey({ tagName, id, dataset, type, value }) {
   return JSON.stringify([tagName, id, dataset, type === "radio" && value]);
 }
 
+// Whether two fields hold the same value; a half-typed "0." is the number 0.
+function sameValue(field, other) {
+  return field.type === "number" ? Number(field.value) === Number(other.value) : field.value.trim() === other.value.trim();
+}
+
 /* Replaces a page's markup without interrupting its user. The control in use
- * keeps the focus, and a text field also its element, so the caret and a
- * half-typed number stay. The text of the other fields comes from the page's
- * state, which therefore has to follow every input event. */
+ * keeps the focus. A text field also keeps its element, and so the caret and a
+ * half-typed number, unless the page's state now has another value for it or
+ * locks it: the page always shows what it will send. The state therefore has to
+ * follow every input event. */
 export function redraw(root, markup) {
   const used = root.contains(document.activeElement) ? document.activeElement : null;
   root.innerHTML = markup;
   const control = used && [...root.querySelectorAll("button, input, select")].find((item) => controlKey(item) === controlKey(used));
   if (!control) return;
-  const typing = used.tagName === "INPUT" && !["checkbox", "radio"].includes(used.type);
-  if (typing) control.replaceWith(used);
-  (typing ? used : control).focus({ preventScroll: true });
+  const isText = used.tagName === "INPUT" && !["checkbox", "radio"].includes(used.type);
+  const keep = isText && !control.disabled && sameValue(control, used);
+  if (keep) control.replaceWith(used);
+  (keep ? used : control).focus({ preventScroll: true });
 }
 
 // Calls onClick(element) for a click on any element that matches selector.
