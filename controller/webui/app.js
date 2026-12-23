@@ -234,7 +234,7 @@ async function loadSnapshot({ quiet = false } = {}) {
   elements.syncTime.textContent = `last sync ${formatRelativeTime(state.lastSync)}`;
   setNotice("");
   if (state.setup.config_error) {
-    setNotice(`The node configuration is invalid: ${state.setup.config_error.message}`);
+    setNotice(`The controller could not load its configuration: ${state.setup.config_error.message}`);
   } else if (state.setup.setup_required) {
     setNotice("No DGX Spark nodes are configured yet. Use Setup to find and connect them.", "neutral");
     if (!state.setupRedirected && state.page === "dashboard") {

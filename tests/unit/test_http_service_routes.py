@@ -144,6 +144,44 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         self.assertEqual(202, reconcile[0], reconcile)
         self.assertEqual(nodes, sorted(recipe_nodes))
 
+    def test_requests_name_the_reason_of_a_failed_reload_until_it_recovers(
+        self,
+    ) -> None:
+        draft_id, _operation = self.prepared_recipe()
+        blocked = (
+            ("GET", "/api/v1/nodes"),
+            ("POST", f"/api/v1/recipes/{draft_id}/delete"),
+        )
+        with (
+            self.assertLogs("controller.host", "ERROR") as logs,
+            patch(
+                "controller.host.load_profiles",
+                side_effect=OSError(24, "Too many open files"),
+            ),
+        ):
+            self.host.request_reload()
+            for route in blocked:
+                with self.subTest(route):
+                    status, body = self.request(*route)
+                    error = body["error"]
+                    self.assertEqual((409, "setup_required"), (status, error["code"]))
+                    self.assertIn("Too many open files", error["message"])
+        # Every request tries again; one unchanged reason is logged once.
+        self.assertEqual(1, len(logs.records))
+        status, nodes = self.request("GET", "/api/v1/nodes")
+        self.assertEqual((200, 2), (status, len(nodes["items"])))
+        self.assertIsNone(self.host.status()["config_error"])
+
+    def test_requests_name_the_invalid_configuration_file(self) -> None:
+        self.onboard(self.host.setup)
+        self.host.nodes_path.write_text("{")
+        self.host.request_reload()
+        status, body = self.request("GET", "/api/v1/nodes")
+        self.assertEqual((409, "setup_required"), (status, body["error"]["code"]))
+        self.assertIn("invalid JSON at line 1", body["error"]["message"])
+        self.assertIn("restart the controller", body["error"]["remediation"])
+        self.assertNotIn("redacted", body["error"]["remediation"])
+
     def test_service_errors_map_to_a_status_and_the_stable_envelope(self) -> None:
         for method, path, body, expected in (
             (

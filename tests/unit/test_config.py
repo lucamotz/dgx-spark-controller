@@ -9,6 +9,7 @@ import unittest
 from collections.abc import Iterator
 from dataclasses import MISSING, fields, is_dataclass
 from pathlib import Path
+from unittest.mock import patch
 
 from controller.config import (
     ConfigError,
@@ -144,6 +145,27 @@ class ConfigContractTests(unittest.TestCase):
             path = Path(directory) / "nodes.json"
             path.write_bytes(b"\xef\xbb\xbf" + NODES_PATH.read_bytes())
             self.assertEqual(load_nodes(NODES_PATH), load_nodes(path))
+
+    def test_a_file_nested_too_deeply_is_a_config_error_naming_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "nodes.json")
+            path.write_text("[" * 200_000)
+            with self.assertRaisesRegex(ConfigError, "nodes.json: .*nested"):
+                load_nodes(path)
+
+    def test_a_profile_deleted_after_the_listing_is_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("a", "b"):
+                document = _json(PROFILE_PATH) | {"profile_id": name}
+                Path(directory, f"{name}.json").write_text(json.dumps(document))
+
+            def delete_the_next_one(path: Path):
+                Path(directory, "b.json").unlink(missing_ok=True)
+                return load_profile(path)
+
+            with patch("controller.config.load_profile", delete_the_next_one):
+                profiles = load_profiles(directory)
+        self.assertEqual(["a"], [profile.profile_id for profile in profiles])
 
     def test_a_file_that_is_not_utf8_is_a_config_error_naming_the_file(self):
         with tempfile.TemporaryDirectory() as directory:

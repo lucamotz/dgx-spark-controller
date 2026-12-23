@@ -189,12 +189,7 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
         if app is None:
             if route == ("GET", "bootstrap"):
                 return self._setup_bootstrap(host), HTTPStatus.OK
-            raise ApplicationError(
-                "setup_required",
-                "No nodes are configured yet.",
-                "Open Setup to discover and connect your DGX Spark nodes.",
-                status=409,
-            )
+            raise self._setup_required()
         return self._lifecycle_api(host, app, route, query)
 
     def _lifecycle_api(
@@ -424,9 +419,31 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             else {"id": operation.id, "state": operation.state.value}
         )
 
-    @staticmethod
-    def _service_error(error: ControllerError) -> ApplicationError:
+    def _setup_required(self) -> ApplicationError:
+        """Say why there is no lifecycle application."""
+        status = self.server.host.status()
+        problem, retrying = status["config_error"], status["reload_pending"]
+        if problem is None:
+            message = "No nodes are configured yet."
+            remediation = "Open Setup to discover and connect your DGX Spark nodes."
+        else:
+            message = (
+                f"The controller could not load its configuration: {problem['message']}"
+            )
+            remediation = (
+                "Retry the request. If it continues, inspect the local controller log."
+                if retrying
+                else "Open the controller to see which file it names. Correct it, "
+                "then save the nodes in Setup or restart the controller."
+            )
+        return ApplicationError(
+            "setup_required", message, remediation, status=409, retryable=retrying
+        )
+
+    def _service_error(self, error: ControllerError) -> ApplicationError:
         """Give a setup, catalog or recipe error its HTTP status."""
+        if error.code == "setup_required":
+            return self._setup_required()
         status = 400
         if error.code in NOT_FOUND_CODES:
             status = 404

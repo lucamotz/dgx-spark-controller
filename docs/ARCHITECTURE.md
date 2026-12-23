@@ -95,8 +95,10 @@ watchdog, and the update service and relay for the whole process. It builds a
   profile directory, does not run startup reconciliation again, and refreshes
   node observations in the background. A request that arrives during a rebuild
   waits for the new application. If the configuration is invalid by then, the
-  controller is in setup mode until the next successful rebuild. The journal,
-  wizard state and the prepare worker survive rebuilds.
+  controller is in setup mode until the next successful rebuild, and requests
+  are told why. After any other error the rebuild stays pending and the next
+  request tries it again. The journal, wizard state and the prepare worker
+  survive rebuilds.
 
 Profiles are loaded from the hand-reviewed directory (`<config>/profiles`) and
 the generated directory (`<data>/profiles`); see

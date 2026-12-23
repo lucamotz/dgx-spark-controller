@@ -179,9 +179,21 @@ class ServiceHost:
             # The old worker must be done before a new one may touch the nodes.
             if self._app is not None and not self._app.close_if_idle():
                 return
-            self._reload_pending = False
             self._app = self._node_ops = self._update_ops = None
-            self._build(start_reconciliation=False)
+            try:
+                self._build(start_reconciliation=False)
+            except Exception as error:
+                # No fault of the configuration, so the reload stays pending and
+                # the next request tries again.
+                problem = {
+                    "code": "internal_error",
+                    "message": f"{type(error).__name__}: {error}",
+                }
+                if problem != self._config_error:
+                    logger.exception("the reload failed and will be tried again")
+                self._config_error = problem
+            else:
+                self._reload_pending = False
 
     def close(self) -> None:
         """Stop local workers; remote deployments are intentionally left running."""

@@ -880,6 +880,10 @@ def _load_json(path: Path) -> Any:
             str(path),
             f"invalid JSON at line {exc.lineno}, column {exc.colno}",
         ) from exc
+    except RecursionError:
+        raise ConfigError(
+            ErrorCode.CONFIG_INVALID_JSON, str(path), "the JSON is nested too deeply"
+        ) from None
 
 
 def load_nodes(path: str | Path) -> tuple[NodeConfig, ...]:
@@ -922,7 +926,13 @@ def load_profiles(
     profiles: list[ModelProfile] = []
     seen: set[str] = set()
     for path in paths:
-        profile = load_profile(path)
+        try:
+            profile = load_profile(path)
+        except ConfigError:
+            if path.exists(follow_symlinks=False):
+                raise
+            # Deleted since the listing, for example together with its recipe.
+            continue
         _require_unique_id(profile.profile_id, str(path), kind="profile", seen=seen)
         profiles.append(profile)
     return tuple(profiles)
