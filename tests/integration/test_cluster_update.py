@@ -210,8 +210,8 @@ class ClusterUpdateTests(LifecycleTestCase):
     def test_an_unexpected_error_leaves_its_traceback_but_no_secret_in_the_log(
         self,
     ) -> None:
-        def broken_reboot(node_id):
-            raise RuntimeError(f"{node_id}: HF_TOKEN=abc123")
+        def broken_reboot(*_args):
+            raise RuntimeError("HF_TOKEN=abc123")
 
         self.updates.reboot = broken_reboot
 

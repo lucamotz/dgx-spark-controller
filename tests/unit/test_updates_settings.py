@@ -11,6 +11,7 @@ import stat
 import tempfile
 import time
 import unittest
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -286,25 +287,43 @@ class SettingsStoreTests(unittest.TestCase):
         self.assertEqual("invalid_update_settings", caught.exception.code)
 
 
-class SchedulerTests(unittest.TestCase):
-    def test_a_failed_tick_leaves_no_secret_in_the_log(self) -> None:
-        def broken_tick() -> None:
-            raise RuntimeError("HF_TOKEN=abc123")
+class UnexpectedErrorTests(unittest.TestCase):
+    """An unexpected error in a background thread is logged without secrets."""
 
-        store = mock.Mock(spec=SettingsStore)
-        service = UpdateService(
-            store=store, relay=mock.Mock(), app=lambda: None, node_ops=lambda: None
+    def setUp(self) -> None:
+        self.app: Any = mock.Mock(nodes={"spark-a": None})
+        self.ops = mock.Mock()
+        self.ops.facts.side_effect = RuntimeError("HF_TOKEN=abc123")
+        self.service = UpdateService(
+            store=mock.Mock(spec=SettingsStore, load=UpdateSettings),
+            relay=mock.Mock(),
+            app=lambda: self.app,
+            node_ops=lambda: self.ops,
         )
+
+    def assert_logged(self, run: Callable[[], None]) -> None:
+        with self.assertLogs("controller", "ERROR") as logs:
+            run()
+        self.assertIn("RuntimeError", logs.output[0])
+        self.assertNotIn("abc123", logs.output[0])
+
+    def test_of_the_schedule(self) -> None:
         with (
-            mock.patch.object(service, "tick", broken_tick),
-            mock.patch.object(service, "_stop") as stop,
-            self.assertLogs("controller", "ERROR") as logs,
+            mock.patch.object(self.service, "tick", self.ops.facts),
+            mock.patch.object(self.service, "_stop") as stop,
         ):
             stop.wait.side_effect = [False, True]
-            service._schedule_loop()
+            self.assert_logged(self.service._schedule_loop)
 
-        self.assertIn("in broken_tick", logs.output[0])
-        self.assertNotIn("abc123", logs.output[0])
+    def test_of_a_check(self) -> None:
+        self.assert_logged(lambda: self.service._check(self.ops, ("spark-a",)))
+        self.app = None
+        self.assertEqual(
+            "The check stopped unexpectedly.", self.service.overview()["check_error"]
+        )
+
+    def test_of_a_probe(self) -> None:
+        self.assert_logged(self.service._probe_every_node)
 
 
 if __name__ == "__main__":
