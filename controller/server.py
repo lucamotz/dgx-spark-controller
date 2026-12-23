@@ -8,10 +8,11 @@ from __future__ import annotations
 import ipaddress
 import json
 import socket
+import socketserver
 from collections.abc import Mapping
 from concurrent.futures import Future
 from http import HTTPStatus
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any
 from urllib.parse import SplitResult, parse_qs, urlsplit
@@ -88,7 +89,9 @@ def is_loopback_host(host: str) -> bool:
         return False
 
 
-class ControllerHTTPServer(ThreadingHTTPServer):
+# ThreadingHTTPServer would look up the host's name in DNS, which can take longer
+# than the launcher waits.
+class ControllerHTTPServer(socketserver.ThreadingTCPServer):
     """Binds its port at once; requests that use ``host`` wait until it is set."""
 
     allow_reuse_address = True
