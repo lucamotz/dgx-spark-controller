@@ -17,8 +17,12 @@ Where to look:
 Paths are shown as `[redacted path]` in the UI. A text that looks like a shell
 command is shown only as `Remote command detail redacted.`: it contains `;`,
 `$(` or an option such as `--all`, or starts with `ssh`, `bash`, `sh`,
-`systemctl`, `systemd-run`, `journalctl` or `curl`. The detail is on the node,
-in the unit journal or the prepare status file.
+`systemctl`, `systemd-run`, `journalctl` or `curl`. The one exception is the
+sentence `stop.sh` prints when it refuses to stop a container of another
+deployment: it is shown with a comma in place of its semicolon. For a start or a
+prepare, the detail is on the node, in the unit journal or the prepare status
+file. `stop.sh` and the checks run directly over SSH, and the node keeps no copy
+of what they print.
 
 ## Setup
 
