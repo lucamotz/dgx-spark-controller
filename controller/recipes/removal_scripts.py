@@ -11,7 +11,9 @@ the model root is configured for the node is checked elsewhere, in
 :meth:`controller.recipes.artifacts.ArtifactCandidates.add`; a caller that
 removes weights needs both. Each script holds its target as a literal, quoted
 path, refuses symlinks, requires the physical path to match, and refuses while
-a prepare unit, a container or another profile could still use the target.
+a prepare unit, a container or another profile could still use the target. A
+container of the recipe itself that does not run, such as one that a crash left,
+does not count: it is removed with the recipe directory.
 """
 
 from __future__ import annotations
@@ -22,6 +24,7 @@ import shlex
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 
+from controller.projection import shared_deployment_id
 from controller.recipes.render import (
     CACHE_VOLUME,
     MODEL_DIR_RE,
@@ -32,8 +35,10 @@ from controller.recipes.render import (
     working_directory_for,
 )
 from controller.recipes.spec import IMAGE_REFERENCE_RE
+from controller.transport.managed_config import launcher_unit_name
 from controller.transport.script_output import parse_fields
 
+DEPLOYMENT_LABEL_KEY = "io.github.dgx-spark-controller.deployment"  # as in start.sh
 REMOVAL_STATES = frozenset({"removed", "absent", "refused", "failed"})
 _REASON_RE = re.compile(r"[a-z][a-z-]{0,31}\Z")
 _PLAIN_ABSOLUTE_RE = re.compile(r"(?:/[A-Za-z0-9._-]+)+\Z")
@@ -129,11 +134,17 @@ def require_image_target(image: str) -> None:
 def remove_recipe_directory_script(
     home: str, profile_id: str, prepare_id: str | None
 ) -> str:
-    """Remove a recipe directory unless its container or prepare unit exists."""
+    """Remove a recipe directory unless its container runs or its prepare unit exists.
+
+    A container of this deployment that does not run goes too, and so does the unit
+    that started it: once the profile is deleted, nothing else would remove them.
+    """
     require_recipe_target(home, profile_id)
     directory = working_directory_for(home, profile_id)
     target = shlex.quote(directory)
     relative = shlex.quote(f"{REMOTE_RECIPES_SUBDIR}/{profile_id}")
+    deployment = shared_deployment_id(profile_id)
+    launcher = shlex.quote(launcher_unit_name(deployment))
     containers = [container_name_for(profile_id)]
     lines = [
         'case "$HOME" in /?*) ;; *) result refused home ;; esac',
@@ -151,7 +162,16 @@ def remove_recipe_directory_script(
         )
     recipes_root = posixpath.dirname(directory)
     lines += [
+        "dead=$(docker ps --all --quiet --no-trunc "
+        f"--filter {shlex.quote(f'name=^/{containers[0]}$')} "
+        f"--filter {shlex.quote(f'label={DEPLOYMENT_LABEL_KEY}={deployment}')} "
+        "--filter status=exited --filter status=created --filter status=dead "
+        "2>/dev/null)",
+        # Without --force, Docker refuses if it was started in the meantime. The
+        # next check then finds it, and also refuses if Docker does not answer.
+        'if [ -n "$dead" ]; then docker rm -- "$dead" >/dev/null 2>&1; fi',
         "no_container " + " ".join(shlex.quote(name) for name in containers),
+        f"systemctl --user stop --no-block {launcher} >/dev/null 2>&1 || true",
         f"rm -rf -- {target} || result failed rm",
         # Leave no empty controller directories behind the last recipe.
         f"rmdir -- {shlex.quote(recipes_root)} "

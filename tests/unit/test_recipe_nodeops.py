@@ -26,6 +26,37 @@ from controller.recipes.removal_scripts import parse_removal
 from controller.resources import bounded_node_progress
 from controller.transport.ssh import SSHExecution
 
+# A docker with containers: one file per container, named by its id, that holds the
+# container's name, state and label. "rm" refuses one that runs, as Docker does.
+DOCKER_WITH_CONTAINERS = r"""
+echo "$*" >> "$DOCKER_LOG"
+cd "$CONTAINERS_DIR" || exit 1
+case "$1 $2" in
+  "ps --all")
+    [ -z "${DOCKER_IS_DOWN:-}" ] || exit 1
+    name=. label= states= names=
+    for option in "$@"; do
+      case "$option" in
+        name=*) name=${option#name=} ;;
+        label=*) label=${option#label=} ;;
+        status=*) states="$states ${option#status=} " ;;
+        "{{.Names}}") names=1 ;;
+      esac
+    done
+    for id in $(ls); do
+      read -r its_name its_state its_label < "$id"
+      [[ "/$its_name" =~ $name ]] || continue
+      [ -z "$label" ] || [ "$label" = "$its_label" ] || continue
+      [ -z "$states" ] || [[ "$states" == *" $its_state "* ]] || continue
+      if [ -n "$names" ]; then echo "$its_name"; else echo "$id"; fi
+    done ;;
+  "rm --")
+    [ -z "${STARTS_MEANWHILE:-}" ] || exit 1
+    grep -Eq " (exited|created|dead) " "$3" && rm "$3" ;;
+  "image inspect") echo "sha256:image" ;;
+esac
+"""
+
 
 class PrepareStatusTests(unittest.TestCase):
     def test_status_parser_keeps_only_allowlisted_keys(self) -> None:
@@ -302,6 +333,95 @@ class RemovalScriptContractTests(unittest.TestCase):
         )
         self.assertEqual(("refused", "home-mismatch"), (result.state, result.reason))
         self.assertTrue(target.exists())
+
+    def _remove_with_container(
+        self,
+        state: str,
+        *,
+        label: str = f"dep-{PROFILE}",
+        name: str = f"dgxc-{PROFILE}",
+        **environment: str,
+    ) -> tuple[str, str]:
+        """Remove the recipe directory on a node that has one container."""
+        stub_bin(self.root, "docker", DOCKER_WITH_CONTAINERS)
+        stub_bin(self.root, "systemctl", 'echo "$*" >> "$UNIT_LOG"; exit 3\n')
+        self.log.unlink(missing_ok=True)
+        self.units = self.root / "units.log"
+        self.units.write_text("")
+        self.containers = self.root / "containers"
+        self.containers.mkdir(exist_ok=True)
+        (self.containers / "0a1b").write_text(
+            f"{name} {state} io.github.dgx-spark-controller.deployment={label}\n"
+        )
+        (self.recipes / self.PROFILE).mkdir(parents=True, exist_ok=True)
+        self.environment |= {
+            "CONTAINERS_DIR": str(self.containers),
+            "UNIT_LOG": str(self.units),
+        }
+        ops, _executor = self.ops(**environment)
+        result = ops.remove_recipe_directory(
+            "spark-a", str(self.home), self.PROFILE, prepare_id=self.PREPARE
+        )
+        return result.state, result.reason
+
+    def test_a_dead_container_goes_with_the_recipe_directory(self) -> None:
+        for state in ("exited", "created", "dead"):
+            with self.subTest(state):
+                self.assertEqual(("removed", ""), self._remove_with_container(state))
+                self.assertFalse((self.recipes / self.PROFILE).exists())
+                self.assertEqual([], list(self.containers.iterdir()))
+                self.assertNotIn("--force", self.log.read_text())
+                self.assertIn(
+                    f"stop --no-block dgx-cluster-dep-{self.PROFILE}.service",
+                    self.units.read_text(),
+                )
+                # Nothing uses the image and the cache volume any more.
+                ops, _executor = self.ops()
+                image = ops.remove_image("spark-a", self.IMAGE)
+                self.assertEqual("removed", image.state)
+                self.assertEqual("removed", ops.remove_cache_volume("spark-a").state)
+
+    def test_a_container_that_may_run_or_is_not_ours_keeps_everything(self) -> None:
+        for case, options in {
+            **{
+                state: {"state": state}
+                for state in ("running", "restarting", "paused", "removing")
+            },
+            "another deployment": {"state": "exited", "label": "dep-g-other-00aa11"},
+            "no label": {"state": "exited", "label": ""},
+            "started meanwhile": {"state": "exited", "STARTS_MEANWHILE": "1"},
+        }.items():
+            with self.subTest(case):
+                self.assertEqual(
+                    ("refused", "container-exists"),
+                    self._remove_with_container(**options),
+                )
+                self.assertTrue((self.recipes / self.PROFILE).exists())
+                self.assertEqual(1, len(list(self.containers.iterdir())))
+                self.assertNotIn("dgx-cluster-", self.units.read_text())
+                if case != "started meanwhile":
+                    self.assertNotIn("rm --", self.log.read_text())
+        with self.subTest("docker does not answer"):
+            self.assertEqual(
+                ("refused", "docker-unavailable"),
+                self._remove_with_container("exited", DOCKER_IS_DOWN="1"),
+            )
+            self.assertTrue((self.recipes / self.PROFILE).exists())
+
+    def test_removes_the_recipe_directory_of_a_node_without_docker(self) -> None:
+        self.recipe_directory()
+        (self.root / "bin" / "docker").unlink()
+        ops, _executor = self.ops()
+        result = ops.remove_recipe_directory("spark-a", str(self.home), self.PROFILE)
+        self.assertEqual("removed", result.state)
+
+    def test_the_dead_container_of_another_recipe_stays(self) -> None:
+        for name in (f"dgxc-{self.PROFILE}-2", f"my-dgxc-{self.PROFILE}"):
+            with self.subTest(name):
+                self.assertEqual(
+                    ("removed", ""), self._remove_with_container("exited", name=name)
+                )
+                self.assertEqual(1, len(list(self.containers.iterdir())))
 
     def test_model_directory_is_kept_while_anything_may_use_it(self) -> None:
         name = "Qwen--Qwen3-8B-b968826d"
