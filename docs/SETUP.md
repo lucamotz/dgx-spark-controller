@@ -192,8 +192,8 @@ and one save cannot hold two nodes with the same address. An existing file is
 first copied to `nodes.json.bak-<epoch>`.
 
 Saved nodes get the endpoint port range 8000–8999. The controller reloads as
-soon as no load, unload, recover or reconcile operation is running. Remote
-models keep running.
+soon as no operation other than a recipe prepare or delete is queued or running.
+Remote models keep running.
 
 Next: build and prepare a model in [Recipes](RECIPES.md).
 

@@ -6,6 +6,8 @@ import ipaddress
 import json
 import tempfile
 import unittest
+from collections.abc import Iterator
+from dataclasses import MISSING, fields, is_dataclass
 from pathlib import Path
 
 from controller.config import (
@@ -30,6 +32,22 @@ LOCAL_IMAGES_PATH = ROOT / "config/examples/local-images.example.json"
 
 def _json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _non_default_fields(record) -> Iterator[str]:
+    """Fields of ``record`` and its nested records that differ from their default."""
+    for field in fields(record):
+        value = getattr(record, field.name)
+        if field.default is not MISSING:
+            default = field.default
+        elif field.default_factory is not MISSING:
+            default = field.default_factory()
+        else:
+            default = value
+        if value != default:
+            yield f"{type(record).__name__}.{field.name}"
+        if is_dataclass(value):
+            yield from _non_default_fields(value)
 
 
 class ConfigContractTests(unittest.TestCase):
@@ -167,20 +185,62 @@ class ConfigContractTests(unittest.TestCase):
         del ssh["port"]
         self.assertEqual(22, parse_nodes_document(data)[0].ssh.port)
 
-    def test_optional_defaults_are_applied_in_one_parser_boundary(self):
-        data = _json(PROFILE_PATH)
-        del data["revision"]
-        del data["readiness"]["completion_canary"]
-        del data["runner"]["interpreter"]
-        del data["auto_recover"]
-        del data["quality_watch"]
-        profile = parse_profile_document(data)
-
-        self.assertEqual(profile.revision, 1)
+    def test_omitted_keys_get_the_defaults_of_the_domain_records(self):
+        node = {
+            "id": "node",
+            "display_name": "Node",
+            "ssh": {"address": "192.0.2.1", "user": "user", "key_path": "/key"},
+            "management_address": "192.0.2.1",
+            "model_roots": ["/models"],
+        }
+        image = _json(LOCAL_IMAGES_PATH)["images"][0]
+        del image["features"]
+        server = {"executable_path": "/server"}
+        profile = parse_profile_document(
+            {
+                "schema_version": 1,
+                "profile_id": "profile",
+                "display_name": "Profile",
+                "artifact": {
+                    "artifact_id": "model",
+                    "display_name": "Model",
+                    "format": "gguf",
+                    "primary_path": "/model",
+                    "required_files": ["/model"],
+                },
+                "api_alias": "model",
+                "backend": "llama.cpp",
+                "deployment_mode": "independent",
+                "node_count": 1,
+                "runner": {
+                    "kind": "allowlisted-script",
+                    "script_id": "script",
+                    "script_path": "/script",
+                },
+                "endpoint": {"port": 8000},
+                "readiness": {
+                    "process_identity": {
+                        **server,
+                        "required_command_fragments": ["/server"],
+                    }
+                },
+                "runtime": {"name": "llama.cpp", **server},
+                "safety": {},
+            }
+        )
+        self.assertEqual(1, profile.revision)
         self.assertFalse(profile.readiness.completion_canary.enabled)
-        self.assertEqual(profile.runner.interpreter, "bash")
-        self.assertFalse(profile.auto_recover.enabled)
-        self.assertFalse(profile.quality_watch.enabled)
+        records = [
+            profile,
+            *parse_nodes_document({"schema_version": 1, "nodes": [node]}),
+            *parse_local_images_document({"schema_version": 1, "images": [image]}),
+        ]
+        self.assertEqual(
+            # Required in JSON, so the default of the record never applies.
+            ["NodeConfig.model_roots"],
+            [name for record in records for name in _non_default_fields(record)],
+            "config.py and domain.py have different defaults for these fields",
+        )
 
     def test_auto_recover_needs_a_positive_attempt_budget(self):
         data = _json(PROFILE_PATH)

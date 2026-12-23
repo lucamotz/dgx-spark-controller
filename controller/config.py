@@ -3,8 +3,8 @@
 
 """Strict, fail-closed parsing of the node, profile and local-image JSON files.
 
-Optional keys get their defaults here only, so no later code has to guess what an
-omitted value means.
+Omitted optional keys get their defaults here, the same as those of the domain
+records, so no later code has to guess what an omitted value means.
 """
 
 from __future__ import annotations

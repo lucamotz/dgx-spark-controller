@@ -79,8 +79,8 @@ walkthrough is in [docs/SETUP.md](docs/SETUP.md) and the recipe builder in
   `/v1/models` alias. A healthy port alone is not enough.
 - The controller never kills a process it does not own. Unmanaged workloads are
   reported, not adopted.
-- Closing the app or stopping the service never unloads a remote model; only an
-  explicit unload does.
+- Closing the app or stopping the service never stops a remote model. Only a
+  journaled load, unload, recover or update may.
 - A watchdog detects a deployment that stops serving, or whose GPU logs a
   fault that needs a reset, and writes a crash report with every rank's exit
   code, last log lines and kernel GPU faults. For
