@@ -185,7 +185,7 @@ class SetupService:
         }
 
     def start_scan(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        _require_keys(body, {"targets"})
+        _reject_unknown_fields(body, {"targets"})
         targets, exclude = self._scan_scope(body.get("targets"))
         job = ScanJob(
             job_id="scan-" + secrets.token_hex(6),
@@ -265,7 +265,7 @@ class SetupService:
         return job
 
     def host_keys(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        _require_keys(body, {"host", "port"})
+        _reject_unknown_fields(body, {"host", "port"})
         host, port = _request_host(body), _request_port(body)
         store = hostkeys.KnownHostsStore(self.paths.known_hosts_file)
         keys = self.backend.host_keys(host, port=port)
@@ -291,7 +291,7 @@ class SetupService:
         fingerprint are stored, so a key that changed between display and
         confirmation is never trusted.
         """
-        _require_keys(body, {"host", "port", "fingerprints"})
+        _reject_unknown_fields(body, {"host", "port", "fingerprints"})
         host, port = _request_host(body), _request_port(body)
         fingerprints = body.get("fingerprints")
         if not isinstance(fingerprints, list) or not fingerprints:
@@ -314,7 +314,7 @@ class SetupService:
         return {"host": host, "port": port, "trusted": len(keys)}
 
     def identify(self, body: Mapping[str, Any]) -> dict[str, Any]:
-        _require_keys(body, {"host", "user", "key_id", "port"})
+        _reject_unknown_fields(body, {"host", "user", "key_id", "port"})
         host = _request_host(body)
         user = sshkeys.validate_username(_required_text(body, "user"))
         port = _request_port(body)
@@ -338,7 +338,7 @@ class SetupService:
 
     def check_links(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Ping every other identified node's cluster addresses from one node."""
-        _require_keys(body, {"host", "port"})
+        _reject_unknown_fields(body, {"host", "port"})
         host, port = _request_host(body), _request_port(body)
         with self._mutex:
             source = self._fresh_identity(host, port)
@@ -659,7 +659,7 @@ def local_user_name() -> str:
         return ""
 
 
-def _require_keys(body: Mapping[str, Any], allowed: set[str]) -> None:
+def _reject_unknown_fields(body: Mapping[str, Any], allowed: set[str]) -> None:
     if not isinstance(body, Mapping):
         raise DiscoveryError(
             "invalid_request", "The request body must be a JSON object."

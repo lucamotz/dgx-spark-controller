@@ -381,7 +381,10 @@ def known_hosts_status(key: HostKey, recorded: Sequence[KnownHostEntry] | None) 
 
 
 def _iter_stored_keys(lines: Iterable[str]) -> Iterator[tuple[str, str, str]]:
-    """Yield ``(host token, key type, blob)`` for every host of every plain entry."""
+    """Yield ``(host token, key type, blob)`` for every host of every unmarked entry.
+
+    A hashed entry yields its ``|1|`` hash, which no validated host can equal.
+    """
     for line in lines:
         entry = _host_key_entry(line.split())
         if entry is not None:
@@ -451,7 +454,9 @@ def ssh_config_path_value(path: str) -> str:
     Verified with OpenSSH_10.3p1 via ``ssh -G`` (which never connects):
 
     * ``UserKnownHostsFile`` splits on unquoted whitespace, so a path such as
-      ``.../Application Support/...`` must be double-quoted.
+      ``.../Application Support/...`` must be double-quoted. Unquoted, each part
+      counts as a file, and ssh refuses more than 32 (``too many
+      userknownhostsfile entries``).
     * Inside double quotes, ``\"`` and ``\\`` are escapes; ``#`` and ``'`` are
       literal.
     * ``%`` starts a TOKENS expansion and must be written ``%%``; an unknown

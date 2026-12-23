@@ -25,6 +25,7 @@ from dataclasses import asdict, dataclass, field
 from typing import Any
 
 from controller.discovery import mdns
+from controller.discovery.hostkeys import DEFAULT_SSH_PORT
 from controller.discovery.network import (
     MAX_SCAN_HOSTS,
     DiscoveryError,
@@ -38,8 +39,9 @@ from controller.discovery.probes import (
     tcp_connect,
 )
 
-SSH_PORT = 22
-MODEL_PORTS = (8000, 8888, 11434)  # usual vLLM, llama.cpp and Ollama ports
+# vLLM's default, the port this controller's recipes use when 8000 is not allowed,
+# and Ollama's default.
+MODEL_PORTS = (8000, 8888, 11434)
 MAX_TOTAL_HOSTS = MAX_SCAN_HOSTS * 4
 MAX_WORKERS = 256
 MAX_CONNECT_TIMEOUT_SECONDS = 5.0
@@ -111,7 +113,11 @@ def _strip_control_characters(value: str) -> str:
 
 
 def safe_text(value: str, limit: int = MAX_REASON_TEXT) -> str:
-    """Strip control characters from untrusted text; mark a truncation with ``...``."""
+    """Make untrusted text safe to display, cut to ``limit`` with a final ``...``.
+
+    Unicode format characters are stripped like control characters: a bidi override
+    or a zero-width character can make a name look like another one.
+    """
     cleaned = _strip_control_characters(value)
     return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
 
@@ -182,7 +188,7 @@ def classify(
     ip = ipaddress.IPv4Address(str(address).strip())
     ports = tuple(sorted({p for p in open_ports if type(p) is int and 0 < p < 65536}))
     banner = sanitize_banner(ssh_banner)
-    ssh_open = SSH_PORT in ports or banner is not None
+    ssh_open = DEFAULT_SSH_PORT in ports or banner is not None
     models = _clean_model_ids(served_models)
     names = _clean_hostnames([hostname or "", *mdns_names])
 
@@ -197,9 +203,11 @@ def classify(
         if match[0] > strength:
             strength, best_name = match[0], name
     if ssh_open:
-        reasons.append(f"SSH port {SSH_PORT} is open")
+        reasons.append(f"SSH port {DEFAULT_SSH_PORT} is open")
     else:
-        reasons.append(f"SSH port {SSH_PORT} did not answer; onboarding needs SSH")
+        reasons.append(
+            f"SSH port {DEFAULT_SSH_PORT} did not answer; onboarding needs SSH"
+        )
     ubuntu = banner is not None and "ubuntu" in banner.lower()
     if ubuntu:
         reasons.append("SSH banner reports Ubuntu (DGX OS is Ubuntu-based)")
@@ -289,9 +297,9 @@ def _find_ssh_hosts(
     progress: ProgressFn,
     cancel: threading.Event,
 ) -> list[str]:
-    """Return the hosts with an open port 22; a cancel drops the queued probes."""
+    """Return the hosts with an open port 22; stop waiting for more on a cancel."""
     futures = {
-        pool.submit(probes.connect, host, SSH_PORT, probes.timeout): host
+        pool.submit(probes.connect, host, DEFAULT_SSH_PORT, probes.timeout): host
         for host in hosts
     }
     responders: list[str] = []
@@ -320,7 +328,7 @@ def _collect_evidence(
         rdns = {host: rdns_pool.submit(probes.reverse_dns, host) for host in responders}
         banners = {
             host: pool.submit(
-                probes.read_banner, host, SSH_PORT, BANNER_TIMEOUT_SECONDS
+                probes.read_banner, host, DEFAULT_SSH_PORT, BANNER_TIMEOUT_SECONDS
             )
             for host in responders
         }
@@ -435,7 +443,7 @@ def scan(
             host,
             hostname=found.reverse_name,
             ssh_banner=found.banner,
-            open_ports=[SSH_PORT, *found.model_ports],
+            open_ports=[DEFAULT_SSH_PORT, *found.model_ports],
             served_models=found.models,
             mdns_names=names.get(host, ()),
         )

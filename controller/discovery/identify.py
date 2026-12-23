@@ -21,6 +21,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from controller.discovery.commands import Runner, run_captured
+from controller.discovery.hostkeys import DEFAULT_SSH_PORT
 from controller.transport.script_output import decode_b64, parse_fields
 from controller.transport.ssh import batch_options
 
@@ -79,7 +80,7 @@ class SSHTarget:
     host: str
     user: str
     key_path: str
-    port: int = 22
+    port: int = DEFAULT_SSH_PORT
 
     def __post_init__(self) -> None:
         if not 1 <= self.port <= 65535:
@@ -362,7 +363,7 @@ def _cluster_addresses(
     )
 
 
-def _spark_evidence(
+def _recognize_spark(
     gpus: Sequence[str], product: str, dgx_release: str, arch: str
 ) -> tuple[bool, tuple[str, ...]]:
     """Return whether the host is a DGX Spark or an OEM version, and the evidence."""
@@ -420,7 +421,7 @@ def interpret_probe(target: SSHTarget, stdout: str) -> NodeIdentity:
     product = _clean(facts["PRODUCT_NAME"])
     dgx_release = _clean(facts["DGX_RELEASE"], 400)
     arch = _clean(facts["ARCH"], 32)
-    is_spark, spark_evidence = _spark_evidence(gpus, product, dgx_release, arch)
+    is_spark, spark_evidence = _recognize_spark(gpus, product, dgx_release, arch)
     nvidia_runtime = _has_nvidia_runtime(facts["DOCKER_RUNTIMES"])
     cdi_gpus = _cdi_gpu_devices(facts["DOCKER_CDI_JSON"], facts["DOCKER_CDI_TEXT"])
     interfaces = _interfaces(facts["IP_JSON"], facts["NET_DRIVERS"])
