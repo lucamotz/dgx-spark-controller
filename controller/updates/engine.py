@@ -65,6 +65,7 @@ _CHECK_ADVICE = {
     "free disk space and its apt sources, then update again.",
     "update_running": "Wait until the helper's run on the node has finished, then "
     "update again.",
+    "systemd_unavailable": "Check systemd on the node, then update again.",
 }
 
 

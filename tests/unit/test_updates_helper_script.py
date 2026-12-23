@@ -18,6 +18,7 @@ from pathlib import Path
 from harness import install_stubs
 
 from controller.updates import nodeops
+from controller.updates.node_reports import parse_run_status
 
 SCRIPT = (
     Path(nodeops.__file__).with_name("templates") / "dgx-spark-controller-update.sh"
@@ -116,6 +117,117 @@ class FirmwareRefreshTests(unittest.TestCase):
 
     def test_metadata_fwupd_rejects_fails(self) -> None:
         self.assertEqual(1, self.refresh(1))
+
+
+@unittest.skipUnless(BASH, "bash is required")
+class RunningUpdateTests(unittest.TestCase):
+    """The whole helper in a scratch directory, as root to its stub ``id``.
+
+    The stub systemctl prints the ActiveState of the update unit or the reboot
+    timer, or fails like the real one when systemd does not answer.
+    """
+
+    def setUp(self) -> None:
+        self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        for name in ("bin", "sbin", "sudoers.d", "lib", "log"):
+            (self.root / name).mkdir()
+        install_stubs(
+            self.root / "bin",
+            {
+                "id": "echo 0",
+                "curl": "echo online",
+                "systemd-run": f'echo "$*" >> {self.root}/started',
+                "systemctl": """state=$STUB_UNIT
+case "$*" in *.timer*) state=$STUB_TIMER ;; esac
+[ -n "$state" ] || exit 1
+case "$1" in
+  is-active) [ "$state" = active ] ;;
+  show) echo "$state" ;;
+esac""",
+            },
+        )
+        source = SOURCE.replace("export PATH=/usr/sbin:/usr/bin:/sbin:/bin\n", "")
+        for path, scratch in (
+            ("/usr/local/sbin", "sbin"),
+            ("/etc/sudoers.d", "sudoers.d"),
+            ("/var/lib", "lib"),
+            ("/var/log", "log"),
+            ("/proc/sys/kernel/random/boot_id", "boot_id"),
+        ):
+            source = source.replace(path, f"{self.root}/{scratch}")
+        self.helper = self.root / "sbin" / "dgx-spark-controller-update"
+        self.helper.write_text(source)
+        (self.root / "boot_id").write_text("boot-1\n")
+        self.state = self.root / "lib" / "dgx-spark-controller-update" / "state"
+        self.state.parent.mkdir()
+        self.state.write_text("STATE=running\nMODE=apply\n")
+
+    def helper_output(self, command: str, unit: str, timer: str = "inactive") -> str:
+        return subprocess.run(
+            [BASH, str(self.helper), command],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+            env={
+                "PATH": f"{self.root}/bin:/usr/bin:/bin",
+                "SUDO_USER": "spark",
+                "STUB_UNIT": unit,
+                "STUB_TIMER": timer,
+            },
+        ).stdout
+
+    def assert_untouched(self) -> None:
+        self.assertFalse((self.root / "started").exists())
+        self.assertIn("STATE=running\n", self.state.read_text())
+        self.assertEqual([], list((self.root / "sudoers.d").iterdir()))
+        self.assertTrue(self.helper.exists())
+
+    def test_a_run_is_interrupted_only_once_its_unit_is_gone(self) -> None:
+        for unit, state in (
+            ("active", "running"),
+            ("activating", "running"),
+            ("deactivating", "running"),
+            ("", "running"),
+            ("inactive", "interrupted"),
+            ("failed", "interrupted"),
+        ):
+            with self.subTest(unit=unit):
+                status = parse_run_status(self.helper_output("status", unit))
+                self.assertEqual(state, status.state)
+
+    def test_nothing_starts_or_changes_while_systemd_does_not_answer(self) -> None:
+        commands = ("check", "download", "apply", "reboot", "install", "uninstall")
+        for command in commands:
+            with self.subTest(command):
+                self.assertEqual(
+                    "ERROR=systemd-unavailable\n", self.helper_output(command, "")
+                )
+                self.assert_untouched()
+
+    def test_nothing_starts_or_changes_while_a_run_is_active_or_stops(self) -> None:
+        for unit in ("active", "deactivating"):
+            for command in ("check", "reboot", "install", "uninstall"):
+                with self.subTest(command, unit=unit):
+                    self.assertEqual(
+                        "ERROR=update-running\n", self.helper_output(command, unit)
+                    )
+                    self.assert_untouched()
+            with self.subTest("apply", unit=unit):
+                output = self.helper_output("apply", unit)
+                self.assertTrue(output.startswith("ALREADY_RUNNING=1\nSTATE=running\n"))
+                self.assert_untouched()
+
+    def test_a_reboot_is_scheduled_once(self) -> None:
+        accepted = "BOOT_ID=boot-1\nREBOOT_SCHEDULED=1\n"
+        self.assertEqual(accepted, self.helper_output("reboot", "inactive", "active"))
+        self.assert_untouched()
+        unknown = self.helper_output("reboot", "inactive", timer="")
+        self.assertIn("ERROR=systemd-unavailable\n", unknown)
+        self.assert_untouched()
+
+        self.assertEqual(accepted, self.helper_output("reboot", "inactive"))
+        self.assertIn("systemctl reboot", (self.root / "started").read_text())
 
 
 class HelperSourceTests(unittest.TestCase):

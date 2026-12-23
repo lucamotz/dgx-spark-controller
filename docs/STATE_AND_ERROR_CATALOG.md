@@ -371,7 +371,8 @@ file that cannot be read. A helper install reports per node
 `sudo` or the helper, named in the message), `helper_mismatch`
 (the installed helper is not the packaged one), `node_unreachable`, or a code
 the helper reported: `invalid_sudo_user`, `unknown_user`, `update_running`,
-`source_missing` or `sudoers_invalid`.
+`systemd_unavailable` (systemd does not answer), `source_missing` or
+`sudoers_invalid`.
 
 A failed `update` operation carries one of these `error.code` values, or a
 shared lifecycle code (`operation_locked`, `node_unreachable`,
@@ -382,7 +383,7 @@ shared lifecycle code (`operation_locked`, `node_unreachable`,
 | `update_blocked` | a recipe prepare or delete is running |
 | `deployment_not_ready` | a managed deployment is not ready on all of its nodes |
 | `update_helper_not_ready` | a node's helper is `missing`, `outdated` or `no-sudo` |
-| `update_check_failed` | the helper stopped before it reported every count, for example on a full disk or an apt source file that is not UTF-8; a cause the helper reports replaces it: `relay_unreachable`, `apt_update_failed`, `firmware_refresh_failed`, `update_running`, `helper_mismatch` |
+| `update_check_failed` | the helper stopped before it reported every count, for example on a full disk or an apt source file that is not UTF-8; a cause the helper reports replaces it: `relay_unreachable`, `apt_update_failed`, `firmware_refresh_failed`, `update_running`, `systemd_unavailable`, `helper_mismatch` |
 | `relay_tunnel_failed` | a node's tunnel did not reach this relay session, for example because another program holds port 18877 there |
 | `relay_failed` | the relay failed on the controller host, for example it could not create its cache directory |
 | `update_timeout` | downloads did not finish within 4 hours or installs within 2 hours; the helper keeps running |

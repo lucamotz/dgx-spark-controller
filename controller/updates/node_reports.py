@@ -151,9 +151,15 @@ def parse_check(text: str) -> UpdateCheck:
         code = reported_error_code(fields, "update_check_failed")
         raise UpdateNodeError(
             code,
-            "The update helper on the node is still busy with an earlier run."
-            if code == "update_running"
-            else "The node could not check for updates through the controller relay.",
+            {
+                "update_running": "The update helper on the node is still busy with "
+                "an earlier run.",
+                "systemd_unavailable": "systemd on the node does not answer the "
+                "update helper.",
+            }.get(
+                code,
+                "The node could not check for updates through the controller relay.",
+            ),
         )
     try:
         return UpdateCheck(

@@ -62,8 +62,18 @@ count_lines() {
   if [ -z "$1" ]; then echo 0; else printf '%s\n' "$1" | wc -l; fi
 }
 
-unit_active() {
-  systemctl is-active --quiet "$UNIT.service"
+# A unit's ActiveState, inactive if it does not exist. Empty when systemd does not
+# answer, which never counts as inactive.
+unit_state() {
+  systemctl show "$1" -p ActiveState --value 2>/dev/null || true
+}
+
+require_no_run() {
+  case "$(unit_state "$UNIT.service")" in
+    inactive | failed) ;;
+    '') fail systemd-unavailable ;;
+    *) fail update-running ;;
+  esac
 }
 
 # Download one URL through the relay to a file, atomically.
@@ -326,7 +336,7 @@ set_step() {
 
 cmd_check() {
   require_root
-  unit_active && fail update-running
+  require_no_run
   local mode
   mode=$(relay_mode) || fail relay-unreachable
   prepare_apt "$mode"
@@ -341,12 +351,16 @@ cmd_check() {
 # SSH session that requested it.
 start_run() {
   require_root
-  if unit_active; then
-    load_state
-    printf 'ALREADY_RUNNING=1\n'
-    print_state
-    return 0
-  fi
+  case "$(unit_state "$UNIT.service")" in
+    inactive | failed) ;;
+    '') fail systemd-unavailable ;;
+    *)
+      load_state
+      printf 'ALREADY_RUNNING=1\n'
+      print_state
+      return 0
+      ;;
+  esac
   relay_mode >/dev/null || fail relay-unreachable
   STATE=running
   MODE=$1
@@ -458,8 +472,8 @@ cmd_status() {
   require_root
   load_state
   # A run whose unit is gone without a result was killed or crashed.
-  if [ "$STATE" = running ] && ! unit_active; then
-    STATE=interrupted
+  if [ "$STATE" = running ]; then
+    case "$(unit_state "$UNIT.service")" in inactive | failed) STATE=interrupted ;; esac
   fi
   printf 'HELPER_VERSION=%s\n' "$HELPER_VERSION"
   print_state
@@ -471,12 +485,15 @@ cmd_status() {
 
 cmd_reboot() {
   require_root
-  unit_active && fail update-running
+  require_no_run
   printf 'BOOT_ID=%s\n' "$(boot_id)"
-  if ! systemctl is-active --quiet "$REBOOT_UNIT.timer"; then
-    systemd-run --quiet --unit="$REBOOT_UNIT" --collect --on-active=5 \
-      systemctl reboot >/dev/null || fail reboot-schedule-failed
-  fi
+  case "$(unit_state "$REBOOT_UNIT.timer")" in
+    inactive | failed)
+      systemd-run --quiet --unit="$REBOOT_UNIT" --collect --on-active=5 \
+        systemctl reboot >/dev/null || fail reboot-schedule-failed
+      ;;
+    '') fail systemd-unavailable ;;
+  esac
   printf 'REBOOT_SCHEDULED=1\n'
 }
 
@@ -485,7 +502,7 @@ cmd_install() {
   local user=${SUDO_USER:-}
   case "$user" in '' | root | *[!a-z0-9_.-]*) fail invalid-sudo-user ;; esac
   id -u -- "$user" >/dev/null 2>&1 || fail unknown-user
-  unit_active && fail update-running
+  require_no_run
   local source tmp_helper tmp_sudoers command
   source=$(readlink -f -- "$0")
   [ -f "$source" ] || fail source-missing
@@ -518,7 +535,7 @@ cmd_install() {
 
 cmd_uninstall() {
   require_root
-  unit_active && fail update-running
+  require_no_run
   rm -f -- "$SUDOERS" "$HELPER"
   rm -rf -- "$STATE_DIR"
   printf 'UNINSTALLED=1\n'
