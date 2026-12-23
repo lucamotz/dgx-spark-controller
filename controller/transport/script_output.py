@@ -22,6 +22,13 @@ class UnreadableOutput(ValueError):
         super().__init__(f"the node answered without a readable {key}")
 
 
+class ToolDidNotAnswer(UnreadableOutput):
+    """The output lacks what a tool of the node, such as docker, should have said."""
+
+    def __init__(self, tools: str) -> None:
+        ValueError.__init__(self, f"{tools} did not answer on the node")
+
+
 def parse_key_values(items: Iterable[str]) -> dict[str, str]:
     """Split each item on its first ``=``; a repeated key keeps its last value."""
     fields: dict[str, str] = {}
@@ -51,6 +58,16 @@ def parse_int(value: str | None) -> int | None:
     except ValueError:
         return None
     return int(number) if number >= 0 and number.is_integer() else None
+
+
+def require_tool_answers(fields: Mapping[str, str]) -> None:
+    """Raise if a tool that the script asked did not answer.
+
+    The script then reports nothing found, which is no proof that nothing is there.
+    """
+    tools = required_text(fields, "NO_ANSWER", may_be_empty=True).split()
+    if tools:
+        raise ToolDidNotAnswer(" and ".join(tools))
 
 
 def required_int(fields: Mapping[str, str], key: str) -> int:

@@ -62,8 +62,10 @@ Set `DGX_CONTROLLER_HOME` to that absolute path and start the launcher again.
 
 ### Identify warnings
 
-- **Docker is not usable by this user.** Add the user to the `docker` group,
-  then start a new login session:
+- **Docker is not usable by this user.** Until it is, a node that a vLLM
+  profile uses stays `offline`, because the controller cannot see its
+  containers. Add the user to the `docker` group, then start a new login
+  session:
 
     ```bash
     sudo usermod -aG docker <user>
