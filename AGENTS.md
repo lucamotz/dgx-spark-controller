@@ -109,8 +109,8 @@ synchronize with a fixed sleep; poll a condition with a timeout.
 
 The service uses only the Python standard library, and the UI has no packages
 and no build step. Keep both that way. A new development tool needs a reason
-that the present ones do not cover. Every version is pinned in one place:
-linters in `.pre-commit-config.yaml`, pytest and pre-commit in `pyproject.toml`.
+that the present ones do not cover. Linters are pinned in
+`.pre-commit-config.yaml` only, pytest and pre-commit in `pyproject.toml` only.
 
 ### Commit messages
 
