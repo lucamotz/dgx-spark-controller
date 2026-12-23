@@ -780,5 +780,5 @@ Status codes:
 Setup, catalog and recipe errors set `retryable` to true for `409` and `502`.
 Codes are listed in the [state and error catalog](STATE_AND_ERROR_CATALOG.md).
 Messages are bounded and redacted before they leave the service: absolute
-paths, secret-looking values and command fragments are replaced, and tokens
-and private key contents never appear.
+paths, secret-looking values and command fragments are replaced. This is
+[pattern matching](SECURITY.md#data-and-logs), not a guarantee.

@@ -31,6 +31,7 @@ from controller.operations import (
     ensure_state_transition,
     utc_now,
 )
+from controller.resources import redact_secrets
 
 SCHEMA_VERSION = 1
 _SENSITIVE_KEYS = frozenset(
@@ -104,12 +105,29 @@ CREATE INDEX IF NOT EXISTS deployments_active_nodes
 
 def _json(value: Any) -> str:
     return json.dumps(
-        _redact(value), sort_keys=True, separators=(",", ":"), default=str
+        _redact(value),
+        sort_keys=True,
+        separators=(",", ":"),
+        default=lambda item: redact_secrets(str(item)),
     )
 
 
 def _decode(value: str | None, default: Any) -> Any:
     return default if value is None else json.loads(value)
+
+
+def _redact_texts(value: Any) -> Any:
+    """Redact secrets in every string at any depth.
+
+    Only for what nothing executes later: a deployment spec must stay exact.
+    """
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, Mapping):
+        return {key: _redact_texts(item) for key, item in value.items()}
+    if isinstance(value, (tuple, list)):
+        return [_redact_texts(item) for item in value]
+    return value
 
 
 def _redact(value: Any) -> Any:
@@ -403,8 +421,8 @@ class OperationJournal:
                     OperationPhase.COMPLETE.value,
                     _json(result) if result is not None else None,
                     error_code,
-                    message if error_code else None,
-                    remediation,
+                    redact_secrets(message) if error_code else None,
+                    None if remediation is None else redact_secrets(remediation),
                     utc_now(),
                     operation_id,
                 ),
@@ -598,8 +616,8 @@ class OperationJournal:
                 utc_now(),
                 code,
                 phase.value,
-                message,
-                _json(details),
+                redact_secrets(message),
+                _json(_redact_texts(details)),
             ),
         )
 

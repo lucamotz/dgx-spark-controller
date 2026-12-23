@@ -131,8 +131,8 @@ sends one request after the readiness checks pass and before it commits:
 - Events `completion_canary_started`, `completion_canary_passed` and
   `completion_canary_failed`, and the operation `result.completion_canary`,
   record only the node, pass or fail, HTTP status, latency, completion token
-  count and finish reason. Neither the prompt nor the response text is
-  journaled.
+  count and finish reason. They contain neither the prompt nor the response
+  text. The prompt is part of the stored deployment spec.
 
 Generated profiles enable it with a short prompt; reviewed profiles keep their
 configured value, disabled by default. A load whose placement is already
@@ -667,6 +667,7 @@ on its failures under the profile's current `copy_probe`.
 ## Redaction
 
 Events may contain node and profile IDs, phase, exit status, bounded output
-and hashes. Key contents, tokens, secret-looking environment values and
-command fragments are redacted before they are stored or shown. Commands are
-represented as fixed scripts or argv, never as browser-supplied text.
+and hashes. Secret-looking values are redacted before they are stored, paths and
+command fragments before they are shown.
+[Security](SECURITY.md#data-and-logs) says what is recognized and what is stored.
+Commands are represented as fixed scripts or argv, never as browser-supplied text.

@@ -167,9 +167,8 @@ the UI follows that operation; a recipe cancel answers
 `{"operation": {"id", "cancel_requested"}}` instead. The update check answers
 `202` with the updates overview, a scan `202` with `{"scan": ...}`, and a node
 refresh `200` with the node. Errors use
-the standard envelope; the UI shows `message` and `remediation`, and never
-displays shell commands, SSH key contents, tokens or unredacted environment
-values.
+the standard envelope; the UI shows `message` and `remediation`, which the
+service [redacts](SECURITY.md#data-and-logs).
 
 ## Read routes the UI uses
 

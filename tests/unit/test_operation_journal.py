@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 import unittest
 from dataclasses import replace
 
@@ -57,6 +58,79 @@ class OperationJournalTests(unittest.TestCase):
                 request={},
                 node_ids=["node-a"],
             )
+
+    def test_messages_are_stored_without_secrets(self) -> None:
+        operation = self._operation("secret-in-message")
+        self.journal.claim_operation(operation.id)
+        self.journal.advance(
+            operation.id,
+            code="note",
+            message="Pull failed: HF_TOKEN=abc123",
+            details={"log_tail": ["pulling", "token: abc123"], "exit_code": 1},
+        )
+        self.journal.finish(
+            operation.id,
+            state=OperationState.FAILED,
+            code="failed",
+            message="Pull failed: Authorization: Bearer abc123",
+            error_code="pull_failed",
+            remediation="Check password: abc123",
+        )
+
+        stored = self.journal.get_operation(operation.id)
+        self.assertEqual("Pull failed: Authorization=[redacted]", stored.error_message)
+        self.assertEqual("Check password=[redacted]", stored.remediation)
+        self.assertEqual(
+            [
+                "Operation accepted and queued.",
+                "Operation worker claimed queued work.",
+                "Pull failed: HF_TOKEN=[redacted]",
+                "Pull failed: Authorization=[redacted]",
+            ],
+            [event.message for event in self.journal.events(operation.id)],
+        )
+        self.assertEqual(
+            {"log_tail": ["pulling", "token=[redacted]"], "exit_code": 1},
+            self.journal.events(operation.id)[2].details,
+        )
+
+    def test_exception_in_event_details_is_stored_without_secrets(self) -> None:
+        operation = self._operation("exception-in-details")
+        self.journal.advance(
+            operation.id,
+            code="note",
+            message="Pull failed.",
+            details={"error": RuntimeError("HF_TOKEN=abc123")},
+        )
+        self.assertEqual(
+            {"error": "HF_TOKEN=[redacted]"},
+            self.journal.events(operation.id)[-1].details,
+        )
+
+    def test_long_message_does_not_block_the_journal(self) -> None:
+        operation = self._operation("long-message")
+        started = time.monotonic()
+        for word in ("secret", "password", "token", "api_key"):
+            self.journal.advance(operation.id, code="note", message=word * 10_000)
+            self.assertEqual(
+                word * 10_000, self.journal.events(operation.id)[-1].message
+            )
+        self.assertLess(time.monotonic() - started, 1)
+
+    def test_deployment_spec_is_stored_unchanged(self) -> None:
+        # The controller starts, recognizes and stops a deployment by its spec.
+        spec = {"profile": {"arguments": ["--api-key=abc123"]}}
+        operation, _ = self.journal.create_or_get_operation(
+            action=OperationAction.LOAD,
+            idempotency_key="spec",
+            request={"deployment": spec},
+            node_ids=["node-a"],
+        )
+        self.journal.record_previous_placement(operation.id, {"deployments": [spec]})
+
+        stored = self.journal.get_operation(operation.id)
+        self.assertEqual({"deployment": spec}, stored.request)
+        self.assertEqual({"deployments": [spec]}, stored.previous_placement)
 
     def test_events_are_ordered_and_database_append_only(self) -> None:
         operation = self._operation("event-order")

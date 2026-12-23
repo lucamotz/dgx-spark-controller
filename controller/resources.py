@@ -30,10 +30,11 @@ from controller.transport.base import NodeObservation, UnitState
 PUBLIC_ID_RE = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\Z")
 _ABSOLUTE_PATH_RE = re.compile(r"(?<!\w)/[^\s'\"`]+")
 # Also ``HF_TOKEN=...``, ``SECRET_ACCESS_KEY=...``, a quoted
-# ``'api_key': '...'`` and ``Bearer`` or ``Basic`` credentials.
+# ``'api_key': '...'`` and ``Bearer`` or ``Basic`` credentials. The atomic group
+# ``(?>...)`` keeps a long word such as ``secretsecret...`` in linear time.
 _SENSITIVE_VALUE_RE = re.compile(
-    r"(?i)\b(\w*(?:token|secret\w*|password\w*|authorization|private[_ -]?key"
-    r"|api[_ -]?key))\b['\"]?\s*[=:]\s*(?:(?:bearer|basic)\s+)?\S+"
+    r"(?i)\b(?>(\w*(?:token|secret\w*|password\w*|authorization|private[_ -]?key"
+    r"|api[_ -]?key))\b)['\"]?\s*[=:]\s*(?:(?:bearer|basic)\s+)?\S+"
 )
 _HF_TOKEN_RE = re.compile(r"\bhf_[A-Za-z0-9]{20,}\b")
 _COMMAND_LINE_RE = re.compile(

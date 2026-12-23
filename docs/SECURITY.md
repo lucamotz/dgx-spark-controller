@@ -136,8 +136,8 @@ The setup wizard's scan cannot become a general network scanner:
   timeout come from the reviewed profile and are shell-quoted; the request
   body reaches `curl` on stdin. The response is read back bounded (64 KiB),
   parsed on the controller and discarded: only pass or fail, HTTP status,
-  latency, completion token count and an allowlisted finish reason are
-  journaled.
+  latency, completion token count and a finish reason of at most 32 lowercase
+  letters or underscores are journaled.
 
 ## Local images
 
@@ -302,9 +302,9 @@ fixed on the node:
   1 GiB per file.
 - **Bounded evidence.** After a failed run the helper returns the last 30
   lines of `/var/log/dgx-spark-controller-update.log` (300 characters each).
-  The journal keeps them in the event details on the controller host; the
-  event message, which the browser sees, carries at most five of them after
-  redaction. Operation results carry only
+  The journal keeps them in the event details on the controller host, with
+  secret-looking values redacted; the event message, which the browser sees,
+  carries at most five of them. Operation results carry only
   counts, kernel and driver versions, deployment IDs, relay counters and the
   text-free canary evidence.
 
@@ -351,14 +351,28 @@ facts of the reply, never its text. See
   `0700`; `nodes.json`, `known_hosts`, drafts, generated profiles, rendered
   environment files, `update-settings.json`, `watchdog.json` and the crash
   and quality report support bundles are written atomically with mode `0600`.
+- Messages, remediations and event details are stored with Hugging Face tokens
+  and the values of secret-looking `KEY=value` and `key: value` pairs replaced.
+  This is pattern matching, not a guarantee. In requests, results, previous
+  placements and deployment specs, only values under a key that is exactly
+  `token`, `secret`, `password`, `authorization`, `ssh_key` or `private_key`, in
+  any letter case, are replaced.
+- A stored deployment spec contains the facts of the profile: paths, the
+  endpoint address, the completion canary's fixed prompt, and every value of
+  `required_environment` and `node_environment`. For a generated recipe this is
+  its whole environment, so never put a secret into a profile.
+- The controller does not store private keys, the model's replies to the canary
+  and the copy probe, or the other values of an operator-owned environment file,
+  and it does not see users' requests. But a crash or quality report journals up
+  to three of each rank's last log lines, which contain whatever the model server
+  logged, and the error of a failed remote command can contain what it printed.
 - Operation events and API messages are bounded and redacted: absolute paths,
   secret-looking `KEY=value` pairs and command fragments are replaced before
   they reach the browser. Text with a shell fragment (`;`, `$(`, or `--`
   after a space) or a leading command word is replaced as a whole, so
   controller-authored messages avoid them. The one exception is the sentence
   `stop.sh` prints when it refuses to stop a container of another deployment:
-  its semicolon is shown as a comma. Prompt contents, private keys, tokens and
-  full environments are never journaled.
+  its semicolon is shown as a comma.
 - A crash or quality report's support bundle
   (`<logs>/crash-reports/<id>.json`) keeps each rank's last 200 log lines and
   last 50 kernel GPU fault lines and the serving rank's `vllm:` metrics, with
