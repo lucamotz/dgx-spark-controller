@@ -1192,17 +1192,20 @@ class ReconciliationTests(LifecycleTestCase):
         self.assertEqual((), report.unmanaged_nodes)
 
     def test_stopped_history_is_unknown_under_an_unmanaged_replacement(self) -> None:
-        self.load_ready(spec("old"))
-        self.assertEqual(OperationState.SUCCEEDED, self.unload("old").state)
-        self.transport.seed_deployment(
-            "node-a", deployment_id="foreign", alias="foreign", managed=False
-        )
+        for name, managed in (("foreign", False), ("foreign", True), ("known", False)):
+            with self.subTest(name=name, managed=managed):
+                self.load_ready(spec("known"), spec("old"))
+                self.assertEqual(OperationState.SUCCEEDED, self.unload("old").state)
+                self.transport.seed_deployment(
+                    "node-a", deployment_id=name, alias=name, managed=managed
+                )
 
-        report = self.reconcile()
+                report = self.reconcile()
 
-        self.assertEqual(("stopped", "unknown"), self.journaled_states("old"))
-        self.assertEqual(("old",), report.uncertain_deployments)
-        self.assertEqual(("node-a",), report.unmanaged_nodes)
+                self.assertEqual(("stopped", "unknown"), self.journaled_states("old"))
+                self.assertIn("old", report.uncertain_deployments)
+                self.assertEqual(("node-a",), report.unmanaged_nodes)
+                self.transport.stop("node-a", name, timeout_seconds=0)
 
     def test_every_trace_that_refuses_a_load_is_reported_unmanaged(self) -> None:
         idle = NodeObservation("node-a", True, 32, unit_state=UnitState.STOPPED)
@@ -1224,6 +1227,59 @@ class ReconciliationTests(LifecycleTestCase):
                     self.load(spec("wanted")).error_code,
                     {"unmanaged_conflict", "unknown_managed_conflict"},
                 )
+
+    def test_an_unobserved_node_proves_nothing_about_a_stopped_deployment(self) -> None:
+        self.use_transport(FakeNodeTransport(fake_nodes("node-a", "node-b")))
+        self.load_ready(spec("tp", *HEAD_AND_WORKER))
+        self.unload("tp")
+        node_b = self.transport.node("node-b")
+
+        def switch_off() -> None:
+            node_b.reachable = False
+
+        def remove() -> None:
+            del self.transport.nodes["node-b"]
+
+        for lose_the_node in (switch_off, remove):
+            lose_the_node()
+            for other in (None, "single"):
+                with self.subTest(lose_the_node.__name__, other=other):
+                    if other:
+                        self.load_ready(spec(other))
+                    self.reconcile()
+                    self.assertEqual(
+                        ("stopped", "stopped"), self.journaled_states("tp")
+                    )
+                    if other:
+                        self.unload(other)
+
+        self.transport.seed_deployment("node-a", deployment_id="tp", alias="tp-alias")
+        self.reconcile()
+        self.assertEqual(("stopped", "unknown"), self.journaled_states("tp"))
+
+    def test_an_unobserved_node_leaves_a_running_deployment_unknown(self) -> None:
+        self.use_transport(FakeNodeTransport(fake_nodes("node-a", "node-b")))
+        self.load_ready(spec("tp", *HEAD_AND_WORKER))
+        for node_id in ("node-a", "node-b"):
+            self.transport.stop(node_id, "tp", timeout_seconds=0)
+        self.transport.node("node-b").reachable = False
+
+        self.reconcile()
+
+        self.assertEqual(("ready", "unknown"), self.journaled_states("tp"))
+
+    def test_unload_names_a_node_that_is_no_longer_configured(self) -> None:
+        self.use_transport(FakeNodeTransport(fake_nodes("node-a", "node-b")))
+        self.load_ready(spec("tp", *HEAD_AND_WORKER))
+        del self.transport.nodes["node-b"]
+
+        operation = self.unload("tp")
+
+        self.assertEqual(OperationState.FAILED, operation.state)
+        self.assertEqual("node_not_configured", operation.error_code)
+        self.assertIn("node-b", operation.error_message)
+        self.assertEqual("tp", self.transport.observe("node-a").deployment_id)
+        self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
 
     def test_known_replacement_settles_a_stale_ready_intent(self) -> None:
         self.load_ready(spec("old"), spec("new"))

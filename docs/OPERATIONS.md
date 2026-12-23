@@ -413,6 +413,10 @@ revision with the journal:
   its desired state as stopped, which also settles journals written before
   switches did so. A deployment that stopped without a replacement keeps its
   desired state, so the drift stays visible.
+- A node that is switched off, unreachable or no longer configured proves
+  nothing. A deployment recorded `stopped` stays `stopped` unless another of its
+  nodes shows it or a workload that cannot be identified. Any other deployment on
+  such a node becomes `unknown`.
 - Lifecycle operations left `running` by a restart succeed only if their
   outcome is proven; otherwise they end `needs-attention` with
   `operation_interrupted`. An interrupted `reconcile` succeeds, because the
