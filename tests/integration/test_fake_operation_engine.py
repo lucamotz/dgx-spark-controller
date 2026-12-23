@@ -552,6 +552,20 @@ class ReconciliationTests(LifecycleTestCase):
             self.journal.get_operation(operation.id).state,
         )
 
+    def test_a_restart_completes_the_reconcile_it_interrupted(self) -> None:
+        operation, _ = self.journal.create_or_get_operation(
+            action=OperationAction.RECONCILE,
+            idempotency_key="interrupted-reconcile",
+            request={},
+            node_ids=("node-a",),
+        )
+        self.journal.claim_operation(operation.id)
+
+        self.assertEqual((operation.id,), self.reconcile().completed_operations)
+        self.assertEqual(
+            OperationState.SUCCEEDED, self.journal.get_operation(operation.id).state
+        )
+
     def test_stopped_history_stays_stopped_under_a_known_replacement(self) -> None:
         self.load_ready(spec("old"))
         self.assertEqual(OperationState.SUCCEEDED, self.unload("old").state)

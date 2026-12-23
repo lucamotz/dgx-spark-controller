@@ -340,7 +340,9 @@ curl -fsS 'http://127.0.0.1:18876/api/v1/operations/op-example/logs?node=spark-a
 
 - Unload stops only the proven deployment, then verifies process, endpoint and
   alias removal and memory recovery. Closing the browser or app never calls it.
-- Refresh is a synchronous read. Reconcile is a durable, read-only operation.
+- Refresh is a synchronous read. Reconcile is a durable operation that only
+  reads the nodes and updates the journal's deployment states. It cannot be
+  cancelled once it has started.
 - Recover accepts only a registered `shared-vllm` profile ID (`409
   recovery_not_supported` otherwise). It proves the profile's exact runtime
   identity on every present rank, runs the paired stop script, and verifies

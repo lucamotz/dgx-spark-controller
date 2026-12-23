@@ -639,10 +639,13 @@ class ControllerApplication:
     ) -> dict[str, Any]:
         require_idempotency_key(idempotency_key)
         self._require_public_id(operation_id, "operation")
-        record = self._operation(operation_id)
-        if record.state.terminal:
-            return self._operation_resource(record)
-        if record.state is not OperationState.QUEUED:
+        self._operation(operation_id)
+        record = self._finish_cancelled(
+            operation_id,
+            "operation_cancelled",
+            "Operation cancelled before any remote lifecycle work started.",
+        )
+        if not record.state.terminal:
             raise ApplicationError(
                 "operation_not_cancellable",
                 "This operation has already started and cannot be safely cancelled.",
@@ -651,12 +654,7 @@ class ControllerApplication:
                 status=409,
                 operation_id=record.id,
             )
-        cancelled = self._finish_cancelled(
-            record.id,
-            "operation_cancelled",
-            "Operation cancelled before any remote lifecycle work started.",
-        )
-        return self._operation_resource(cancelled)
+        return self._operation_resource(record)
 
     def _profile(self, profile_id: str, missing_message: str) -> ModelProfile:
         try:
@@ -754,13 +752,8 @@ class ControllerApplication:
     def _finish_cancelled(
         self, operation_id: str, code: str, message: str
     ) -> OperationRecord:
-        return self.journal.finish(
-            operation_id,
-            state=OperationState.CANCELLED,
-            code=code,
-            message=message,
-            result={"cancelled": True},
-        )
+        """Cancel an operation that no worker has claimed; return any other as it is."""
+        return self.journal.cancel_queued(operation_id, code=code, message=message)
 
     def _fail_unfinished(
         self, operation_id: str, code: str, message: str, remediation: str
@@ -797,17 +790,10 @@ class ControllerApplication:
         return tuple(node_ids)
 
     def _run_reconcile(self, operation_id: str) -> None:
-        # The reconciler resolves every *running* operation as interrupted, so
-        # this one stays queued until that pass is done.
-        queued = self.journal.get_operation(operation_id)
-        assert queued is not None
-        if queued.state is not OperationState.QUEUED:
+        operation, claimed = self.journal.claim_operation(operation_id)
+        if not claimed:
             return
         try:
-            report = self.reconciler.reconcile(queued.node_ids)
-            _, claimed = self.journal.claim_operation(operation_id)
-            if not claimed:
-                return
             self.journal.advance(
                 operation_id,
                 phase=OperationPhase.LOCKING,
@@ -820,12 +806,15 @@ class ControllerApplication:
                 code="reconcile_refreshing",
                 message="Refreshing configured node observations.",
             )
-            self.refresh_observations(queued.node_ids)
+            self.refresh_observations(operation.node_ids)
             self.journal.advance(
                 operation_id,
                 phase=OperationPhase.RECONCILING,
                 code="reconcile_started",
                 message="Reconciling persisted deployments against fresh observations.",
+            )
+            report = self.reconciler.reconcile(
+                operation.node_ids, own_operation_id=operation_id
             )
             self.journal.finish(
                 operation_id,

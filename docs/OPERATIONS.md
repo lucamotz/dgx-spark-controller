@@ -390,7 +390,8 @@ revision with the journal:
   desired state, so the drift stays visible.
 - Lifecycle operations left `running` by a restart succeed only if their
   outcome is proven; otherwise they end `needs-attention` with
-  `operation_interrupted`. Queued lifecycle operations are cancelled.
+  `operation_interrupted`. An interrupted `reconcile` succeeds, because the
+  startup pass repeats it. Queued lifecycle operations are cancelled.
 - Recipe operations (`prepare`, `delete-recipe`) are skipped entirely; the
   recipe service reattaches to a running prepare and settles everything else
   on startup.

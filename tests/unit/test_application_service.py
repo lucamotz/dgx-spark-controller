@@ -23,7 +23,14 @@ from controller.config import load_nodes, load_profiles
 from controller.domain import Backend, DeploymentMode, ModelProfile, NodeSelector
 from controller.host import ServiceHost
 from controller.main import start_parent_watchdog
-from controller.operations import DeploymentRecord, OperationAction, OperationPhase
+from controller.operations import (
+    RECIPE_ACTIONS,
+    DeploymentRecord,
+    OperationAction,
+    OperationPhase,
+    OperationRecord,
+    OperationState,
+)
 from controller.paths import AppPaths
 from controller.persistence import OperationJournal
 from controller.projection import project_deployment
@@ -268,6 +275,28 @@ class ControllerApplicationTests(unittest.TestCase):
         self.assertEqual("succeeded", operation["state"])
         self.assertIn("ready_deployments", operation["result"])
 
+    def test_a_reconcile_that_reads_the_nodes_cannot_be_cancelled(self) -> None:
+        observe = self.transport.observe
+        refusals: list[str | None] = []
+
+        def cancel_then_observe(node_id: str) -> NodeObservation:
+            (reconcile,) = self.journal.list_operations()
+            refusal = None
+            try:
+                self.app.cancel_operation(reconcile.id, idempotency_key="cancel")
+            except ApplicationError as error:
+                refusal = error.code
+            refusals.append(refusal)
+            return observe(node_id)
+
+        with patch.object(self.transport, "observe", cancel_then_observe):
+            submitted = self.app.submit_reconcile(idempotency_key="reconcile")
+            operation = self._wait_terminal(submitted["id"])
+        # The worker observes once more after the end, when a cancel does nothing.
+        self.assertEqual("operation_not_cancellable", refusals[0])
+        self.assertEqual("succeeded", operation["state"])
+        self.assertIn("ready_deployments", operation["result"])
+
     def test_finished_reconcile_leaves_a_fresh_node_view(self) -> None:
         self.app.refresh_observations()
         self.transport.seed_deployment(
@@ -322,6 +351,60 @@ class ControllerApplicationTests(unittest.TestCase):
         self.assertEqual("controller_shutting_down", raised.exception.code)
         (record,) = self.journal.list_operations()
         self.assertEqual("cancelled", record.state.value)
+
+    def test_an_operation_claimed_during_its_cancel_keeps_running(self) -> None:
+        read = self.journal.get_operation
+
+        def read_before_the_worker_claims(operation_id: str) -> OperationRecord | None:
+            record = read(operation_id)
+            self.journal.claim_operation(operation_id)
+            return record
+
+        for action in OperationAction:
+            if action in RECIPE_ACTIONS:
+                continue
+            operation, _ = self.journal.create_or_get_operation(
+                action=action,
+                idempotency_key=action.value,
+                request={},
+                node_ids=(FIRST,),
+            )
+            with self.subTest(action.value):
+                with (
+                    patch.object(
+                        self.journal, "get_operation", read_before_the_worker_claims
+                    ),
+                    self.assertRaises(ApplicationError) as raised,
+                ):
+                    self.app.cancel_operation(operation.id, idempotency_key="cancel")
+                self.assertEqual("operation_not_cancellable", raised.exception.code)
+                self.assertIs(OperationState.RUNNING, read(operation.id).state)
+
+    def test_a_cancelled_operation_never_runs_and_blocks_nothing(self) -> None:
+        cancelled = threading.Event()
+        self.addCleanup(cancelled.set)
+        run = self.app.orchestrator.run
+
+        def run_after_the_cancel(operation_id: str) -> OperationRecord:
+            cancelled.wait(5)
+            return run(operation_id)
+
+        with patch.object(self.app.orchestrator, "run", run_after_the_cancel):
+            queued = self.app.submit_load(MIMO_LOAD, idempotency_key="cancelled")
+            operation = self.app.cancel_operation(
+                queued["id"], idempotency_key="cancel"
+            )
+            cancelled.set()
+            self._wait_until(self.app.lifecycle_idle)
+        self.assertEqual("cancelled", operation["state"])
+        self.assertEqual(operation, self.app.get_operation(queued["id"]))
+        self.assertEqual(
+            ["operation_queued", "operation_cancelled"],
+            [event.code for event in self.journal.events(queued["id"])],
+        )
+        self.assertEqual([], self.app.list_deployments())
+        loaded = self.app.submit_load(MIMO_LOAD, idempotency_key="next")
+        self.assertEqual("succeeded", self._wait_terminal(loaded["id"])["state"])
 
     def test_unrecognized_runtime_is_not_assigned_historical_deployment(self) -> None:
         record = self._load_on_this_thread()
