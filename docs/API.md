@@ -421,7 +421,12 @@ names the low windows' acceptance. See
   `202 {"operation": {"id": "<id>", "cancel_requested": true}}`. The prepare
   stops its node units and download containers at its next poll, removes its
   own recipe directory, and finishes `cancelled` (event `prepare_cancelled`);
-  downloaded weights and the image are kept.
+  downloaded weights and the image are kept. `cancel_requested` does not promise
+  that state. Once the controller has seen every node finish, the prepare only
+  copies the recipe's files to the nodes and registers its profile, and it ends
+  `succeeded` although it was asked to stop. It ends `failed` if a step fails. A
+  controller restart forgets a request that the prepare has not acted on yet,
+  and the prepare goes on. Read the final `state` of the operation.
 - A **queued recipe delete** is cancelled at once with the same response.
   A running delete is short and is not cancellable.
 - Any other operation needs an `Idempotency-Key`. A **queued** lifecycle

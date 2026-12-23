@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import threading
 import unittest
+from typing import Any
 from unittest.mock import patch
 
 from harness import wait_until
@@ -113,6 +114,21 @@ class RecipePrepareTests(RecipeServiceTestCase):
         self.assertEqual(2, len(self.ops.model_dirs))
         self.assertEqual("draft", service.get_draft(draft_id)["status"])
         self.assertIn("prepare_directory_removed", self._codes(operation_id))
+
+    def test_cancel_after_every_node_finished_keeps_the_prepared_recipe(self) -> None:
+        install = self.ops.install_files
+
+        def cancel_then_install(node_id: str, directory: str, files: Any) -> Any:
+            # Only the last step, after the downloads, installs start.sh.
+            if "start.sh" in files:
+                (operation_id,) = self.service.live_operation_ids()
+                self.assertTrue(self.service.cancel_operation(operation_id))
+            return install(node_id, directory, files)
+
+        with patch.object(self.ops, "install_files", cancel_then_install):
+            _draft_id, profile_id = self._prepared()
+        self.assertEqual([profile_id], self.generated)
+        self.assertEqual([], self.ops.removals)
 
     def test_cleanup_never_removes_a_registered_profile_directory(self) -> None:
         def explode(_profile_id: str) -> None:

@@ -383,7 +383,9 @@ class RecipeService:
     def cancel_operation(self, operation_id: str) -> bool:
         """Cancel a queued or running prepare, or a queued delete.
 
-        A running delete is short and finishes on its own.
+        A running delete is short and finishes on its own, and so does a prepare
+        once the controller has seen every node finish. The request is only in
+        memory, so a restart forgets it and the prepare goes on.
 
         Returns:
             False if this service owns no such operation, so the lifecycle

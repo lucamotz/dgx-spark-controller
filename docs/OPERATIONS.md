@@ -403,8 +403,8 @@ select a historical deployment because it used the same node.
 
 A lifecycle operation can be cancelled only while it is still `queued`. Once
 remote work has started, the operation runs to a verified end, including
-bounded cleanup. A running prepare can be cancelled at any time, and a queued
-recipe delete until it starts. Rollback is
+bounded cleanup. A running prepare can be cancelled until the controller has
+seen every node finish, and a queued recipe delete until it starts. Rollback is
 best effort but bounded: a failed restoration is explicit and never hidden
 behind a successful result.
 
