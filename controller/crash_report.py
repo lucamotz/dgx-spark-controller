@@ -175,7 +175,8 @@ def only_own_workload(
 ) -> bool:
     """Whether every node answers and runs nothing but this deployment.
 
-    Without that proof the watchdog stops nothing.
+    Only then may the watchdog stop a degraded deployment through baseline
+    recovery.
     """
     return all(
         observation.reachable for observation in observations.values()
@@ -187,7 +188,7 @@ def crash_proven(
 ) -> bool:
     """Whether a rank is gone and the others run only this deployment.
 
-    Without that proof the watchdog does not stop what a crash left.
+    Only then may the watchdog stop what is left through baseline recovery.
     """
     return only_own_workload(deployment_id, observations) and not all(
         observation.shows_workload for observation in observations.values()
@@ -274,7 +275,7 @@ class CrashReporter:
                 else "crash_report_superseded",
                 message="Another operation changed the deployment before the "
                 "report ran. Nothing was changed.",
-                result=_nothing_found(operation, record),
+                result=_unchanged_result(operation, record),
             )
         case = self._observe(operation, record)
         if case.is_quality:
@@ -298,7 +299,7 @@ class CrashReporter:
         return self._record_failure(case, ranks, bundle)
 
     def _observe(self, operation: OperationRecord, record: DeploymentRecord) -> _Case:
-        """Observe every rank; refuse when one that shows no GPU fault is gone."""
+        """Observe every rank; refuse if one without a GPU fault is unreachable."""
         self.journal.advance(
             operation.id,
             phase=OperationPhase.REFRESHING,
@@ -338,7 +339,7 @@ class CrashReporter:
             state=OperationState.SUCCEEDED,
             code=code,
             message=f"{message} Nothing was stopped.",
-            result=_nothing_found(case.operation, case.record),
+            result=_unchanged_result(case.operation, case.record),
         )
 
     def _finish_flapping(self, case: _Case) -> OperationRecord:
@@ -354,7 +355,7 @@ class CrashReporter:
                 "again to resume watching.",
             ),
             needs_attention=True,
-            result=_nothing_found(case.operation, case.record),
+            result=_unchanged_result(case.operation, case.record),
         )
 
     def _is_flapping(self, deployment_id: str) -> bool:
@@ -634,7 +635,7 @@ def _recovery_delay(case: _Case, profile: ModelProfile, attempt: int) -> int:
     return delay
 
 
-def _nothing_found(
+def _unchanged_result(
     operation: OperationRecord, record: DeploymentRecord
 ) -> dict[str, Any]:
     """The result of a report that recorded no failure."""

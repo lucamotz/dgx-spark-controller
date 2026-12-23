@@ -180,8 +180,10 @@ class QualityMonitor:
                     owner_id, now, counters
                 )
                 return None
-            _close_window(windows, watch, now, counters)
-            if len(windows.low) < watch.consecutive_windows:
+            if (
+                not _close_window(windows, watch, now, counters)
+                or len(windows.low) < watch.consecutive_windows
+            ):
                 return None
             del self._windows[spec.deployment_id]
         return {
@@ -298,19 +300,23 @@ def still_degraded(watch: QualityWatch, evidence: Mapping[str, Any]) -> bool:
 
 def _close_window(
     windows: _AcceptanceWindows, watch: QualityWatch, now: float, counters: _Counters
-) -> None:
-    """Add the window that ends ``now`` to the low ones, or clear them."""
+) -> bool:
+    """End a window ``now``; return whether it counted as low.
+
+    One at or above the floor clears the low ones. One with too few drafted
+    tokens is not counted: it neither trips the watch nor clears it.
+    """
     accepted = counters.accepted - windows.counters.accepted
     drafted = counters.drafted - windows.counters.drafted
     seconds = round(now - windows.since)
     windows.since, windows.counters = now, counters
     if drafted < watch.min_draft_tokens:
-        return
+        return False
     # Rounded down, so a window shown at the floor is never below it.
     windows.acceptance_percent = math.floor(1000 * accepted / drafted) / 10
     if 100 * accepted >= watch.min_acceptance_percent * drafted:
         windows.low.clear()
-        return
+        return False
     windows.low.append(
         {
             "ended_at": utc_now(),
@@ -320,6 +326,7 @@ def _close_window(
             "acceptance_percent": windows.acceptance_percent,
         }
     )
+    return True
 
 
 def _serving_node_id(spec: DeploymentSpec) -> str:
