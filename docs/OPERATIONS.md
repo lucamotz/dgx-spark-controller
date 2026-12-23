@@ -260,7 +260,7 @@ retried:
 | an error during the stop, expected or not; nothing is installed | restored at once if their nodes are proven idle, otherwise recorded `unknown` | `failed` if they serve again, otherwise `needs-attention` |
 | an install that fails, cannot start or ends without a readable result on a node | restored; that node is not rebooted, the others are | `needs-attention`, `update_install_failed` |
 | a node refuses its reboot | restored; the other nodes are rebooted | `needs-attention`, `node_reboot_refused` |
-| install exceeds 2 hours, a node is not back within 45 minutes after it accepted its reboot, or never answered the request for 45 minutes | not restored | `needs-attention`, `update_timeout` or `node_reboot_timeout` |
+| install exceeds 2 hours, a node is not back within 45 minutes after it accepted its reboot, or did not confirm the request for 45 minutes | not restored | `needs-attention`, `update_timeout` or `node_reboot_timeout` |
 | restore fails | the ranks it started are stopped and verified; desired stays `ready` | `needs-attention`, `update_restore_failed` |
 | an unexpected error during the restore, such as a failed journal write | recorded `unknown`; ranks that run keep running | `needs-attention`, `internal_error` |
 

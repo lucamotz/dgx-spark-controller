@@ -520,7 +520,7 @@ class ClusterUpdateEngine:
             node_id: update.installed[node_id].boot_id or update.before[node_id].boot_id
             for node_id in targets
         }
-        # Counts again from the answer, so a node that never answers ends first.
+        # Counts again from the answer, so a node that never confirms ends first.
         deadlines = dict.fromkeys(targets, self._monotonic() + self._reboot_timeout)
         unanswered: set[str] = set()
         refused: list[str] = []
@@ -542,8 +542,9 @@ class ClusterUpdateEngine:
                         self.orchestrator.note(
                             update.operation_id,
                             "reboot_answer_lost",
-                            f"{node_id} may reboot, but its answer was lost. The "
-                            f"request is repeated until it answers: {error.message}",
+                            f"{node_id} did not confirm its reboot request, so it "
+                            f"may still reboot. The request is repeated: "
+                            f"{error.message}",
                         )
                 else:
                     update.rebooted.add(node_id)
@@ -634,9 +635,9 @@ def _node_result(node_id: str, update: _Update) -> dict[str, Any]:
 def _reboot_timeout(
     pending: Collection[str], accepted: Collection[str]
 ) -> OperationError:
-    """Tell nodes that did not come back from those that never answered."""
+    """Tell nodes that did not come back from those that never confirmed."""
     away = ", ".join(sorted(node for node in pending if node in accepted))
-    silent = ", ".join(sorted(node for node in pending if node not in accepted))
+    unconfirmed = ", ".join(sorted(node for node in pending if node not in accepted))
     problems: list[str] = []
     advice: list[str] = []
     if away:
@@ -645,14 +646,14 @@ def _reboot_timeout(
             "Docker, the GPU and its cluster links."
         )
         advice.append("Inspect the node's console. Firmware updates can take long.")
-    if silent:
+    if unconfirmed:
         problems.append(
-            f"{silent} never answered its reboot request, so it may still be on "
-            "its old boot."
+            f"{unconfirmed} did not confirm its reboot request, so it may still be "
+            "on its old boot."
         )
         advice.append(
-            f"Check the connection to {silent} and reboot it by hand if it has not "
-            "rebooted."
+            f"Check the connection to {unconfirmed} and its console, and reboot it "
+            "by hand if it has not rebooted."
         )
     advice.append("Load the previous profile once every node is back.")
     return OperationError("node_reboot_timeout", " ".join(problems), " ".join(advice))

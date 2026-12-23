@@ -291,11 +291,12 @@ printf 'SYSTEM_STATE=%s\n' "$(systemctl is-system-running 2>/dev/null)"
         fields = parse_fields(result.stdout)
         if "1" in {fields.get("REBOOTED"), fields.get("REBOOT_SCHEDULED")}:
             return
-        # A node that is already shutting down cannot schedule a reboot.
+        # A node that is already shutting down cannot schedule a reboot, and one in
+        # another state may be about to.
         if fields.get("SYSTEM_STATE") not in {"running", "degraded", "starting"}:
             raise UpdateNodeError(
                 "node_unreachable",
-                f"Node {node_id} is shutting down or did not report its state.",
+                f"Node {node_id} is shutting down or not running normally.",
             )
         raise UpdateNodeError(
             reported_error_code(fields, "reboot_failed"),

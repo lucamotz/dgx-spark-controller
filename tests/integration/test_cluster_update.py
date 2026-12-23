@@ -8,6 +8,7 @@ from __future__ import annotations
 import sqlite3
 import tempfile
 import unittest
+import uuid
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -329,6 +330,21 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertEqual(OperationState.SUCCEEDED, operation.state)
         self.assertTrue(all(node["rebooted"] for node in operation.result["nodes"]))
 
+    def test_a_node_that_restarted_before_its_install_is_still_rebooted(self) -> None:
+        start_run = self.updates.start_run
+
+        def restart_b_before_the_install(node_id, mode):
+            if (node_id, mode) == ("node-b", "apply"):
+                self.updates.nodes[node_id].boot_id = str(uuid.uuid4())
+            return start_run(node_id, mode)
+
+        self.updates.start_run = restart_b_before_the_install
+
+        operation = self.update()
+
+        self.assertEqual(OperationState.SUCCEEDED, operation.state)
+        self.assertIn(("node-b", "reboot"), self.updates.calls)
+
     def test_nothing_is_restored_while_a_node_may_still_reboot(self) -> None:
         self.updater = self.make_updater(reboot_timeout_seconds=0)
         self.lose_reboot_answers_of_b(True)
@@ -337,7 +353,7 @@ class ClusterUpdateTests(LifecycleTestCase):
 
         self.assertEqual("node_reboot_timeout", operation.error_code)
         self.assertIn(
-            "node-b never answered its reboot request", operation.error_message
+            "node-b did not confirm its reboot request", operation.error_message
         )
         self.assertNotIn("did not come back", operation.error_message)
         self.assertEqual([], operation.result["restored_deployments"])

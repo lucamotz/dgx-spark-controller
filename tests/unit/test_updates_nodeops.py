@@ -214,6 +214,10 @@ class ParserTests(unittest.TestCase):
             with self.subTest(counts):
                 self.assertIs(installed, parse_run_status(counts).installed)
 
+    def test_a_run_names_the_boot_that_reported_it(self) -> None:
+        status = f"STATE=succeeded\nRUN_BOOT_ID=x\nCURRENT_BOOT_ID={BOOT_ID}\n"
+        self.assertEqual(BOOT_ID, parse_run_status(status).boot_id)
+
     def test_log_tail_is_bounded(self) -> None:
         tail = "\n".join([f"line {number}" for number in range(40)] + ["x" * 400])
         encoded = base64.b64encode(tail.encode()).decode()
@@ -293,6 +297,7 @@ class HelperCallTests(unittest.TestCase):
             # Going down, perhaps for an earlier request whose answer was lost.
             (0, "ERROR=reboot-schedule-failed\nSYSTEM_STATE=stopping\n", LOST),
             (0, "SYSTEM_STATE=\n", LOST),
+            (0, "SYSTEM_STATE=maintenance\n", LOST),
         ):
             executor = RecordingExecutor(SSHExecution(status, answer, ""))
             with self.subTest(answer), raises_code(self, UpdateNodeError, code):
