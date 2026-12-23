@@ -207,6 +207,22 @@ class ClusterUpdateTests(LifecycleTestCase):
         self.assertEqual(OperationState.SUCCEEDED, operation.state)
         self.assertIn(("node-b", "reboot"), self.updates.calls)
 
+    def test_an_unexpected_error_leaves_its_traceback_but_no_secret_in_the_log(
+        self,
+    ) -> None:
+        def broken_reboot(node_id):
+            raise RuntimeError(f"{node_id}: HF_TOKEN=abc123")
+
+        self.updates.reboot = broken_reboot
+
+        with self.assertLogs("controller", "ERROR") as logs:
+            operation = self.update()
+
+        self.assertEqual(OperationState.NEEDS_ATTENTION, operation.state)
+        self.assertEqual("internal_error", operation.error_code)
+        self.assertIn("in broken_reboot", logs.output[0])
+        self.assertNotIn("abc123", logs.output[0])
+
     def test_node_that_never_returns_needs_attention_and_restores_nothing(
         self,
     ) -> None:

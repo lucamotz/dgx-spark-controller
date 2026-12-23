@@ -17,10 +17,12 @@ the operation ends ``needs-attention``. Nothing here is retried.
 from __future__ import annotations
 
 import contextlib
+import logging
 import os
 import shutil
 import subprocess
 import time
+import traceback
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
@@ -35,7 +37,7 @@ from controller.operations import (
 )
 from controller.orchestrator import OperationOrchestrator, PreflightFailed
 from controller.persistence import OperationJournal
-from controller.resources import readable_lines, safe_text
+from controller.resources import readable_lines, redact_secrets, safe_text
 from controller.transport.base import NodeObservation, NodeTransport
 from controller.updates.node_reports import (
     NodeFacts,
@@ -46,6 +48,8 @@ from controller.updates.node_reports import (
 from controller.updates.nodeops import UpdateNodeOps, relay_hosts, relay_tunnels
 from controller.updates.relay import UpdateRelay
 from controller.updates.settings import UpdateSettings
+
+logger = logging.getLogger(__name__)
 
 _RUN_LABELS = {"download": "Downloading", "apply": "Installing"}
 
@@ -152,8 +156,11 @@ class ClusterUpdateEngine:
             )
         except OperationError as error:
             failure = error
-        except Exception as error:  # pragma: no cover - last resort
-            # A claimed update must never stay running or hide a stopped model.
+        except Exception as error:
+            # Last resort: a claimed update must never stay running or hide a
+            # stopped model.
+            details = "".join(traceback.format_exception(error))
+            logger.error("update engine failed:\n%s", redact_secrets(details))
             failure = OperationError(
                 "internal_error",
                 f"Unexpected update engine error: {error}",
