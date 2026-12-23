@@ -206,14 +206,14 @@ class SettingsStore:
     def load(self) -> UpdateSettings:
         """The saved settings; defaults when absent. Raises on a bad file."""
         try:
-            raw = self.path.read_text(encoding="utf-8")
+            value = json.loads(self.path.read_text(encoding="utf-8"))
         except FileNotFoundError:
             return UpdateSettings()
-        try:
-            value = json.loads(raw)
-        except json.JSONDecodeError as error:
+        except (OSError, ValueError) as error:
             raise SettingsError(
-                "invalid_update_settings", "The settings file is not JSON."
+                "invalid_update_settings",
+                "The settings file is not readable UTF-8 JSON. Save the settings to "
+                "replace it.",
             ) from error
         if not isinstance(value, Mapping):
             raise SettingsError("invalid_update_settings", "Malformed settings file.")

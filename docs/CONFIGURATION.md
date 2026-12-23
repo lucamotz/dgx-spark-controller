@@ -291,10 +291,10 @@ The Updates page writes `<data>/update-settings.json` atomically with mode
 | `directory` | resolved absolute path of the source directory, only with `directory` |
 | `updated_at` | when the settings were saved; no earlier slot is ever started |
 
-Unknown keys, wrong types, invalid values and other schema versions fail
-closed: the Updates page shows the error (`invalid_update_settings` or the
-field's code), and the defaults, with the schedule off, apply until the
-settings are saved again.
+A file that is not readable UTF-8 JSON, unknown keys, wrong types, invalid
+values and other schema versions fail closed: the Updates page shows the error
+(`invalid_update_settings` or the field's code), the log names the file, and
+the defaults, with the schedule off, apply until the settings are saved again.
 
 In online mode the relay keeps every complete file it fetched in
 `<data>/update-cache/<host>/<path>`, the layout a `directory` source expects,

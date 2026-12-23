@@ -266,11 +266,22 @@ class SettingsStoreTests(unittest.TestCase):
     def test_malformed_file_fails_closed(self) -> None:
         self.path.parent.mkdir()
         unknown = {**UpdateSettings().to_dict(), "extra": True}
-        for text in ("{not json", "[]", json.dumps(unknown)):
-            with self.subTest(text=text), self.assertRaises(SettingsError) as caught:
-                self.path.write_text(text)
+        for content in (
+            b"{not json",
+            '{"directory": "/Löschen"}'.encode("latin-1"),
+            b"[]",
+            json.dumps(unknown).encode(),
+        ):
+            with self.subTest(content), self.assertRaises(SettingsError) as caught:
+                self.path.write_bytes(content)
                 SettingsStore(self.path).load()
             self.assertEqual("invalid_update_settings", caught.exception.code)
+
+    def test_a_file_that_cannot_be_opened_fails_closed(self) -> None:
+        self.path.mkdir(parents=True)
+        with self.assertRaises(SettingsError) as caught:
+            SettingsStore(self.path).load()
+        self.assertEqual("invalid_update_settings", caught.exception.code)
 
 
 if __name__ == "__main__":
