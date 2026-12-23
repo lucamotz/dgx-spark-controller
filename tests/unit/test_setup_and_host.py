@@ -235,13 +235,47 @@ class SetupServiceTests(SetupFlowMixin, unittest.TestCase):
 
     def test_cluster_addresses_must_be_reported_by_the_node(self) -> None:
         self.connect(self.setup, FAKE_HOSTS[0])
-        node = {
-            "host": FAKE_HOSTS[0],
-            "key_id": KEY_ID,
-            "cluster_addresses": ["203.0.113.9"],
-        }
-        with assert_discovery_error(self, "invalid_cluster_address"):
-            self.setup.save_nodes({"nodes": [node]})
+        for address in ("203.0.113.9", [], {}, None):
+            node = {
+                "host": FAKE_HOSTS[0],
+                "key_id": KEY_ID,
+                "cluster_addresses": [address],
+            }
+            with (
+                self.subTest(address=address),
+                assert_discovery_error(self, "invalid_cluster_address"),
+            ):
+                self.setup.save_nodes({"nodes": [node]})
+
+    def test_malformed_nodes_file_is_refused_and_kept(self) -> None:
+        self.connect(self.setup, FAKE_HOSTS[0])
+        request = {"nodes": [{"host": FAKE_HOSTS[0], "key_id": KEY_ID}]}
+        for content, code in (
+            (b"{", "nodes_file_unreadable"),
+            (b"[]", "nodes_file_unreadable"),
+            (b'{"nodes": [], "note": "B\xfcro"}', "nodes_file_unreadable"),
+            (b'{"nodes": null}', "nodes_file_unreadable"),
+            (b'{"nodes": {"id": "spark"}}', "nodes_file_unreadable"),
+            (b'{"nodes": [1]}', "nodes_file_unreadable"),
+            (b'{"nodes": [{}]}', "invalid_node_config"),
+            (b'{"nodes": [{}, {}]}', "invalid_node_config"),
+            (b'{"nodes": [{"id": []}]}', "invalid_node_config"),
+            (
+                b'{"nodes": [{"id": "x", "management_address": []}]}',
+                "invalid_node_config",
+            ),
+            (b'{"nodes": [{"id": "x"}, {"id": "x"}]}', "duplicate_node_id"),
+        ):
+            with self.subTest(content=content):
+                self.paths.nodes_file.write_bytes(content)
+                with assert_discovery_error(self, code) as caught:
+                    self.setup.save_nodes(request)
+                self.assertEqual(content, self.paths.nodes_file.read_bytes())
+                if code == "invalid_node_config":
+                    self.assertIn("nodes.json", caught.exception.remediation)
+        self.setup.save_nodes({**request, "replace": True})
+        [node] = load_nodes(self.paths.nodes_file)
+        self.assertEqual("spark-1a2b", node.node_id)
 
 
 @patch("controller.discovery.sshkeys.find_key_candidates", fake_keys)
