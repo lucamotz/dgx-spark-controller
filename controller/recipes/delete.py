@@ -455,7 +455,7 @@ class DeleteRunner:
             error_code="recipe_delete_incomplete",
             remediation=(
                 "Fix the reason in the operation events (for example an "
-                "unreachable node or a container that still exists), then "
+                "unreachable node or a container that still runs), then "
                 "delete the recipe again."
             ),
         )

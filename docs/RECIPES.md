@@ -373,8 +373,10 @@ It always removes, for every generated profile of the recipe (each prepare
 registers one):
 
 1. The profile's recipe directory on each of its nodes. A node refuses while
-   the profile's container (`dgxc-<profile-id>`, running or stopped) or its
-   prepare unit exists. A node that is no longer configured is skipped. Once
+   the profile's container (`dgxc-<profile-id>`) runs or its prepare unit
+   exists. A container that no longer runs, such as one that crashed before
+   another model was loaded, is removed first, together with the unit that
+   started it. A node that is no longer configured is skipped. Once
    the last recipe directory on a node is gone, the empty
    `~/.local/share/dgx-spark-controller/recipes/` and its parent go too.
 2. The generated profile file in `<data dir>/profiles/`, only after every

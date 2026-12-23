@@ -93,7 +93,11 @@ class ClusterScriptRecipe:
     @property
     def launcher_unit_name(self) -> str:
         """The unit that runs the start script and records its result."""
-        return f"dgx-cluster-{self.deployment_id}.service"
+        return launcher_unit_name(self.deployment_id)
+
+
+def launcher_unit_name(deployment_id: str) -> str:
+    return f"dgx-cluster-{deployment_id}.service"
 
 
 @dataclass(frozen=True)

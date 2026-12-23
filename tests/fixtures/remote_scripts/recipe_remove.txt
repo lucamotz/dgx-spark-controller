@@ -26,7 +26,10 @@ case "$HOME" in /?*) ;; *) result refused home ;; esac
 home=$(physical "$HOME")
 if [ -z "$home" ] || [ "$home" != "$(physical /home/spark)" ]; then result refused home-mismatch; fi
 check_target /home/spark/.local/share/dgx-spark-controller/recipes/g-qwen3-8b-00aa11 "$home"/.local/share/dgx-spark-controller/recipes/g-qwen3-8b-00aa11
+dead=$(docker ps --all --quiet --no-trunc --filter 'name=^/dgxc-g-qwen3-8b-00aa11$' --filter label=io.github.dgx-spark-controller.deployment=dep-g-qwen3-8b-00aa11 --filter status=exited --filter status=created --filter status=dead 2>/dev/null)
+if [ -n "$dead" ]; then docker rm -- "$dead" >/dev/null 2>&1; fi
 no_container dgxc-g-qwen3-8b-00aa11
+systemctl --user stop --no-block dgx-cluster-dep-g-qwen3-8b-00aa11.service >/dev/null 2>&1 || true
 rm -rf -- /home/spark/.local/share/dgx-spark-controller/recipes/g-qwen3-8b-00aa11 || result failed rm
 rmdir -- /home/spark/.local/share/dgx-spark-controller/recipes /home/spark/.local/share/dgx-spark-controller 2>/dev/null || true
 result removed
@@ -59,7 +62,10 @@ home=$(physical "$HOME")
 if [ -z "$home" ] || [ "$home" != "$(physical /home/spark)" ]; then result refused home-mismatch; fi
 check_target /home/spark/.local/share/dgx-spark-controller/recipes/g-qwen3-8b-00aa11 "$home"/.local/share/dgx-spark-controller/recipes/g-qwen3-8b-00aa11
 if systemctl --user is-active --quiet dgx-prepare-00aa11bb22.service; then result refused prepare-active; fi
+dead=$(docker ps --all --quiet --no-trunc --filter 'name=^/dgxc-g-qwen3-8b-00aa11$' --filter label=io.github.dgx-spark-controller.deployment=dep-g-qwen3-8b-00aa11 --filter status=exited --filter status=created --filter status=dead 2>/dev/null)
+if [ -n "$dead" ]; then docker rm -- "$dead" >/dev/null 2>&1; fi
 no_container dgxc-g-qwen3-8b-00aa11 dgxc-prepare-00aa11bb22
+systemctl --user stop --no-block dgx-cluster-dep-g-qwen3-8b-00aa11.service >/dev/null 2>&1 || true
 rm -rf -- /home/spark/.local/share/dgx-spark-controller/recipes/g-qwen3-8b-00aa11 || result failed rm
 rmdir -- /home/spark/.local/share/dgx-spark-controller/recipes /home/spark/.local/share/dgx-spark-controller 2>/dev/null || true
 result removed
