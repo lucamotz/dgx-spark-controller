@@ -26,6 +26,8 @@ On every node (DGX OS, or another GB10 system such as the ASUS Ascent GX10):
   never stores a password. System updates need that user's `sudo` rights:
   the Updates page asks for the sudo password once per node to install the
   update helper (see [Operations](OPERATIONS.md#node-helper)).
+- `curl`, also on a node that only runs a worker rank. The controller asks the
+  model endpoint of each node with it, and a node without it stays `offline`.
 - Docker usable by that user without `sudo`:
 
     ```bash
