@@ -35,9 +35,7 @@ from controller.recipes.removal_scripts import (
     remove_model_directory_script,
     remove_recipe_directory_script,
 )
-from controller.recipes.render import (
-    prepare_unit_name,
-)
+from controller.recipes.render import prepare_unit_name
 from controller.transport.base import CommandResult
 from controller.transport.script_output import decode_b64, parse_fields
 from controller.transport.ssh import (

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Operation and deployment records, their legal transitions and report bounds.
+"""Operation and deployment records and their legal transitions.
 
 The records know no HTTP or runtime detail: the SQLite journal stores them, and
 reconciliation rebuilds them after a restart.
