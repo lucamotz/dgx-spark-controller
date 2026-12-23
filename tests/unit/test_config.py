@@ -229,6 +229,7 @@ class ConfigContractTests(unittest.TestCase):
             }
         )
         self.assertEqual(1, profile.revision)
+        self.assertFalse(profile.readiness.completion_canary.enabled)
         records = [
             profile,
             *parse_nodes_document({"schema_version": 1, "nodes": [node]}),
@@ -238,6 +239,7 @@ class ConfigContractTests(unittest.TestCase):
             # Required in JSON, so the default of the record never applies.
             ["NodeConfig.model_roots"],
             [name for record in records for name in _non_default_fields(record)],
+            "config.py and domain.py have different defaults for these fields",
         )
 
     def test_auto_recover_needs_a_positive_attempt_budget(self):

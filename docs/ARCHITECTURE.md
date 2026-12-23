@@ -39,7 +39,8 @@ launcher -> launcher_window -> launcher_service
 - Only `host` chooses between the SSH and the fake implementations.
   `orchestrator`, `verification`, `reconcile`, `crash_report` and
   `quality_watch` know a node only as the `NodeTransport` protocol in
-  `transport.base`; `app` and `updates.engine` also use `UpdateNodeOps`.
+  `transport.base`; `app`, `updates.engine` and `updates.service` also use
+  `UpdateNodeOps`.
 - `transport`, `runners`, `discovery`, `catalog` and `recipes` never import
   `app`, `host` or `server`. The launcher imports no service module: it starts
   the service as a child process.
@@ -87,8 +88,9 @@ watchdog, and the update service and relay for the whole process. It builds a
   `setup` object. An invalid file is reported as `setup.config_error` instead
   of stopping the service.
 - **Hot reload.** Saving nodes in the wizard, or a prepare registering a
-  generated profile, requests a rebuild. The host rebuilds only while no load,
-  unload, recover, reconcile or update operation is queued or running; until then
+  generated profile, requests a rebuild. The host rebuilds only while no
+  operation other than `prepare` and `delete-recipe` is queued or running and
+  the node refresh after the last one is done; until then
   `setup.reload_pending` is true. A rebuild reloads `nodes.json` and every
   profile directory, does not run startup reconciliation again, and refreshes
   node observations in the background. A request that arrives during a rebuild

@@ -220,10 +220,12 @@ An operation created while the controller shuts down is cancelled with event
 `queued_operation_interrupted`.
 
 A load or recover whose nodes the profile does not admit is refused with
-`invalid_placement` (wrong number of nodes, or one twice), `node_not_allowed`
-(not in the profile's allowlist), `node_incompatible` (a required label or
-capability is missing) or `endpoint_not_allowed` (the profile's port is outside
-the node's range).
+`invalid_placement` (wrong number of nodes, or one twice; a load that names more
+nodes than are configured gets `invalid_request`), `node_not_allowed` (not in
+the profile's allowlist), `node_incompatible` (a required label or capability is
+missing) or `endpoint_not_allowed` (the profile's port is outside the node's
+range). In the UI, a request that gets no answer fails with
+`controller_unreachable`.
 
 ## Setup wizard codes
 
@@ -386,5 +388,5 @@ finishes with `cluster_up_to_date`, an updated one with
 These codes guard calls inside the controller. No response or operation carries
 them: `invalid_host_key`, `invalid_scan_options`, `invalid_mdns_name`,
 `invalid_mdns_query`, `invalid_mdns_service`, `invalid_mdns_timeout`,
-`prepare_stop_failed`, `update_start_failed` and `update_status_failed`. The
-update helper refuses a wrong call with `usage`, `not-root` or `not-in-unit`.
+`prepare_stop_failed`, `update_start_failed`, `update_status_failed`, and the
+update helper's `usage`, `not-root`, `not-in-unit` and `unit-start-failed`.

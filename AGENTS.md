@@ -173,8 +173,8 @@ The pre-commit `commit-msg` hook adds `Signed-off-by` automatically.
   `tests/unit/test_config.py`, `docs/CONFIGURATION.md`.
 - Operation state, transition, or error code: the code, its test, and
   `docs/STATE_AND_ERROR_CATALOG.md`.
-- API route: `controller/server.py`, `docs/API.md`, an HTTP test, and the UI
-  module that calls it with `docs/UI.md`.
+- API route: `controller/server.py`, `docs/API.md`, an HTTP test, the UI module
+  that calls it, and `docs/UI.md`.
 - Recipe template: the script, `controller/recipes/render.py` (identity
   fragments must match the launched command), and
   `tests/unit/test_recipe_templates.py` (the contract tests run the real script).
