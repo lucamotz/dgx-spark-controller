@@ -10,6 +10,7 @@ them.
 
 from __future__ import annotations
 
+import posixpath
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
@@ -30,16 +31,25 @@ class ArtifactReference:
     images: frozenset[str]
 
     def needs_model(self, node_id: str, model_path: str) -> bool:
-        return self._covers(node_id) and any(
+        """Whether a path names something in ``model_path``, however it is spelled.
+
+        Only the node can tell whether a path leads there through a symlink.
+        """
+        return self.covers(node_id) and any(
             path == model_path or path.startswith(f"{model_path}/")
-            for path in self.paths
+            for path in map(_normalized, self.paths)
         )
 
     def needs_image(self, node_id: str, image: str) -> bool:
-        return self._covers(node_id) and image in self.images
+        return self.covers(node_id) and image in self.images
 
-    def _covers(self, node_id: str) -> bool:
+    def covers(self, node_id: str) -> bool:
         return self.node_ids is None or node_id in self.node_ids
+
+
+def _normalized(path: str) -> str:
+    """An absolute path without empty, ``.`` and ``..`` parts."""
+    return posixpath.normpath("/" + path.lstrip("/"))
 
 
 @dataclass

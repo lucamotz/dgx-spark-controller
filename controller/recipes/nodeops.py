@@ -22,7 +22,7 @@ import base64
 import hashlib
 import re
 import shlex
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Protocol
 
@@ -45,7 +45,11 @@ from controller.recipes.render import (
 )
 from controller.transport.base import CommandResult
 from controller.transport.script_output import decode_b64, parse_fields
-from controller.transport.ssh import SSHExecutionError, SSHExecutor
+from controller.transport.ssh import (
+    MAX_REMOTE_SCRIPT_BYTES,
+    SSHExecutionError,
+    SSHExecutor,
+)
 
 PREPARE_CONTAINER_WAIT_SECONDS = 30
 # Pulling the base release and copying the built image move many gigabytes.
@@ -139,7 +143,11 @@ class RecipeNodeOps(Protocol):
     ) -> RemovalResult: ...
 
     def remove_model_directory(
-        self, node_id: str, model_root: str, model_dir: str
+        self,
+        node_id: str,
+        model_root: str,
+        model_dir: str,
+        needed_paths: Iterable[str],
     ) -> RemovalResult: ...
 
     def remove_image(self, node_id: str, image: str) -> RemovalResult: ...
@@ -401,9 +409,15 @@ printf '%s' "$content" | sha256sum
         return self._remove(node_id, script, timeout_seconds=120)
 
     def remove_model_directory(
-        self, node_id: str, model_root: str, model_dir: str
+        self,
+        node_id: str,
+        model_root: str,
+        model_dir: str,
+        needed_paths: Iterable[str],
     ) -> RemovalResult:
-        script = remove_model_directory_script(model_root, model_dir)
+        script = remove_model_directory_script(model_root, model_dir, needed_paths)
+        if len(script.encode()) > MAX_REMOTE_SCRIPT_BYTES:
+            return RemovalResult("refused", "too-many-paths")
         return self._remove(node_id, script, timeout_seconds=600)
 
     def remove_image(self, node_id: str, image: str) -> RemovalResult:
@@ -665,7 +679,11 @@ class FakeRecipeNodeOps:
         return RemovalResult("removed")
 
     def remove_model_directory(
-        self, node_id: str, model_root: str, model_dir: str
+        self,
+        node_id: str,
+        model_root: str,
+        model_dir: str,
+        needed_paths: Iterable[str],
     ) -> RemovalResult:
         require_model_target(model_root, model_dir)
         if node_id in self.unreachable:

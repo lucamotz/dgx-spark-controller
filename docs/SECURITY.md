@@ -212,7 +212,9 @@ profile file:
   request, and only when no other profile (reviewed or generated), no other
   prepared or preparing recipe and no deployment that is not stopped references
   the same model directory or image reference on that node. A deployment counts
-  with what it was started with, not with what its profile file says now. Nothing
+  with what it was started with, not with what its profile file says now. A path
+  that is only spelled differently, such as `/home/spark//models`, counts, and the
+  node follows symlinks in these paths before it removes weights. Nothing
   shared is removed if the file of a recipe or profile cannot be read, if a folder
   with these files is missing or cannot be listed, or if the record of a
   deployment does not name its weights and image.

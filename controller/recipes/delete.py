@@ -596,13 +596,25 @@ class DeleteRunner:
                 record(
                     node_id, "weights", RemovalResult("refused", "outside-model-root")
                 )
+            needed_paths = {
+                path
+                for reference in references
+                if reference.covers(node_id)
+                for path in reference.paths
+            }
             for model_root, model_dir in sorted(candidates.models.get(node_id, ())):
                 model_path = f"{model_root}/{model_dir}"
                 remove(
                     node_id,
                     "weights",
                     any(ref.needs_model(node_id, model_path) for ref in references),
-                    partial(ops.remove_model_directory, node_id, model_root, model_dir),
+                    partial(
+                        ops.remove_model_directory,
+                        node_id,
+                        model_root,
+                        model_dir,
+                        needed_paths,
+                    ),
                 )
             for image in sorted(candidates.images.get(node_id, ())):
                 remove(

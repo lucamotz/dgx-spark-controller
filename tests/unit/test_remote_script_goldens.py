@@ -210,7 +210,10 @@ def _recipe_scenarios() -> dict[str, Callable[[RecordingExecutor], object]]:
         ops.remove_recipe_directory(
             "spark-1", "/home/spark", "g-qwen3-8b-00aa11", prepare_id="00aa11bb22"
         )
-        ops.remove_model_directory("spark-1", "/home/spark/models", model_dir)
+        needed_paths = [f"/data/models/{model_dir}/config.json", "/srv/it's here"]
+        ops.remove_model_directory(
+            "spark-1", "/home/spark/models", model_dir, needed_paths
+        )
         ops.remove_image("spark-1", "vllm/vllm-openai@sha256:" + "a" * 64)
         ops.remove_cache_volume("spark-1")
 

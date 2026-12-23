@@ -281,9 +281,12 @@ class RecipeDeleteTests(RecipeServiceTestCase):
         link.symlink_to(self.root / "volume" / "reviewed.json")
         self._assert_removal_refused(draft_id, "config/profiles/reviewed.json")
 
-    def _reviewed(self, profile_id: str) -> ModelProfile:
+    def _reviewed(
+        self, profile_id: str, model_root: str = "/home/spark/models"
+    ) -> ModelProfile:
         """Save a generated profile as a reviewed one in ``reviewed.json``."""
-        document = json.loads((self.profiles_dir / f"{profile_id}.json").read_text())
+        text = (self.profiles_dir / f"{profile_id}.json").read_text()
+        document = json.loads(text.replace("/home/spark/models", model_root))
         document |= {"profile_id": "reviewed", "origin": "reviewed"}
         path = self.reviewed_dir / "reviewed.json"
         path.write_text(json.dumps(document))
@@ -390,6 +393,51 @@ class RecipeDeleteTests(RecipeServiceTestCase):
                 self.assertEqual({"spark-a", "spark-b"}, self.ops.volumes)
                 messages = [event.message for event in self.journal.events(deleted.id)]
                 self.assertIn(path.name, " ".join(messages))
+
+    def test_weights_stay_for_a_profile_that_spells_their_path_differently(
+        self,
+    ) -> None:
+        for model_root in (
+            "/home/spark//models",
+            "//home/spark/models",
+            "/home/./spark/models",
+            "/home/other/../spark/models",
+        ):
+            with self.subTest(model_root):
+                draft_id, profile_id = self._prepared()
+                self._reviewed(profile_id, model_root)
+                deleted = self._delete(
+                    draft_id, OperationState.SUCCEEDED, remove_artifacts=True
+                )
+                self._assert_artifacts_kept(deleted, "in-use")
+
+    def test_the_node_gets_the_paths_that_other_profiles_need(self) -> None:
+        draft_id, profile_id = self._prepared()
+        needed_path = self._reviewed(profile_id, "/data/models").artifact.primary_path
+        with patch.object(
+            self.ops, "remove_model_directory", wraps=self.ops.remove_model_directory
+        ) as remove:
+            self._delete(draft_id, OperationState.SUCCEEDED, remove_artifacts=True)
+        self.assertEqual(2, remove.call_count)
+        for call in remove.call_args_list:
+            self.assertIn(needed_path, call.args[-1])
+
+    def test_a_node_gets_only_the_paths_that_are_needed_there(self) -> None:
+        draft_id, _profile_id = self._prepared()
+        other_id, other_profile = self._prepared(
+            node_ids=["spark-b"], served_alias="qwen-other"
+        )
+        needed_path = self._reviewed(
+            other_profile, "/data/models"
+        ).artifact.primary_path
+        self._delete(other_id, OperationState.SUCCEEDED)
+        with patch.object(
+            self.ops, "remove_model_directory", wraps=self.ops.remove_model_directory
+        ) as remove:
+            self._delete(draft_id, OperationState.SUCCEEDED, remove_artifacts=True)
+        needed = {call.args[0]: call.args[-1] for call in remove.call_args_list}
+        self.assertEqual(set(), needed["spark-a"])
+        self.assertIn(needed_path, needed["spark-b"])
 
     def test_delete_during_a_reload_removes_nothing(self) -> None:
         draft_id, profile_id = self._prepared()
