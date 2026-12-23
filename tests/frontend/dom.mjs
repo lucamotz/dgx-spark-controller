@@ -4,7 +4,7 @@
 // A small DOM and a stand-in controller for tests that use a page like an
 // operator; not a test file itself. The DOM reads only what the UI writes:
 // well-formed markup with double-quoted attributes, and selectors made of a
-// tag, id, class, attribute and :checked.
+// tag, id, class, attribute and :checked. Any other selector is an error.
 
 const TOKENS = /<!--[^]*?-->|<!doctype[^>]*>|<(\/?)([\w-]+)((?:\s+[\w-]+(?:="[^"]*")?)*)\s*\/?>|([^<]+)/gi;
 const VOID_TAGS = new Set(["br", "input", "link", "meta"]);
@@ -39,6 +39,7 @@ class Element {
   // What the user or a script entered, else what the markup says.
   get value() {
     if (this.entered !== undefined) return this.entered;
+    if (this.type === "number" && Number.isNaN(Number(this.attributes.value))) return "";
     if (this.tagName !== "SELECT") return this.attributes.value ?? "";
     const options = this.querySelectorAll("option");
     const shown = options.find((option) => "selected" in option.attributes) ?? options[0];
@@ -49,13 +50,16 @@ class Element {
 
   get textContent() { return this.children.map((child) => child.textContent ?? child).join(""); }
 
-  set textContent(text) { this.children = [String(text)]; }
+  set textContent(text) {
+    this.children.forEach(detach);
+    this.children = [String(text)];
+  }
 
   get innerHTML() { return this.markup ?? ""; }
 
   set innerHTML(markup) {
     this.markup = markup;
-    for (const child of this.children) if (child instanceof Element) child.parent = null;
+    this.children.forEach(detach);
     this.children = [];
     let parent = this;
     for (const [, closing, tag, attributes, text] of markup.matchAll(TOKENS)) {
@@ -85,8 +89,9 @@ class Element {
   }
 
   matchesCompound(selector) {
-    const parts = selector.matchAll(/^[\w-]+|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:="?([^"\]]*)"?)?\]|:checked/g);
-    return [...parts].every(([part, id, className, name, value]) => {
+    const parts = [...selector.matchAll(/^[\w-]+|#([\w-]+)|\.([\w-]+)|\[([\w-]+)(?:="?([^"\]]*)"?)?\]|:checked/g)];
+    if (parts.map(([part]) => part).join("") !== selector) throw new Error(`Unknown selector: ${selector}`);
+    return parts.every(([part, id, className, name, value]) => {
       if (id) return this.id === id;
       if (className) return this.classList.contains(className);
       if (name) return name in this.attributes && (value === undefined || this.attributes[name] === value);
@@ -109,19 +114,26 @@ class Element {
     const { parent } = this;
     if (element === this) return;
     parent.children[parent.children.indexOf(this)] = element;
+    detach(this);
     element.parent = parent;
-    this.parent = null;
   }
 
   append(element) { element.parent = this; this.children.push(element); }
 
-  remove() { this.parent.children = this.parent.children.filter((child) => child !== this); }
+  remove() {
+    this.parent.children = this.parent.children.filter((child) => child !== this);
+    detach(this);
+  }
 
   setAttribute(name, value) { this.attributes[name] = value; }
 
   removeAttribute(name) { delete this.attributes[name]; }
 
-  focus() { if (!this.disabled) globalThis.document.focused = this; }
+  focus() {
+    if (this.disabled || globalThis.document.focused === this) return;
+    blur();
+    globalThis.document.focused = this;
+  }
 
   select() {}
 
@@ -136,14 +148,34 @@ class Element {
     }
   }
 
-  click() { this.focus(); this.dispatch("click"); }
+  click() {
+    if (this.disabled) return;
+    this.focus();
+    this.dispatch("click");
+  }
+}
+
+// Takes the focus away. A text field that was typed in sends its change event only then.
+function blur() {
+  const { document } = globalThis;
+  const field = document.focused;
+  document.focused = null;
+  if (!field?.edited) return;
+  field.edited = false;
+  field.dispatch("change");
+}
+
+// A removed element loses the focus, and does not get it back when it returns.
+function detach(node) {
+  if (!(node instanceof Element)) return;
+  if (node.contains(globalThis.document.focused)) blur();
+  node.parent = null;
 }
 
 class Document extends Element {
   constructor() { super("#document"); }
 
-  // An element that a redraw removed no longer has the focus.
-  get activeElement() { return this.contains(this.focused) ? this.focused : null; }
+  get activeElement() { return this.focused ?? null; }
 
   createElement(tag) { return new Element(tag); }
 }
@@ -168,8 +200,9 @@ export function openPage(markup) {
 export function enter(field, text) {
   field.focus();
   field.value = text;
+  field.edited = field.tagName !== "SELECT";
   field.dispatch("input");
-  if (field.tagName === "SELECT") field.dispatch("change");
+  if (!field.edited) field.dispatch("change");
 }
 
 export function check(box, checked) {

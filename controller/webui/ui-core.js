@@ -335,6 +335,33 @@ export function selectOption(value, label, selected) {
   return `<option value="${escapeHTML(value)}" ${selected ? "selected" : ""}>${escapeHTML(label)}</option>`;
 }
 
+// What names a control across redraws: its id or data attributes, and the value of a radio button.
+function controlKey({ tagName, id, dataset, type, value }) {
+  return JSON.stringify([tagName, id, dataset, type === "radio" && value]);
+}
+
+// Whether two fields hold the same value; a half-typed "0." is the number 0.
+function sameValue(field, other) {
+  return field.type === "number" ? Number(field.value) === Number(other.value) : field.value.trim() === other.value.trim();
+}
+
+/* Replaces a page's markup without interrupting its user. The control in use
+ * keeps the focus. A text field also keeps its element, and so the caret and a
+ * half-typed number, unless the page's state now has another value for it or
+ * locks it: the page always shows what it will send. The state therefore has to
+ * follow every input event, but not the change event of a text field: a browser
+ * can send that one while the field is removed, after the state has changed. */
+export function redraw(root, markup) {
+  const used = root.contains(document.activeElement) ? document.activeElement : null;
+  root.innerHTML = markup;
+  const control = used && [...root.querySelectorAll("button, input, select")].find((item) => controlKey(item) === controlKey(used));
+  if (!control) return;
+  const isText = used.tagName === "INPUT" && !["checkbox", "radio"].includes(used.type);
+  const keep = isText && !control.disabled && sameValue(control, used);
+  if (keep) control.replaceWith(used);
+  (keep ? used : control).focus({ preventScroll: true });
+}
+
 // Calls onClick(element) for a click on any element that matches selector.
 export function bindClicks(container, selector, onClick) {
   container.querySelectorAll(selector).forEach((element) => element.addEventListener("click", () => onClick(element)));

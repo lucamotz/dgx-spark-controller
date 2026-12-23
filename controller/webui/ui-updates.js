@@ -19,6 +19,7 @@ import {
   formatRelativeTime,
   labelledField,
   operationProgress,
+  redraw,
   stateBadge,
   statusBadge,
   statusLabel,
@@ -47,8 +48,8 @@ export function mountUpdates(element, context) {
   root = element;
   ctx = context;
   root.addEventListener("click", onClick);
-  root.addEventListener("change", onField);
-  root.addEventListener("input", onField);
+  root.addEventListener("change", (event) => { if (event.target.type === "radio") render(); });
+  root.addEventListener("input", (event) => updateField(event.target));
 }
 
 export async function refreshUpdates() {
@@ -193,16 +194,13 @@ function onClick(event) {
   else if (action === "open-operation") ctx.selectOperation(button.dataset.operation);
 }
 
-// Bound to both input and change, so every branch must be idempotent.
-function onField(event) {
-  const field = event.target;
+function updateField(field) {
   const { updatesDay: day, updatesField: key } = field.dataset;
   const { form } = page;
   if (day) form.weekdays = field.checked ? [...new Set([...form.weekdays, day])] : form.weekdays.filter((item) => item !== day);
   else if (key) form[key] = field.type === "checkbox" ? field.checked : field.value;
   else return;
   page.dirty = true;
-  if (event.type === "change" && field.type === "radio") render();
 }
 
 /* The active update, else the last one. The overview may not carry an active
@@ -326,7 +324,7 @@ function render() {
   // The sudo password lives only in its input, so a poll re-render keeps that element.
   const password = root.querySelector("#update-sudo-password");
   const focused = password && document.activeElement === password;
-  root.innerHTML = `
+  redraw(root, `
     <div class="page-intro split-intro">
       <div>
         <p class="eyebrow">Maintenance</p>
@@ -338,7 +336,7 @@ function render() {
         <button class="button button-danger" type="button" data-updates-action="run" ${blocked ? "disabled" : ""}>Update now</button>
       </div>
     </div>
-    ${data ? overviewMarkup(data) : ""}`;
+    ${data ? overviewMarkup(data) : ""}`);
   const slot = root.querySelector("#update-sudo-password");
   if (password && slot) {
     slot.replaceWith(password);

@@ -18,6 +18,7 @@ import {
   factPairs,
   formatBytes,
   labelledField,
+  redraw,
   selectOption,
   statusBadge,
   warningNotes,
@@ -33,6 +34,8 @@ const KNOWN_HOSTS_NOTES = {
 
 const wizard = {
   overview: { default_targets: [], ssh_keys: [], default_ssh_user: "" },
+  targets: null, // The typed subnets; null until the operator edits the default ones.
+  manualHost: "",
   scan: null,
   selected: new Map(), // Node entries by host.
   busy: new Set(),
@@ -74,7 +77,7 @@ export function mountSetup(element, context) {
   ctx = context;
   root.addEventListener("click", onClick);
   root.addEventListener("change", onChange);
-  root.addEventListener("input", (event) => updateNodeField(event.target));
+  root.addEventListener("input", (event) => updateField(event.target));
 }
 
 export async function refreshSetup() {
@@ -99,13 +102,18 @@ function nodeEntry(host) {
   if (!wizard.selected.has(host)) {
     wizard.selected.set(host, {
       host,
-      port: 22,
+      port: "22", // As typed; empty means 22.
       user: wizard.overview.default_ssh_user,
       keyId: wizard.overview.ssh_keys[0]?.id || "",
       ...unknownServer(),
     });
   }
   return wizard.selected.get(host);
+}
+
+// The part of a request that names a node's SSH server.
+function sshServer({ host, port }) {
+  return { host, port: Number(port || 22) };
 }
 
 function identifiedNodes() {
@@ -148,7 +156,7 @@ function pollScan() {
 }
 
 async function loadHostKeys(entry) {
-  entry.hostKeys = (await apiPost("/setup/host-keys", { host: entry.host, port: entry.port })).keys;
+  entry.hostKeys = (await apiPost("/setup/host-keys", sshServer(entry))).keys;
 }
 
 async function trustHostKeys(entry) {
@@ -162,7 +170,7 @@ async function trustHostKeys(entry) {
   if (!confirmed) return;
   await withBusy(`hostkey:${entry.host}`, async () => {
     const fingerprints = keys.map((key) => key.fingerprint_sha256);
-    await apiPost("/setup/host-keys/trust", { host: entry.host, port: entry.port, fingerprints });
+    await apiPost("/setup/host-keys/trust", { ...sshServer(entry), fingerprints });
     await loadHostKeys(entry);
   });
 }
@@ -174,8 +182,7 @@ async function identify(entry) {
   }
   await withBusy(`identify:${entry.host}`, async () => {
     const { identity } = await apiPost("/setup/identify", {
-      host: entry.host,
-      port: entry.port,
+      ...sshServer(entry),
       user: entry.user,
       key_id: entry.keyId,
     });
@@ -194,7 +201,7 @@ async function identify(entry) {
 
 async function checkLinks(entry) {
   await withBusy(`links:${entry.host}`, async () => {
-    entry.links = (await apiPost("/setup/links", { host: entry.host, port: entry.port })).links;
+    entry.links = (await apiPost("/setup/links", sshServer(entry))).links;
   });
 }
 
@@ -223,8 +230,7 @@ async function saveNodes() {
     await apiPost("/setup/nodes", {
       replace: wizard.replace,
       nodes: nodes.map((entry) => ({
-        host: entry.host,
-        port: entry.port,
+        ...sshServer(entry),
         key_id: entry.keyId,
         node_id: entry.nodeId,
         display_name: entry.displayName,
@@ -244,8 +250,8 @@ function onClick(event) {
   if (action === "scan") startScan();
   else if (action === "cancel-scan") apiPost(`${scanPath()}/cancel`);
   else if (action === "add-manual") {
-    const manualHost = root.querySelector("#setup-manual-host").value.trim();
-    if (manualHost) { nodeEntry(manualHost); render(); }
+    const manualHost = wizard.manualHost.trim();
+    if (manualHost) { nodeEntry(manualHost); wizard.manualHost = ""; render(); }
   } else if (action === "remove") { wizard.selected.delete(host); render(); }
   else if (action === "host-keys") withBusy(`hostkey:${host}`, () => loadHostKeys(nodeEntry(host)));
   else if (action === "trust") trustHostKeys(nodeEntry(host));
@@ -264,16 +270,16 @@ function onChange(event) {
     render();
   } else if (field.id === "setup-replace") {
     wizard.replace = field.checked;
-  } else {
-    updateNodeField(field);
   }
 }
 
-function updateNodeField(field) {
+function updateField(field) {
+  if (field.id === "setup-targets") wizard.targets = field.value;
+  if (field.id === "setup-manual-host") wizard.manualHost = field.value;
   const { nodeField: name, host } = field.dataset;
   if (!name) return;
   const entry = nodeEntry(host);
-  const value = name === "port" ? Number(field.value) || 22 : field.value.trim();
+  const value = field.value.trim();
   if (value === entry[name]) return;
   entry[name] = value;
   if (!["user", "keyId", "port"].includes(name)) return;
@@ -281,15 +287,7 @@ function updateNodeField(field) {
   if (name === "port") Object.assign(entry, unknownServer());
   else Object.assign(entry, { identity: null, error: null });
   if (name === "user") entry.modelRoot = ""; // Suggested from the home directory of the user.
-  if (learned) redrawAround(field);
-}
-
-// The field being typed in keeps its element, so the redraw does not interrupt the operator.
-function redrawAround(field) {
-  const { nodeField, host } = field.dataset;
-  render();
-  root.querySelector(`[data-node-field="${nodeField}"][data-host="${CSS.escape(host)}"]`).replaceWith(field);
-  field.focus();
+  if (learned) render();
 }
 
 // A command or public key with a button that copies it.
@@ -390,7 +388,7 @@ function renderNode(entry) {
       </div>
       <div class="setup-grid">
         ${nodeInput(entry, "user", "SSH user", `placeholder="the Linux user on the Spark" autocomplete="off" ${locked}`)}
-        ${nodeInput(entry, "port", "SSH port", `type="number" min="1" max="65535" ${locked}`)}
+        ${nodeInput(entry, "port", "SSH port", `type="number" min="1" max="65535" placeholder="22" ${locked}`)}
         ${labelledField("SSH key", `<select class="select-input" data-node-field="keyId" data-host="${host}" ${locked}>${keyOptions(entry.keyId)}</select>`)}
       </div>
       <div class="setup-step">
@@ -414,12 +412,12 @@ function renderFindStep() {
     <section class="diagnostics-card setup-section">
       ${cardHeading("Step 1", "Find nodes", scanning ? `<button class="button button-secondary" type="button" data-setup-action="cancel-scan">Cancel scan</button>` : "")}
       <div class="setup-grid setup-grid-wide">
-        ${labelledField("Private subnets to scan", `<input class="select-input" id="setup-targets" value="${escapeHTML(wizard.overview.default_targets.join(", "))}" placeholder="192.168.1.0/24" autocomplete="off" />`)}
+        ${labelledField("Private subnets to scan", `<input class="select-input" id="setup-targets" value="${escapeHTML(wizard.targets ?? wizard.overview.default_targets.join(", "))}" placeholder="192.168.1.0/24" autocomplete="off" />`)}
         <div class="field-group setup-actions"><button class="button button-primary" type="button" data-setup-action="scan" ${scanning || wizard.busy.has("scan") ? "disabled" : ""}>${scanning ? "Scanning…" : "Scan network"}</button></div>
       </div>
       ${renderScan()}
       <div class="setup-grid setup-grid-wide">
-        ${labelledField("Or add a host by address or name", `<input class="select-input" id="setup-manual-host" placeholder="spark-1a2b.local" autocomplete="off" />`)}
+        ${labelledField("Or add a host by address or name", `<input class="select-input" id="setup-manual-host" value="${escapeHTML(wizard.manualHost)}" placeholder="spark-1a2b.local" autocomplete="off" />`)}
         <div class="field-group setup-actions"><button class="button button-secondary" type="button" data-setup-action="add-manual">Add host</button></div>
       </div>
     </section>`;
@@ -448,11 +446,11 @@ function renderSaveStep() {
 }
 
 function render() {
-  root.innerHTML = `
+  redraw(root, `
     <div class="page-intro">
       <p class="eyebrow">${wizard.overview.setup_required ? "First run" : "Cluster membership"}</p>
       <h1>Connect your DGX Spark cluster</h1>
       <p class="lede">Find Sparks on your network, confirm each node's SSH host key, identify it with a read-only probe, and save the cluster. Nothing on a node changes during setup.</p>
     </div>
-    ${renderFindStep()}${renderConnectStep()}${renderSaveStep()}`;
+    ${renderFindStep()}${renderConnectStep()}${renderSaveStep()}`);
 }
