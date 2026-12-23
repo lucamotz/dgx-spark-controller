@@ -36,9 +36,10 @@ launcher -> launcher_window -> launcher_service
   records and never connects to a node. `projection` turns a profile and node
   IDs into a `DeploymentSpec`. `paths` resolves directories (and creates them
   on request) and writes private files atomically.
-- Only `host` chooses between the SSH and the fake implementations. The
-  lifecycle modules know a node only as the `NodeTransport` protocol in
-  `transport.base`.
+- Only `host` chooses between the SSH and the fake implementations.
+  `orchestrator`, `verification`, `reconcile`, `crash_report` and
+  `quality_watch` know a node only as the `NodeTransport` protocol in
+  `transport.base`; `app` and `updates.engine` also use `UpdateNodeOps`.
 - `transport`, `runners`, `discovery`, `catalog` and `recipes` never import
   `app`, `host` or `server`. The launcher imports no service module: it starts
   the service as a child process.
@@ -86,9 +87,9 @@ watchdog, and the update service and relay for the whole process. It builds a
   `setup` object. An invalid file is reported as `setup.config_error` instead
   of stopping the service.
 - **Hot reload.** Saving nodes in the wizard, or a prepare registering a
-  generated profile, requests a rebuild. The host rebuilds only while no
-  operation other than `prepare` and `delete-recipe` is queued or running; until
-  then `setup.reload_pending` is true. A rebuild reloads `nodes.json` and every
+  generated profile, requests a rebuild. The host rebuilds only while no load,
+  unload, recover, reconcile or update operation is queued or running; until then
+  `setup.reload_pending` is true. A rebuild reloads `nodes.json` and every
   profile directory, does not run startup reconciliation again, and refreshes
   node observations in the background. A request that arrives during a rebuild
   waits for the new application. If the configuration is invalid by then, the

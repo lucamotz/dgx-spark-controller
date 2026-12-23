@@ -32,9 +32,11 @@ and run only on Linux. The PyObjC launcher test runs only on macOS with the
 
 ## What the tests cover
 
+A test file without a folder is in `tests/unit/`.
+
 | Layer | Location | Scope |
 | --- | --- | --- |
-| domain and config | `tests/unit/test_domain.py`, `test_config.py`, `test_paths.py` | operation state transitions, node selection, strict parsing, the committed examples, per-OS directories |
+| domain and config | `test_domain.py`, `test_config.py`, `test_paths.py` | operation state transitions, node selection, strict parsing, equal defaults, the committed examples, per-OS directories |
 | journal and service | `test_operation_journal.py`, `test_application_service.py` | durability, idempotency, redaction, identifier-only projection |
 | SSH and runners | `test_ssh_transport.py`, `test_managed_ssh_transport.py`, `test_telemetry.py`, `test_remote_script_goldens.py` | exact argv, reverse tunnels, secrets on stdin only, ownership, per-node and head-script launch, canary and copy probes, bounded telemetry, every remote script pinned byte for byte in `tests/fixtures/remote_scripts/` |
 | discovery | `test_discovery_network.py`, `test_discovery_scanner.py`, `test_discovery_mdns.py`, `test_discovery_hostkeys.py`, `test_discovery_sshkeys.py`, `test_discovery_identify.py` | private-range validation, scan bounds, banner and mDNS parsing, host-key pinning, the read-only `known_hosts` comparison, key discovery and generation (temporary files only), recorded identify probes |
@@ -46,9 +48,9 @@ and run only on Linux. The PyObjC launcher test runs only on macOS with the
 | updates | `test_updates_settings.py`, `test_updates_relay.py`, `test_updates_nodeops.py`, `test_updates_helper_script.py` | schedule slots and DST, fail-closed settings, the relay's allowlist, path confinement, cache and tunnels against a local upstream, the helper hash gate before `sudo`, the password on stdin only, the helper's argument and sudoers checks |
 | watchdog | `test_watchdog.py` | crash confirmation, crash and quality reports, GPU faults, foreign workloads, recovery with its budget and backoff, pause, draft acceptance windows, copy probes, the hold |
 | launcher | `test_launcher.py` | window/browser choice, child ownership, no lifecycle calls |
-| lifecycle | `tests/integration/test_fake_operation_engine.py`, `test_operation_traces.py` | load, switch (including across placements), unload, recovery, wrong alias, completion canary, unmanaged conflicts, partial failures, restart proof, journal traces pinned in `tests/fixtures/lifecycle/` |
+| lifecycle | `tests/integration/test_fake_operation_engine.py`, `tests/integration/test_operation_traces.py` | load, switch (including across placements), unload, recovery, wrong alias, completion canary, unmanaged conflicts, partial failures, restart proof, journal traces pinned in `tests/fixtures/lifecycle/` |
 | cluster update | `tests/integration/test_cluster_update.py` | download while serving, up to date, a pending reboot alone, failed download, partial or unstartable install, a node that never returns, relay tunnel failure, failed restore, unmanaged refusal |
-| HTTP | `tests/integration/test_http_api.py`, `tests/unit/test_http_service_routes.py` | loopback binding, the loopback `Host` guard, envelopes, idempotency, lifecycle, watchdog and update routes; setup mode, setup, catalog and recipe routes |
+| HTTP | `tests/integration/test_http_api.py`, `test_http_service_routes.py` | loopback binding, the loopback `Host` guard, envelopes, idempotency, lifecycle, watchdog and update routes; setup mode, setup, catalog and recipe routes |
 | UI | `tests/e2e_fake/ui_static_test.py`, `tests/frontend/*_test.mjs` | assets, accessibility markers, the route list in [UI.md](UI.md); rendering of status, deployments, models, operations, recipes, setup, telemetry and updates |
 
 The fake transport models memory use, delayed readiness, wrong aliases,

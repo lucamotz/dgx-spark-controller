@@ -82,7 +82,7 @@ controller/                 the installable package
 │   ├── engine.py           ClusterUpdateEngine: the journaled update run
 │   ├── nodeops.py          helper calls, node probe, reverse tunnels, and a fake
 │   ├── node_reports.py     records and parsers of what a node reports
-│   ├── relay.py            loopback download relay with a cache
+│   ├── relay.py            loopback download relay: Internet with a cache, or a local directory
 │   └── templates/          root helper dgx-spark-controller-update.sh
 ├── assets/                 application icons; generate_icon.py renders them
 └── webui/                  static UI; its modules are listed in UI.md
@@ -114,8 +114,8 @@ in [Install](INSTALL.md).
 
 ## Where to change what
 
-Domain records, JSON keys and safety invariants are in
-[AGENTS.md](../AGENTS.md#files-that-change-together).
+Node and profile fields, operation states, error codes and safety invariants
+are in [AGENTS.md](../AGENTS.md#files-that-change-together).
 
 | Change | Files that change together |
 | --- | --- |
@@ -125,3 +125,6 @@ Domain records, JSON keys and safety invariants are in
 | setup wizard | `discovery/`, `webui/ui-setup.js`, discovery and setup tests, [Setup](SETUP.md) |
 | recipe builder or templates | `recipes/`, `catalog/`, `webui/ui-recipes.js`, `tests/unit/test_recipe_*.py`, [Recipes](RECIPES.md); a template change produces new script hashes, so existing generated profiles keep their old pinned copies on the nodes |
 | system updates or the node helper | `updates/`, `webui/ui-updates.js`, `tests/unit/test_updates_*.py`, `tests/integration/test_cluster_update.py`, [Operations](OPERATIONS.md#update-the-cluster), [Security](SECURITY.md#system-updates); a helper change changes its SHA-256, so every node reports `outdated` until the helper is installed again from the Updates page |
+| watchdog | `watchdog.py`, `quality_watch.py`, `crash_report.py`, `tests/unit/test_watchdog.py`, [Operations](OPERATIONS.md#crash-detection-and-automatic-recovery), [state and error catalog](STATE_AND_ERROR_CATALOG.md#watchdog-codes) |
+| launcher | `launcher.py`, `launcher_service.py`, `launcher_window.py`, `tests/unit/test_launcher.py`, [Install](INSTALL.md#what-closing-the-app-does), [UI](UI.md#desktop-launcher) |
+| UI only | the page's module in `webui/`, its test in `tests/frontend/`, `tests/e2e_fake/ui_static_test.py`, [UI](UI.md); a new file also needs an entry in the static file list of `server.py` |

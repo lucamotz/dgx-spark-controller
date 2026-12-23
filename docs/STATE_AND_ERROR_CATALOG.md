@@ -97,6 +97,7 @@ carry `schedule`.
 | `config-missing-key` | required key absent | add the field |
 | `config-invalid-value` | wrong type, range, path or enum | correct the value |
 | `duplicate-id` | node or profile ID collision | assign a unique ID |
+| `config_invalid` | only in `setup.config_error`: each file is valid, but the controller cannot use them together, for example two `independent` endpoints for one node | correct the profile |
 
 ## Lifecycle engine codes
 
@@ -113,7 +114,13 @@ Operations and transport results use these snake_case codes:
 `cluster_stop_failed`, `cluster_launcher_failed` and
 `cluster_container_exited`. The last is reported only when the exact owned
 container exited after its launcher succeeded; the load then fails promptly
-and rolls back instead of waiting for the startup timeout.
+and rolls back instead of waiting for the startup timeout. The unit of an
+`independent` profile uses `unit_start_failed`, `unit_stop_failed`,
+`unit_stop_timeout` and `ssh_execution_failed`. A transport failure without a
+code is `transport_failed`. In fake mode, simulated failures use
+`start_failed`, `stop_failed`, `conflicting_deployment` and
+`insufficient_memory`. `unsupported_action`, `illegal_phase_transition` and
+`illegal_state_transition` mean a defect in the controller.
 
 `unmanaged_deployment` also covers an unload with no observed deployment ID
 but a remaining process, endpoint or alias. A missing ownership marker is not
@@ -202,7 +209,8 @@ report owns the deployment. `POST /api/v1/watchdog` answers
 `invalid_content_length`, `request_too_large`, `invalid_query`,
 `invalid_limit`, `invalid_idempotency_key`, `invalid_request`,
 `idempotency_conflict`, `route_not_found`, `method_not_allowed`,
-`setup_required`, `node_not_found`, `profile_not_found`,
+`setup_required`, `invalid_node_id`, `invalid_deployment_id`,
+`invalid_operation_id`, `node_not_found`, `profile_not_found`,
 `deployment_not_found`, `operation_not_found`, `node_not_in_operation`,
 `invalid_log_cursor`, `operation_not_cancellable`,
 `controller_shutting_down`, `invalid_host_header` (a non-loopback `Host`
@@ -210,6 +218,12 @@ header), `internal_error` and
 `static_asset_missing`. HTTP status mapping is in [API.md](API.md#errors).
 An operation created while the controller shuts down is cancelled with event
 `queued_operation_interrupted`.
+
+A load or recover whose nodes the profile does not admit is refused with
+`invalid_placement` (wrong number of nodes, or one twice), `node_not_allowed`
+(not in the profile's allowlist), `node_incompatible` (a required label or
+capability is missing) or `endpoint_not_allowed` (the profile's port is outside
+the node's range).
 
 ## Setup wizard codes
 
@@ -366,3 +380,11 @@ run could not start, or failed with the node's last log lines),
 `restore_cleanup_started` and `committing_update`. An up-to-date cluster
 finishes with `cluster_up_to_date`, an updated one with
 `operation_succeeded`.
+
+## Internal codes
+
+These codes guard calls inside the controller. No response or operation carries
+them: `invalid_host_key`, `invalid_scan_options`, `invalid_mdns_name`,
+`invalid_mdns_query`, `invalid_mdns_service`, `invalid_mdns_timeout`,
+`prepare_stop_failed`, `update_start_failed` and `update_status_failed`. The
+update helper refuses a wrong call with `usage`, `not-root` or `not-in-unit`.

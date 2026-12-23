@@ -25,12 +25,13 @@ Read, in order:
 1. `README.md`: product scope and safety model.
 2. `docs/ARCHITECTURE.md` and `docs/REPOSITORY_MAP.md`: module boundaries.
 3. `controller/domain.py` and `controller/config.py`: reviewed desired-state inputs.
-4. `controller/operations.py`, `persistence.py`, `leases.py`, `orchestrator.py`,
+4. `controller/server.py`, `app.py`: routes, requests, and the lifecycle worker.
+5. `controller/operations.py`, `persistence.py`, `leases.py`, `orchestrator.py`,
    `verification.py`: operation records, journal, locks, side-effect sequencing, proofs.
-5. `controller/transport/` and `controller/runners/`: remote boundaries.
-6. `controller/host.py`, `controller/discovery/`, `controller/catalog/`,
-   `controller/recipes/`: setup mode, onboarding, and the recipe builder.
-7. `docs/SECURITY.md` and `docs/STATE_AND_ERROR_CATALOG.md`.
+6. `controller/transport/` and `controller/runners/`: remote boundaries.
+7. `controller/host.py`, `watchdog.py`, `discovery/`, `catalog/`, `recipes/`,
+   `updates/`: setup mode, crash recovery, onboarding, recipe builder, system updates.
+8. `docs/SECURITY.md` and `docs/STATE_AND_ERROR_CATALOG.md`.
 
 ## Development workflow
 
@@ -79,7 +80,7 @@ synchronize with a fixed sleep; poll a condition with a timeout.
   per line, and the two SPDX lines at the top of every Python file.
 - Make the most surgical change. Do not touch unrelated code or formatting.
 - Name functions so that a call reads without its docstring: a verb plus the
-  object (`write_private_json`, `require_loopback_host`), no abbreviations.
+  object (`write_private_json`, `_require_loopback_host`), no abbreviations.
 - Split a function that does several things into named steps. Inline a trivial
   helper that has one caller.
 - Code that appears a third time becomes a helper in the module that owns the
@@ -95,7 +96,7 @@ synchronize with a fixed sleep; poll a condition with a timeout.
   | end a recipe operation with an error | `recipes.journaling` |
   | `KEY=VALUE` output of a remote script | `transport.script_output` |
   | text shown in the browser | `resources.safe_text` |
-  | a local command | `discovery.commands.run_captured` |
+  | a local command whose output you read | `discovery.commands.run_captured` |
   | a script on a node | `transport.ssh.SSHExecutor` |
   | a request, markup or click handler in the UI | `webui/ui-core.js` |
 
@@ -133,8 +134,8 @@ The pre-commit `commit-msg` hook adds `Signed-off-by` automatically.
 ## Frozen contracts
 
 - JSON `schema_version` is required and equals `1` for nodes and profiles.
-  Unknown JSON keys fail closed. Optional defaults live only in
-  `controller/config.py`.
+  Unknown JSON keys fail closed. `controller/config.py` and
+  `controller/domain.py` hold the same defaults; `test_config.py` compares them.
 - The browser never submits a shell command, arbitrary path, flag, environment
   variable, or SSH invocation. New request fields must be identifiers or
   bounded values validated server-side. The one path is the update source
@@ -152,8 +153,8 @@ The pre-commit `commit-msg` hook adds `Signed-off-by` automatically.
   `/v1/models` alias. A healthy port alone is insufficient.
 - A conflicting model is stopped and memory recovery is verified before a new
   model starts.
-- App exit never implies model unload. Only an explicit unload operation may
-  stop a model endpoint.
+- Closing the app or the service never stops a model. Only a journaled load,
+  unload, recover or update may.
 - Recipe preparation never starts, stops, or adopts a model process. Each
   successful prepare registers a new generated profile; a running deployment's
   contract is never mutated.
@@ -162,17 +163,18 @@ The pre-commit `commit-msg` hook adds `Signed-off-by` automatically.
   the fingerprint.
 - A cluster update downloads before it stops anything, reboots only nodes
   that installed updates, and restores the stopped deployments through the
-  normal readiness checks. Nodes download only through the controller's relay.
+  normal readiness checks. Nodes download updates only through the controller's
+  relay; a recipe prepare pulls its image and weights on the node itself.
 
 ## Files that change together
 
-- Domain field, operation state, or transition: `controller/domain.py` or
-  `operations.py`, `tests/unit/test_domain.py`, the JSON parser,
-  `docs/STATE_AND_ERROR_CATALOG.md`, and schema docs.
-- JSON key or default: `controller/config.py`, the examples in
-  `config/examples/`, `tests/unit/test_config.py`, `docs/CONFIGURATION.md`.
+- Node or profile field, or its default: `controller/domain.py`,
+  `controller/config.py`, the examples in `config/examples/`,
+  `tests/unit/test_config.py`, `docs/CONFIGURATION.md`.
+- Operation state, transition, or error code: the code, its test, and
+  `docs/STATE_AND_ERROR_CATALOG.md`.
 - API route: `controller/server.py`, `docs/API.md`, an HTTP test, and the UI
-  module that calls it.
+  module that calls it with `docs/UI.md`.
 - Recipe template: the script, `controller/recipes/render.py` (identity
   fragments must match the launched command), and
   `tests/unit/test_recipe_templates.py` (the contract tests run the real script).
