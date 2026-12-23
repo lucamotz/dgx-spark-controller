@@ -1,21 +1,19 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Validated recipe drafts for the generic vLLM release recipe.
+"""Validated recipe drafts.
 
-A recipe draft is the only way the browser influences what runs on a Spark, so
-it is deliberately narrow: a pinned Hugging Face revision, a digest-pinned vLLM
-release image or an operator-pinned local image named by id, a placement chosen
-from configured nodes, and a short list of bounded tunables. There is no
-free-form flag, path, environment variable, or command anywhere in it. Every
-string that later reaches a remote environment file is restricted to
-``[A-Za-z0-9._:/@+-]`` so the pinned scripts can parse it as data.
+A draft is the only way the browser influences what runs on a Spark, so it
+holds only pinned models and images, configured nodes and bounded settings:
+never a free-form flag, path, environment variable or command. Every string
+that reaches a remote environment file is limited to ``[A-Za-z0-9._:/@+-]``, so
+the pinned scripts can parse it as data.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
@@ -23,12 +21,12 @@ from controller.domain import (
     COMMIT_RE,
     DIGEST_RE,
     ENGRAM_DISK_OFFLOAD,
+    ID_RE,
     LOCAL_IMAGE_FEATURES,
     LOCAL_IMAGE_ID_RE,
     RELEASE_TAG_RE,
     SHA256_RE,
 )
-from controller.domain import ID_RE as NODE_ID_RE
 from controller.errors import ControllerError
 
 RECIPE_SCHEMA_VERSION = 1
@@ -58,7 +56,7 @@ DISPLAY_NAME_RE = re.compile(r"[^\x00-\x1f\x7f]{1,120}\Z")
 
 
 class RecipeError(ControllerError, ValueError):
-    """A safe, user-facing recipe validation error."""
+    """A recipe failure the operator sees."""
 
     def __init__(self, code: str, message: str, remediation: str = "") -> None:
         super().__init__(
@@ -122,9 +120,8 @@ class RecipeModel:
 class RecipeRuntime:
     """A released vLLM image pinned to its linux/arm64 manifest digest.
 
-    For an operator-pinned local image, ``reference`` is the release image it
-    builds on, ``build_sha256`` pins its build inputs and ``features`` lists
-    what the operator declared it supports. Prepare builds it on the nodes.
+    For a local image, ``reference`` is the release image it builds on and
+    ``build_sha256`` pins its build inputs.
     """
 
     release_tag: str
@@ -195,25 +192,33 @@ class RecipeSettings:
     startup_timeout_s: int = 2_400
 
     def __post_init__(self) -> None:
-        _bounded_int(self.max_model_len, 512, 4_194_304, "max_model_len")
-        _bounded_int(self.max_num_seqs, 1, 1_024, "max_num_seqs")
-        _bounded_int(
-            self.max_num_batched_tokens, 256, 1_048_576, "max_num_batched_tokens"
-        )
-        _bounded_int(self.port, 1_024, 65_535, "port")
-        _bounded_int(self.startup_timeout_s, 120, 14_400, "startup_timeout_s")
+        for name, minimum, maximum in (
+            ("max_model_len", 512, 4_194_304),
+            ("max_num_seqs", 1, 1_024),
+            ("max_num_batched_tokens", 256, 1_048_576),
+            ("port", 1_024, 65_535),
+            ("startup_timeout_s", 120, 14_400),
+        ):
+            value = getattr(self, name)
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, int)
+                or not minimum <= value <= maximum
+            ):
+                raise RecipeError(
+                    "invalid_setting",
+                    f"{name} must be an integer between {minimum} and {maximum}.",
+                )
         if (
             isinstance(self.gpu_memory_utilization, bool)
             or not isinstance(self.gpu_memory_utilization, (int, float))
-            or not 0.30 <= float(self.gpu_memory_utilization) <= 0.95
+            or not 0.30 <= self.gpu_memory_utilization <= 0.95
         ):
             raise RecipeError(
                 "invalid_setting",
                 "gpu_memory_utilization must be between 0.30 and 0.95.",
             )
-        if round(float(self.gpu_memory_utilization), 2) != float(
-            self.gpu_memory_utilization
-        ):
+        if round(self.gpu_memory_utilization, 2) != self.gpu_memory_utilization:
             raise RecipeError(
                 "invalid_setting", "gpu_memory_utilization supports two decimal places."
             )
@@ -261,7 +266,7 @@ class RecipePlacement:
             )
         if len(set(self.node_ids)) != len(self.node_ids):
             raise RecipeError("invalid_placement", "A node can be selected only once.")
-        if any(not NODE_ID_RE.fullmatch(node_id) for node_id in self.node_ids):
+        if any(not ID_RE.fullmatch(node_id) for node_id in self.node_ids):
             raise RecipeError("invalid_placement", "A selected node id is invalid.")
         if self.head_node_id not in self.node_ids:
             raise RecipeError(
@@ -316,6 +321,22 @@ class RecipeDraft:
             )
         if self.status not in DRAFT_STATES:
             raise RecipeError("invalid_recipe", "The recipe status is invalid.")
+        self._check_context_length()
+        if self.model.needs_remote_code and not self.settings.trust_remote_code:
+            raise RecipeError(
+                "remote_code_required",
+                "This model ships custom modelling code and needs trust_remote_code.",
+                "Review the repository's code, then enable trust_remote_code "
+                "explicitly.",
+            )
+        if self.settings.parallelism == "tensor":
+            self._check_tensor_parallel()
+        else:
+            self._check_expert_parallel()
+        if self.settings.engram_disk_offload:
+            self._check_engram_disk_offload()
+
+    def _check_context_length(self) -> None:
         model_max = self.model.max_position_embeddings
         if model_max and self.settings.max_model_len > model_max:
             raise RecipeError(
@@ -332,39 +353,36 @@ class RecipeDraft:
                 "max_num_batched_tokens must be at least 2048 or the context length, "
                 "whichever is smaller.",
             )
-        if self.model.needs_remote_code and not self.settings.trust_remote_code:
-            raise RecipeError(
-                "remote_code_required",
-                "This model ships custom modelling code and needs trust_remote_code.",
-                "Review the repository's code, then enable trust_remote_code "
-                "explicitly.",
-            )
+
+    def _check_tensor_parallel(self) -> None:
         nodes = self.node_count
         heads = self.model.attention_heads
+        kv_heads = self.model.kv_heads or heads
+        # vLLM refuses these head splits only at load, after the old model
+        # stopped; KV heads may also be replicated across ranks.
+        if (
+            heads
+            and kv_heads
+            and (heads % nodes or (kv_heads % nodes and nodes % kv_heads))
+        ):
+            raise RecipeError(
+                "invalid_placement",
+                f"The model's {heads} attention heads ({kv_heads} KV) do not "
+                f"split across {nodes} tensor-parallel nodes.",
+                "Choose a node count that divides the attention heads, or use "
+                "expert parallelism for a mixture-of-experts model.",
+            )
+
+    def _check_expert_parallel(self) -> None:
+        nodes = self.node_count
         experts = self.model.routed_experts
-        if self.settings.parallelism == "tensor":
-            kv_heads = self.model.kv_heads or heads
-            # vLLM refuses these head splits only at load, after the old model
-            # stopped; KV heads may also be replicated across ranks.
-            if (
-                heads
-                and kv_heads
-                and (heads % nodes or (kv_heads % nodes and nodes % kv_heads))
-            ):
-                raise RecipeError(
-                    "invalid_placement",
-                    f"The model's {heads} attention heads ({kv_heads} KV) do not "
-                    f"split across {nodes} tensor-parallel nodes.",
-                    "Choose a node count that divides the attention heads, or use "
-                    "expert parallelism for a mixture-of-experts model.",
-                )
-        elif nodes < 2:
+        if nodes < 2:
             raise RecipeError(
                 "invalid_placement",
                 "Expert parallelism needs at least two nodes.",
                 "Select more nodes, or use tensor parallelism on one node.",
             )
-        elif experts is None:
+        if experts is None:
             raise RecipeError(
                 "invalid_setting",
                 "Expert parallelism needs a mixture-of-experts model whose "
@@ -372,7 +390,7 @@ class RecipeDraft:
                 "Inspect the model link again (gated models need HF_TOKEN), or use "
                 "tensor parallelism.",
             )
-        elif experts % nodes:
+        if experts % nodes:
             # vLLM would run an uneven split, but every step then waits for the
             # rank that holds the most experts.
             raise RecipeError(
@@ -381,28 +399,29 @@ class RecipeDraft:
                 f"{nodes} expert-parallel nodes.",
                 "Choose a node count that divides the routed experts.",
             )
-        elif self.settings.moe_backend in EXPERT_PARALLEL_UNSUPPORTED_MOE_BACKENDS:
+        if self.settings.moe_backend in EXPERT_PARALLEL_UNSUPPORTED_MOE_BACKENDS:
             raise RecipeError(
                 "invalid_setting",
                 f"The {self.settings.moe_backend} MoE backend does not support "
                 "expert parallelism.",
                 "Choose another moe_backend, such as marlin, or tensor parallelism.",
             )
-        if self.settings.engram_disk_offload:
-            if not self.model.engram_layers:
-                raise RecipeError(
-                    "invalid_setting",
-                    "Engram disk offload needs a model whose config.json lists "
-                    "engram_layer_ids.",
-                    "Turn Engram disk offload off for this model.",
-                )
-            if ENGRAM_DISK_OFFLOAD not in self.runtime.features:
-                raise RecipeError(
-                    "runtime_feature_missing",
-                    "The selected runtime does not support Engram disk offload.",
-                    "Choose a local image that declares engram-disk-offload, or "
-                    "turn Engram disk offload off.",
-                )
+
+    def _check_engram_disk_offload(self) -> None:
+        if not self.model.engram_layers:
+            raise RecipeError(
+                "invalid_setting",
+                "Engram disk offload needs a model whose config.json lists "
+                "engram_layer_ids.",
+                "Turn Engram disk offload off for this model.",
+            )
+        if ENGRAM_DISK_OFFLOAD not in self.runtime.features:
+            raise RecipeError(
+                "runtime_feature_missing",
+                "The selected runtime does not support Engram disk offload.",
+                "Choose a local image that declares engram-disk-offload, or "
+                "turn Engram disk offload off.",
+            )
 
     @property
     def node_count(self) -> int:
@@ -414,14 +433,7 @@ class RecipeDraft:
         return replace(self, status=status, message=message, **changes)
 
     def to_dict(self) -> dict[str, Any]:
-        value = asdict(self)
-        value["model"]["weight_files"] = [
-            [name, size] for name, size in self.model.weight_files
-        ]
-        value["model"]["architectures"] = list(self.model.architectures)
-        value["runtime"]["features"] = list(self.runtime.features)
-        value["placement"]["node_ids"] = list(self.placement.node_ids)
-        return value
+        return asdict(self)
 
     @classmethod
     def from_dict(cls, value: Mapping[str, Any]) -> RecipeDraft:
@@ -455,7 +467,7 @@ class RecipeDraft:
                 created_at=str(value.get("created_at", "")),
                 updated_at=str(value.get("updated_at", "")),
             )
-        except RecipeError:
+        except RecipeError:  # a ValueError too, but one with its own message
             raise
         except (KeyError, TypeError, ValueError) as error:
             raise RecipeError(
@@ -493,25 +505,3 @@ def settings_from_mapping(
         raise RecipeError(
             "invalid_setting", "A recipe setting has the wrong type."
         ) from error
-
-
-def _bounded_int(value: Any, minimum: int, maximum: int, name: str) -> None:
-    if (
-        isinstance(value, bool)
-        or not isinstance(value, int)
-        or not minimum <= value <= maximum
-    ):
-        raise RecipeError(
-            "invalid_setting",
-            f"{name} must be an integer between {minimum} and {maximum}.",
-        )
-
-
-def validate_node_selection(node_ids: Sequence[str], configured: Sequence[str]) -> None:
-    missing = [node_id for node_id in node_ids if node_id not in configured]
-    if missing:
-        raise RecipeError(
-            "node_not_configured",
-            f"Node {missing[0]!r} is not configured.",
-            "Choose nodes from the configured cluster or finish setup first.",
-        )

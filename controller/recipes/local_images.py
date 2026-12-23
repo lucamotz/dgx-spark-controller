@@ -4,12 +4,10 @@
 """Operator-pinned local vLLM images for the recipe builder.
 
 The operator lists them in ``<config>/local-images.json``; the browser only
-names one by id. Each entry builds on a digest-pinned release image from a
-context directory below the controller home whose every file is pinned by
-SHA-256. Whenever the builder pins a runtime or prepares a recipe it reads
-the files again, refuses any file outside the context or with another hash,
-and requires the Dockerfile to build on exactly the pinned base image. Only
-the pinned files reach a node, packed into a deterministic archive.
+names one by id. An entry pins its base image by digest and every build file by
+SHA-256. Each use reads the files again, refuses one outside the build context
+or with another hash, and requires the Dockerfile to build on exactly the
+pinned base image. Only the pinned files reach a node.
 """
 
 from __future__ import annotations
@@ -25,12 +23,8 @@ from pathlib import Path
 from typing import Any
 
 from controller.config import ConfigError, load_local_images
-from controller.domain import LocalImage
-from controller.recipes.spec import (
-    LOCAL_IMAGE_ID_RE,
-    RecipeError,
-    RecipeRuntime,
-)
+from controller.domain import LOCAL_IMAGE_ID_RE, LocalImage
+from controller.recipes.spec import RecipeError, RecipeRuntime
 
 MAX_FILE_BYTES = 1024 * 1024
 # Parser directives other than syntax= change how Docker reads the lines below.
@@ -49,7 +43,7 @@ class LocalBuild:
 
 
 class LocalImageCatalog:
-    """Reads ``local-images.json`` afresh on every use; nothing is cached."""
+    """The configured local images; every use reads their files afresh."""
 
     def __init__(self, path: Path, root: Path) -> None:
         self.path = path
@@ -65,44 +59,31 @@ class LocalImageCatalog:
                 "base_image": image.base_image,
                 "features": sorted(image.features),
             }
-            for image in self._images().values()
+            for image in self._load_images().values()
         ]
 
     def runtime(self, image_id: Any) -> RecipeRuntime:
-        """Pin a draft runtime to a local image after verifying its files.
-
-        Raises:
-            RecipeError: The id is unknown, the entry is invalid, or a file
-                is missing, outside the context or no longer matches its hash.
-
-        """
-        image = self._image(image_id)
-        self._contents(image)
-        return _runtime(image)
+        """Pin a draft runtime to a local image after verifying its files."""
+        image = self._find_image(image_id)
+        self._read_pinned_files(image)
+        return _pinned_runtime(image)
 
     def build(self, runtime: RecipeRuntime) -> LocalBuild:
-        """Verify a draft's local image again and pack its build context.
-
-        Raises:
-            RecipeError: ``local_image_changed`` when the configured entry no
-                longer matches what the draft pinned, or any error of
-                :meth:`runtime`.
-
-        """
-        image = self._image(runtime.local_image)
-        if _runtime(image) != runtime:
+        """Verify the image a draft pinned again and pack its build context."""
+        image = self._find_image(runtime.local_image)
+        if _pinned_runtime(image) != runtime:
             raise RecipeError(
                 "local_image_changed",
                 f"Local image {image.image_id!r} changed since the recipe was saved.",
                 "Choose the local image again and save the recipe.",
             )
-        archive = _archive(self._contents(image))
+        archive = _pack_archive(self._read_pinned_files(image))
         return LocalBuild(archive=archive, dockerfile=image.dockerfile)
 
-    def _image(self, image_id: Any) -> LocalImage:
+    def _find_image(self, image_id: Any) -> LocalImage:
         if not isinstance(image_id, str) or not LOCAL_IMAGE_ID_RE.fullmatch(image_id):
             raise RecipeError("local_image_unknown", "Choose a local image by its id.")
-        image = self._images().get(image_id)
+        image = self._load_images().get(image_id)
         if image is None:
             raise RecipeError(
                 "local_image_unknown",
@@ -111,7 +92,7 @@ class LocalImageCatalog:
             )
         return image
 
-    def _images(self) -> dict[str, LocalImage]:
+    def _load_images(self) -> dict[str, LocalImage]:
         try:
             images = load_local_images(self.path)
         except ConfigError as error:
@@ -122,12 +103,12 @@ class LocalImageCatalog:
             ) from error
         return {image.image_id: image for image in images}
 
-    def _contents(self, image: LocalImage) -> dict[str, bytes]:
+    def _read_pinned_files(self, image: LocalImage) -> dict[str, bytes]:
         """Read every pinned file, refusing any that left the context."""
         root = self.root.resolve()
         context = (root / image.context).resolve()
         if not context.is_relative_to(root) or not context.is_dir():
-            raise _invalid(
+            raise _invalid_image(
                 image, f"its context {image.context!r} is no directory in the home"
             )
         contents: dict[str, bytes] = {}
@@ -138,7 +119,9 @@ class LocalImageCatalog:
                 or not path.is_file()
                 or path.stat().st_size > MAX_FILE_BYTES
             ):
-                raise _invalid(image, f"{name} is not a regular file in its context")
+                raise _invalid_image(
+                    image, f"{name} is not a regular file in its context"
+                )
             data = path.read_bytes()
             if hashlib.sha256(data).hexdigest() != digest:
                 raise RecipeError(
@@ -153,7 +136,7 @@ class LocalImageCatalog:
         return contents
 
 
-def _runtime(image: LocalImage) -> RecipeRuntime:
+def _pinned_runtime(image: LocalImage) -> RecipeRuntime:
     pinned = {
         "base_image": image.base_image,
         "dockerfile": image.dockerfile,
@@ -171,24 +154,20 @@ def _runtime(image: LocalImage) -> RecipeRuntime:
     )
 
 
-def _require_base(image: LocalImage, dockerfile: bytes) -> None:
-    """Require every ``FROM`` to name the pinned base or an earlier stage.
+def _logical_lines(image: LocalImage, dockerfile: bytes) -> list[str]:
+    """Split a Dockerfile as Docker does, without comments and continuations.
 
-    Lines are joined as Docker joins them: comments dropped, ``\\`` at a line
-    end continuing it. A ``FROM`` may name the base through an ``ARG`` default
-    declared before the first ``FROM``; prepare never passes build arguments.
-    A Dockerfile with characters other than printable ASCII, tabs and line
-    feeds, that changes the escape character, or that has no ``FROM`` is
-    refused, so that Docker cannot split its lines differently.
+    Anything that could make Docker split it differently is refused: characters
+    other than printable ASCII, tabs and line feeds, or another escape character.
     """
     if not _PLAIN_TEXT_RE.fullmatch(dockerfile):
-        raise _invalid(image, f"{image.dockerfile} is not plain ASCII text")
+        raise _invalid_image(image, f"{image.dockerfile} is not plain ASCII text")
     lines: list[str] = []
     pending = ""
     for line in dockerfile.decode("ascii").split("\n"):
         if line.lstrip(" \t").startswith("#"):
             if _ESCAPE_DIRECTIVE_RE.match(line.strip()):
-                raise _invalid(
+                raise _invalid_image(
                     image, f"{image.dockerfile} changes the escape character"
                 )
             continue
@@ -198,10 +177,19 @@ def _require_base(image: LocalImage, dockerfile: bytes) -> None:
         lines.append(pending + line)
         pending = ""
     lines.append(pending)
+    return lines
+
+
+def _require_base(image: LocalImage, dockerfile: bytes) -> None:
+    """Require every ``FROM`` to name the pinned base or an earlier stage.
+
+    A ``FROM`` may name the base through an ``ARG`` default declared before the
+    first ``FROM``; prepare never passes build arguments.
+    """
     global_args: dict[str, str] = {}
     stages: set[str] = set()
     found = False
-    for line in lines:
+    for line in _logical_lines(image, dockerfile):
         words = line.split()
         if not found and words and words[0].upper() == "ARG":
             global_args |= dict(word.partition("=")[::2] for word in words[1:])
@@ -213,15 +201,19 @@ def _require_base(image: LocalImage, dockerfile: bytes) -> None:
         if (len(words) != 2 and not named) or (
             reference != image.base_image and reference.lower() not in stages
         ):
-            raise _invalid(image, f"{image.dockerfile} must build FROM its base image")
+            raise _invalid_image(
+                image, f"{image.dockerfile} must build FROM its base image"
+            )
         found = True
         if named:
             stages.add(words[3].lower())
     if not found:
-        raise _invalid(image, f"{image.dockerfile} must build FROM its base image")
+        raise _invalid_image(
+            image, f"{image.dockerfile} must build FROM its base image"
+        )
 
 
-def _archive(contents: dict[str, bytes]) -> bytes:
+def _pack_archive(contents: dict[str, bytes]) -> bytes:
     """A gzip tar of ``contents`` whose bytes depend on the contents only."""
     buffer = io.BytesIO()
     with (
@@ -236,7 +228,7 @@ def _archive(contents: dict[str, bytes]) -> bytes:
     return buffer.getvalue()
 
 
-def _invalid(image: LocalImage, detail: str) -> RecipeError:
+def _invalid_image(image: LocalImage, detail: str) -> RecipeError:
     return RecipeError(
         "local_image_invalid",
         f"Local image {image.image_id!r} cannot be built: {detail}.",
