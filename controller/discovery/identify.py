@@ -497,16 +497,15 @@ def check_cluster_links(
             "Correct the network settings of the node that reports too many, then "
             "identify it again.",
         )
-    addresses = [str(ipaddress.IPv4Address(peer)) for peer in peers]
-    if not addresses:
+    results = {str(ipaddress.IPv4Address(peer)): False for peer in peers}
+    if not results:
         return {}
-    results = dict.fromkeys(addresses, False)
     try:
         completed = run_captured(
             runner,
             ssh_argv(target, known_hosts_options),
             timeout=LINK_CHECK_TIMEOUT_SECONDS,
-            input=LINK_SCRIPT_TEMPLATE.format(peers=" ".join(addresses)),
+            input=LINK_SCRIPT_TEMPLATE.format(peers=" ".join(results)),
         )
     except (FileNotFoundError, subprocess.TimeoutExpired):
         return results

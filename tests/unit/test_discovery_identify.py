@@ -176,16 +176,19 @@ class LinkScriptTests(unittest.TestCase):
 
     def test_one_session_checks_every_peer(self) -> None:
         peers = [f"10.0.0.{i}" for i in range(1, 41)]
-        sessions = []
+        scripts = []
 
         def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
-            sessions.append(argv)
+            scripts.append(kwargs["input"])
             return subprocess.run(["bash", "-s"], env=self.env, **kwargs)
 
-        links = check_cluster_links(TARGET, peers, known_hosts_options=(), runner=run)
+        links = check_cluster_links(
+            TARGET, [peers[0], *peers], known_hosts_options=(), runner=run
+        )
         dead = {"10.0.0.3", "10.0.0.40"}
         self.assertEqual({peer: peer not in dead for peer in peers}, links)
-        self.assertEqual(1, len(sessions))
+        self.assertEqual(1, len(scripts))
+        self.assertEqual(1, scripts[0].split().count(peers[0]), "pinged once")
 
     def test_too_many_peers_are_refused_before_ssh(self) -> None:
         """A faulty node must not make another one start thousands of pings."""
