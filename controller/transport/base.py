@@ -1,11 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Transport boundary for all remote node observations and lifecycle commands.
+"""The protocol for every remote observation and lifecycle command, and its records.
 
-The orchestrator only calls this protocol.  The SSH transport and the
-deterministic fake transport therefore share one safety contract: observations
-must identify ownership and readiness must include the expected model alias.
+The SSH transport and the fake transport share one safety contract: an
+observation proves ownership, and readiness includes the exact model alias.
 """
 
 from __future__ import annotations
@@ -13,21 +12,20 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from enum import Enum
-from typing import Any, Protocol
+from typing import Any, NamedTuple, Protocol
 
 from controller.operations import DeploymentSpec, NodeAssignment
 from controller.telemetry import NodeTelemetry
 
 CANARY_FINISH_REASONS = frozenset({"stop", "length"})
+MAX_LOG_LINES = 500
 _COMPLETION_PATH_RE = re.compile(r"/[A-Za-z0-9/._~-]{0,255}\Z")
 _FINISH_REASON_RE = re.compile(r"[a-z_]{1,32}\Z")
 
 
 class UnitState(str, Enum):
-    """Portable unit/process state reported by a node runner."""
-
     UNKNOWN = "unknown"
     STARTING = "starting"
     RUNNING = "running"
@@ -37,13 +35,12 @@ class UnitState(str, Enum):
 
 @dataclass(frozen=True)
 class NodeObservation:
-    """Fresh facts used to make a lifecycle decision for one node.
+    """Fresh facts that lifecycle decisions about one node rest on.
 
-    ``deployment_id`` must be supplied only when the transport can prove the
-    running unit belongs to a known controller deployment.  A process with
-    ``managed=False`` is intentionally never stopped by the generic engine.
-    ``served_aliases`` comes from the endpoint's model-list response, not merely
-    a configured port, so a healthy wrong model is never accepted as ready.
+    ``deployment_id`` is set only when the transport can prove that the running
+    unit belongs to that deployment. A process with ``managed=False`` is never
+    stopped by the orchestrator. ``served_aliases`` comes from the endpoint's
+    model list, so a healthy wrong model is never accepted as ready.
     """
 
     node_id: str
@@ -74,7 +71,6 @@ class NodeObservation:
         )
 
     def ready_for(self, deployment_id: str, expected_alias: str) -> bool:
-        """Require identity, process state, health, and exact expected alias."""
         return (
             self.reachable
             and self.managed
@@ -87,7 +83,7 @@ class NodeObservation:
     def ready_for_assignment(
         self, assignment: NodeAssignment, spec: DeploymentSpec
     ) -> bool:
-        """Readiness of one rank; a worker needs only its running owned unit."""
+        """Whether one rank is ready; a worker serves no endpoint to check."""
         if assignment.is_worker:
             return (
                 self.reachable
@@ -98,10 +94,7 @@ class NodeObservation:
         return self.ready_for(spec.deployment_id, spec.expected_alias)
 
     def stopped_for(self, deployment_id: str, minimum_free_memory_bytes: int) -> bool:
-        """Require unit/endpoint/alias absence.
-
-        Post-stop memory recovery must also be verified.
-        """
+        """Whether every trace of the deployment is gone and its memory is back."""
         owns_target = self.deployment_id == deployment_id
         return (
             self.reachable
@@ -116,7 +109,7 @@ class NodeObservation:
 
 @dataclass(frozen=True)
 class PreflightCheck:
-    """One named non-destructive launch gate for a node."""
+    """The outcome of one read-only launch gate on a node."""
 
     name: str
     passed: bool
@@ -126,8 +119,6 @@ class PreflightCheck:
 
 @dataclass(frozen=True)
 class CommandResult:
-    """Redacted result of a narrow transport command or runner action."""
-
     ok: bool
     message: str = ""
     code: str = "ok"
@@ -135,15 +126,18 @@ class CommandResult:
 
 @dataclass(frozen=True)
 class LogChunk:
-    """Bounded, cursor-addressed node log data suitable for operation events."""
-
     lines: tuple[str, ...]
     next_cursor: str | None
 
 
+def clamp_log_lines(requested: int) -> int:
+    """Bound the number of log lines that one remote call returns."""
+    return max(1, min(int(requested), MAX_LOG_LINES))
+
+
 @dataclass(frozen=True)
 class CanaryRequest:
-    """The reviewed, bounded completion canary projected into a deployment spec."""
+    """One bounded chat completion; its values come from a reviewed spec."""
 
     timeout_seconds: int
     max_tokens: int
@@ -159,7 +153,6 @@ class CanaryRequest:
             raise ValueError("completion canary path must be a plain absolute URL path")
 
     def payload(self, alias: str) -> dict[str, Any]:
-        """Return the fixed OpenAI-compatible request body for one exact alias."""
         return {
             "model": alias,
             "messages": [{"role": "user", "content": self.prompt}],
@@ -171,12 +164,8 @@ class CanaryRequest:
 def canary_request_for(spec: DeploymentSpec) -> CanaryRequest | None:
     """Return the enabled completion canary of a spec, or ``None``.
 
-    Specs persisted before the canary was projected carry no settings and are
-    treated as disabled, so an older deployment's behaviour never changes.
-
-    Raises:
-        ValueError: The projected settings are malformed.
-
+    A spec persisted before the canary existed has no settings and stays
+    without one. Malformed settings raise ``ValueError``.
     """
     settings = spec.profile.get("completion_canary")
     if not isinstance(settings, Mapping) or settings.get("enabled") is not True:
@@ -199,11 +188,7 @@ def canary_request_for(spec: DeploymentSpec) -> CanaryRequest | None:
 
 @dataclass(frozen=True)
 class CanaryResult:
-    """Bounded evidence from one completion canary.
-
-    It never holds the prompt or any generated text: only the HTTP status, the
-    latency, the completion token count, and an allowlisted finish reason.
-    """
+    """Evidence from one completion canary, never the prompt or generated text."""
 
     passed: bool
     code: str = "ok"
@@ -214,7 +199,7 @@ class CanaryResult:
     finish_reason: str | None = None
 
     def evidence(self) -> dict[str, Any]:
-        """Return the journal-safe facts of this canary."""
+        """Return the facts that may enter the journal."""
         return {
             "passed": self.passed,
             "http_status": self.http_status,
@@ -224,70 +209,73 @@ class CanaryResult:
         }
 
 
+class _Completion(NamedTuple):
+    """What a chat completion body reports; a missing or malformed fact is None."""
+
+    content: str | None = None
+    finish_reason: str | None = None
+    tokens: int | None = None
+
+
+def _parse_completion(body: str) -> _Completion:
+    try:
+        document = _mapping_or_empty(json.loads(body))
+    except (ValueError, RecursionError):
+        return _Completion()
+    choices = document.get("choices")
+    choice = (
+        _mapping_or_empty(choices[0]) if isinstance(choices, list) and choices else {}
+    )
+    content = _mapping_or_empty(choice.get("message")).get("content")
+    if not isinstance(content, str):
+        content = None
+    finish_reason = choice.get("finish_reason")
+    if not isinstance(finish_reason, str):
+        finish_reason = None
+    elif not _FINISH_REASON_RE.fullmatch(finish_reason):
+        # The reason reaches the journal, which holds no model text.
+        finish_reason = "other"
+    tokens = _mapping_or_empty(document.get("usage")).get("completion_tokens")
+    if not isinstance(tokens, int) or isinstance(tokens, bool):
+        tokens = None
+    return _Completion(content, finish_reason, tokens)
+
+
+def _mapping_or_empty(value: object) -> Mapping[str, Any]:
+    return value if isinstance(value, Mapping) else {}
+
+
 def evaluate_canary_response(
     http_status: int | None, body: str, latency_ms: int | None
 ) -> CanaryResult:
     """Decide whether one chat completion proves the endpoint can generate.
 
-    A pass needs HTTP 200, a first choice whose ``finish_reason`` is ``stop`` or
-    ``length``, and ``usage.completion_tokens > 0``. A reasoning model may spend
-    every token on reasoning and return empty ``content``; that still passes.
-
-    Args:
-        http_status: Status reported by the HTTP client, if any.
-        body: Response body; it is parsed and then discarded.
-        latency_ms: Total request time in milliseconds, if measured.
-
-    Returns:
-        A result holding only bounded, text-free evidence.
-
+    Empty ``content`` still passes: a reasoning model may spend every token on
+    reasoning.
     """
-    finish_reason: str | None = None
-    completion_tokens: int | None = None
-    try:
-        document = json.loads(body) if body else None
-    except (ValueError, RecursionError):
-        document = None
-    if isinstance(document, Mapping):
-        choices = document.get("choices")
-        first = choices[0] if isinstance(choices, list) and choices else None
-        if isinstance(first, Mapping):
-            reason = first.get("finish_reason")
-            if isinstance(reason, str):
-                finish_reason = (
-                    reason if _FINISH_REASON_RE.fullmatch(reason) else "other"
-                )
-        usage = document.get("usage")
-        tokens = usage.get("completion_tokens") if isinstance(usage, Mapping) else None
-        if isinstance(tokens, int) and not isinstance(tokens, bool):
-            completion_tokens = tokens
-    passed = (
-        http_status == 200
-        and finish_reason in CANARY_FINISH_REASONS
-        and completion_tokens is not None
-        and completion_tokens > 0
-    )
-    if passed:
-        message = "completion canary passed"
-    elif http_status != 200:
-        message = f"completion canary returned HTTP {http_status or 'no response'}"
+    completion = _parse_completion(body)
+    finish_reason = completion.finish_reason
+    if http_status != 200:
+        failure = f"completion canary returned HTTP {http_status or 'no response'}"
     elif finish_reason not in CANARY_FINISH_REASONS:
-        message = f"completion canary finished with {finish_reason or 'no choice'}"
+        failure = f"completion canary finished with {finish_reason or 'no choice'}"
+    elif completion.tokens is None or completion.tokens <= 0:
+        failure = "completion canary generated no completion tokens"
     else:
-        message = "completion canary generated no completion tokens"
+        failure = ""
     return CanaryResult(
-        passed=passed,
-        code="ok" if passed else "completion_canary_failed",
-        message=message,
+        passed=not failure,
+        code="completion_canary_failed" if failure else "ok",
+        message=failure or "completion canary passed",
         http_status=http_status,
         latency_ms=latency_ms,
-        completion_tokens=completion_tokens,
+        completion_tokens=completion.tokens,
         finish_reason=finish_reason,
     )
 
 
 def copy_prompt(lines: Sequence[str]) -> str:
-    """The fixed instruction of a copy probe, followed by the lines to copy."""
+    """Return the prompt that asks a model to repeat ``lines``."""
     return (
         "Copy the following lines exactly, character for character, and output "
         "nothing else (no code fence):\n" + "\n".join(lines)
@@ -298,11 +286,10 @@ def copy_prompt(lines: Sequence[str]) -> str:
 class CopyResult:
     """Text-free outcome of one copy probe.
 
-    ``verdict`` is ``pass`` when every line came back as a whole line of the
-    reply, ``fail`` when a reply with content missed one, and
-    ``inconclusive`` without a reply or content, such as a request that timed
-    out behind others or spent its tokens on reasoning, or when the token
-    limit cut the copy short.
+    ``verdict`` is ``pass`` when every line came back as a whole line, ``fail``
+    when a reply with content missed one, and ``inconclusive`` when there was
+    no content (a timeout, or all tokens spent on reasoning) or the token limit
+    cut the copy short.
     """
 
     verdict: str
@@ -314,50 +301,22 @@ class CopyResult:
     finish_reason: str | None = None
 
     def evidence(self) -> dict[str, Any]:
-        """Return the journal-safe facts of this probe."""
-        return {
-            "verdict": self.verdict,
-            "matched_lines": self.matched_lines,
-            "lines": self.lines,
-            "http_status": self.http_status,
-            "latency_ms": self.latency_ms,
-            "completion_tokens": self.completion_tokens,
-            "finish_reason": self.finish_reason,
-        }
+        """Return the facts that may enter the journal, which is every field."""
+        return asdict(self)
 
 
 def evaluate_copy_response(
     http_status: int | None, body: str, latency_ms: int | None, lines: Sequence[str]
 ) -> CopyResult:
-    """Judge one copy probe's reply; the reply text is discarded.
-
-    Args:
-        http_status: Status reported by the HTTP client, if any.
-        body: Response body; it is parsed and then discarded.
-        latency_ms: Total request time in milliseconds, if measured.
-        lines: The lines the probe asked the model to copy.
-
-    Returns:
-        A result holding only counts and bounded facts.
-
-    """
-    canary = evaluate_canary_response(http_status, body, latency_ms)
-    try:
-        document = json.loads(body) if body else None
-    except (ValueError, RecursionError):
-        document = None
-    choices = document.get("choices") if isinstance(document, Mapping) else None
-    first = choices[0] if isinstance(choices, list) and choices else None
-    message = first.get("message") if isinstance(first, Mapping) else None
-    content = message.get("content") if isinstance(message, Mapping) else None
-    if (
-        http_status != 200
-        or not isinstance(content, str)
-        or not content.strip()
-        # A reasoning model may reach the limit mid-copy; a runaway reply is
-        # longer than the copy and still fails.
-        or (canary.finish_reason == "length" and len(content) < len("\n".join(lines)))
-    ):
+    """Judge how many of ``lines`` one copy probe's reply repeats."""
+    completion = _parse_completion(body)
+    content = completion.content or ""
+    # A reasoning model may reach the limit mid-copy; a runaway reply is
+    # longer than the copy and still fails.
+    cut_short = completion.finish_reason == "length" and len(content) < len(
+        "\n".join(lines)
+    )
+    if http_status != 200 or not content.strip() or cut_short:
         verdict, matched = "inconclusive", 0
     else:
         reply = set(content.splitlines())
@@ -367,31 +326,30 @@ def evaluate_copy_response(
         verdict,
         matched,
         len(lines),
-        canary.http_status,
-        canary.latency_ms,
-        canary.completion_tokens,
-        canary.finish_reason,
+        http_status,
+        latency_ms,
+        completion.tokens,
+        completion.finish_reason,
     )
 
 
 class NodeTransport(Protocol):
-    """Synchronous remote-node contract consumed by :class:`OperationOrchestrator`.
+    """Synchronous access to the nodes.
 
-    Implementations must not accept arbitrary commands from callers.  ``spec``
-    contains an allowlisted, serialisable profile projection and ``assignment``
-    identifies the role on one node.
+    Implementations accept no arbitrary commands: ``spec`` is an allowlisted
+    profile projection and ``assignment`` the role of one node.
     """
 
     def sample_telemetry(self, node_id: str) -> NodeTelemetry:
-        """Read resource counters without observing or changing model lifecycle."""
+        """Read resource counters without observing or changing the lifecycle."""
 
     def observe(self, node_id: str) -> NodeObservation:
-        """Return a current observation; unreachable nodes use ``reachable=False``."""
+        """Return fresh facts; an unreachable node has ``reachable=False``."""
 
     def preflight(
         self, node_id: str, spec: DeploymentSpec, assignment: NodeAssignment
     ) -> Sequence[PreflightCheck]:
-        """Perform read-only profile/node checks before any deployment is stopped."""
+        """Run the read-only launch gates, before any deployment is stopped."""
 
     def drain(self, node_id: str, deployment_id: str) -> CommandResult:
         """Optionally reject new traffic before the deployment is stopped."""
@@ -409,23 +367,21 @@ class NodeTransport(Protocol):
         timeout_seconds: float,
         force: bool = False,
     ) -> CommandResult:
-        """Stop exactly one managed deployment role; force is targeted escalation."""
+        """Stop exactly one managed role; ``force`` escalates for that role only."""
 
     def recover(self, spec: DeploymentSpec) -> CommandResult:
-        """Reset a reviewed placement after exact runtime identity has been proven.
+        """Run the profile's reviewed stop path once runtime identity is proven.
 
-        Recovery is intentionally profile-scoped. Implementations must reject
-        unknown processes and may only invoke the profile's reviewed stop path.
+        Implementations must reject unknown processes.
         """
 
     def completion_canary(
         self, node_id: str, spec: DeploymentSpec, request: CanaryRequest
     ) -> CanaryResult:
-        """Send one bounded chat completion to the serving endpoint on a node.
+        """Send one chat completion to the endpoint that readiness observes.
 
-        The request reaches the endpoint the same way readiness observation does
-        and carries only reviewed spec values. Implementations judge the
-        response with :func:`evaluate_canary_response` and return no text.
+        Implementations judge it with :func:`evaluate_canary_response` and
+        return no text.
         """
 
     def copy_probe(
@@ -435,11 +391,10 @@ class NodeTransport(Protocol):
         request: CanaryRequest,
         lines: Sequence[str],
     ) -> CopyResult:
-        """Send one copy probe the way :meth:`completion_canary` sends a canary.
+        """Send ``request``, whose prompt asks for ``lines``, like a canary.
 
-        ``request.prompt`` asks for ``lines``. Implementations judge the reply
-        with :func:`evaluate_copy_response` and return no text; a failed
-        request is inconclusive.
+        Implementations judge the reply with :func:`evaluate_copy_response` and
+        return no text; a failed request is inconclusive.
         """
 
     def logs(
@@ -449,26 +404,23 @@ class NodeTransport(Protocol):
         cursor: str | None = None,
         limit: int = 100,
     ) -> LogChunk:
-        """Return a bounded redacted log tail for one named deployment."""
+        """Return a bounded log tail of one named deployment."""
 
     def metrics(self, node_id: str, spec: DeploymentSpec) -> tuple[str, ...] | None:
-        """Read the serving endpoint's Prometheus metrics on a node.
+        """Read the Prometheus samples of the endpoint that readiness observes.
 
-        The endpoint is reached the same way readiness observation reaches it.
-        Returns a bounded number of bounded sample lines of the ``vllm:``
-        families and ``process_start_time_seconds``, without comments,
-        histogram buckets or ``_created`` series; ``None`` when the endpoint
-        returned no metrics.
+        Returns a bounded number of bounded lines of the ``vllm:`` families and
+        ``process_start_time_seconds``, without comments, histogram buckets or
+        ``_created`` series; ``None`` when the endpoint returned no metrics.
         """
 
     def kernel_faults(
         self, node_id: str, limit: int, since: int | None = None
     ) -> LogChunk:
-        """Return the last GPU fault lines (Xid, GPU lost) of a node's kernel log.
+        """Return the last GPU fault lines (Xid, GPU lost) of this boot's kernel log.
 
-        Only the current boot is read, through the journal, which members of
-        ``adm`` or ``systemd-journal`` can read without root, and with
-        ``since`` (seconds since the epoch) only lines logged from then on.
-        Of repeated bad register reads only the first is returned. An
-        unreadable journal yields one line that says so.
+        The journal is read, because members of ``adm`` or ``systemd-journal``
+        can read it without root. ``since`` (seconds since the epoch) skips
+        older lines. Of repeated bad register reads only the first is returned.
+        An unreadable journal yields one line that says so.
         """
