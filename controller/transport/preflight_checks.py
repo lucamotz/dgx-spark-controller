@@ -3,17 +3,17 @@
 
 """Read-only launch gates for single-unit and cluster-recipe profiles.
 
-Each gate is one fixed shell test whose result the remote script prints as
-``CHECK_<name>=ok|failed``. Every path, hash and pin comes from the reviewed
-profile or cluster recipe. The memory gate is deferred while a resident
-deployment still occupies the node; the orchestrator proves memory release
-after its targeted stop instead.
+Each gate is one shell test whose result the remote script prints as
+``CHECK_<name>=ok|failed``. The memory gate is deferred while a resident
+deployment occupies the node: the orchestrator proves the memory release after
+its targeted stop instead.
 """
 
 from __future__ import annotations
 
 import shlex
 from collections.abc import Callable, Mapping, Sequence
+from typing import Any
 
 from controller.operations import DeploymentSpec, NodeAssignment
 from controller.transport.base import NodeObservation, PreflightCheck
@@ -25,11 +25,11 @@ from controller.transport.managed_config import (
 from controller.transport.script_output import decode_b64, parse_fields, parse_int
 from controller.transport.ssh import SSHExecutionError, SSHExecutor
 
-# Written by the recipe renderer; read when the working tree is not a git checkout.
+# Written by the recipe renderer for a working directory that is no git checkout.
 RECIPE_COMMIT_FILE = ".dgx-controller-recipe-commit"
 
-# "degraded" only means some unrelated user unit failed (for example a desktop
-# snap notifier); the manager can still start and track transient units.
+# "degraded" only means that some unrelated user unit failed; the manager can
+# still start and track transient units.
 USER_MANAGER_CHECK = (
     'case "$(systemctl --user is-system-running 2>/dev/null)" in '
     "running|degraded) true ;; *) false ;; esac"
@@ -47,57 +47,22 @@ def unit_preflight(
     executor: SSHExecutor, observe: Observe, node_id: str, spec: DeploymentSpec
 ) -> tuple[PreflightCheck, ...]:
     """Check the pinned launch script, runtime build and model files of a unit."""
-    profile = dict(spec.profile)
-    runner = required_mapping(profile, "runner")
-    artifact = required_mapping(profile, "artifact")
-    runtime = required_mapping(profile, "runtime")
-    safety = required_mapping(profile, "safety")
-    script_path = required_string(runner, "script_path")
-    expected_hash = required_string(runner, "expected_sha256")
-    expected_mode = str(runner.get("expected_mode") or "0644").lstrip("0") or "0"
-    expected_size = int(runner.get("expected_size_bytes") or 0)
-    runtime_path = required_string(runtime, "executable_path")
-    primary_path = required_string(artifact, "primary_path")
-    primary_size = int(artifact.get("primary_size_bytes") or 0)
-    required_files = tuple(str(item) for item in artifact.get("required_files") or ())
-    build_revision = str(runtime.get("build_revision") or "")
-    build_commit = str(runtime.get("build_commit") or "")
+    runner = required_mapping(spec.profile, "runner")
+    artifact = required_mapping(spec.profile, "artifact")
+    runtime = required_mapping(spec.profile, "runtime")
+    safety = required_mapping(spec.profile, "safety")
+    checks = _unit_checks(runner, artifact, runtime)
     max_swap = int(safety.get("maximum_swap_used_bytes") or 0)
-    checks: _Checks = [
-        *_pinned_script_checks("script", script_path, expected_hash),
-        (
-            "script_mode",
-            f'test "$(stat -c %a {shlex.quote(script_path)})" = '
-            f"{shlex.quote(expected_mode)}",
-        ),
-        ("runtime_executable", f"test -x {shlex.quote(runtime_path)}"),
-        ("primary_model", f"test -r {shlex.quote(primary_path)}"),
-        ("user_manager", USER_MANAGER_CHECK),
-    ]
-    if expected_size:
-        checks.append(
-            (
-                "script_size",
-                f'test "$(stat -c %s {shlex.quote(script_path)})" = {expected_size}',
-            )
-        )
-    if primary_size:
-        checks.append(
-            (
-                "primary_model_size",
-                f'test "$(stat -c %s {shlex.quote(primary_path)})" = {primary_size}',
-            )
-        )
-    checks.extend(_readable_file_checks(required_files))
-    version_b64_expression = "$(printf '%s' \"$runtime_version\" | base64 -w0)"
+    executable = shlex.quote(required_string(runtime, "executable_path"))
     fields = _run_checks(
         executor,
         node_id,
         [
             "set +e",
-            f"runtime_version=$({shlex.quote(runtime_path)} --version 2>&1 | head -3)",
+            f"runtime_version=$({executable} --version 2>&1 | head -3)",
             *_check_lines(checks),
-            f"printf '%s\\n' \"RUNTIME_VERSION_B64={version_b64_expression}\"",
+            "printf '%s\\n' "
+            '"RUNTIME_VERSION_B64=$(printf \'%s\' "$runtime_version" | base64 -w0)"',
             _SWAP_USED_REPORT,
         ],
         timeout_seconds=30,
@@ -110,26 +75,21 @@ def unit_preflight(
         "Correct the reviewed profile or remote installation before retrying.",
     )
     version_text = decode_b64(fields.get("RUNTIME_VERSION_B64", ""))
-    if build_revision:
-        results.append(
-            PreflightCheck(
-                "runtime_revision",
-                build_revision in version_text,
-                f"runtime reports {version_text or 'no version'}",
-                "Install the profile-pinned llama.cpp revision or "
-                "intentionally revise the profile.",
+    for check_name, profile_key, kind in (
+        ("runtime_revision", "build_revision", "revision"),
+        ("runtime_commit", "build_commit", "commit"),
+    ):
+        expected = str(runtime.get(profile_key) or "")
+        if expected:
+            results.append(
+                PreflightCheck(
+                    check_name,
+                    expected in version_text,
+                    f"runtime reports {version_text or 'no version'}",
+                    f"Install the profile-pinned llama.cpp {kind} or "
+                    "intentionally revise the profile.",
+                )
             )
-        )
-    if build_commit:
-        results.append(
-            PreflightCheck(
-                "runtime_commit",
-                build_commit in version_text,
-                f"runtime reports {version_text or 'no version'}",
-                "Install the profile-pinned llama.cpp commit or "
-                "intentionally revise the profile.",
-            )
-        )
     results.append(
         _memory_check(
             observe(node_id),
@@ -137,13 +97,11 @@ def unit_preflight(
             "Stop the resident deployment and verify memory recovery before launch.",
         )
     )
-    swap_used = parse_int(fields.get("SWAP_USED"))
     if max_swap:
         results.append(
-            PreflightCheck(
-                "swap_bound",
-                swap_used <= max_swap,
-                f"swap used is {swap_used} bytes",
+            _swap_check(
+                fields,
+                max_swap,
                 "Allow the node to recover or reboot it before loading "
                 "another large model.",
             )
@@ -159,57 +117,10 @@ def cluster_preflight(
     assignment: NodeAssignment,
     recipe: ClusterScriptRecipe,
 ) -> tuple[PreflightCheck, ...]:
-    """Check a cluster rank's recipe revision, image pin and model files.
-
-    A node that launches (the head, or every rank of a per-node recipe) also
-    needs the pinned start and stop scripts, the operator environment and a
-    running user manager.
-    """
+    """Check a cluster rank's recipe revision, image pin and model files."""
     artifact = required_mapping(spec.profile, "artifact")
     safety = required_mapping(spec.profile, "safety")
-    recipe_revision_path = f"{recipe.working_directory}/{RECIPE_COMMIT_FILE}"
-    recipe_revision = (
-        f"revision=$(git -C {shlex.quote(recipe.working_directory)} "
-        "rev-parse HEAD 2>/dev/null || true); "
-        'if [ -z "$revision" ] && '
-        f"[ -r {shlex.quote(recipe_revision_path)} ]; then "
-        f"revision=$(cat {shlex.quote(recipe_revision_path)}); fi; "
-        f'test "$revision" = {shlex.quote(recipe.expected_recipe_commit)}'
-    )
-    required_files = tuple(str(path) for path in artifact.get("required_files") or ())
-    checks: _Checks = [
-        ("recipe_commit", recipe_revision),
-        (
-            "image_digest",
-            f"docker image inspect {shlex.quote(recipe.image_digest)} >/dev/null",
-        ),
-        *_readable_file_checks(required_files),
-    ]
-    manifest_sha256 = str(artifact.get("manifest_sha256") or "")
-    if manifest_sha256 and required_files:
-        checks.append(
-            ("manifest_hash", _sha256_check(required_files[-1], manifest_sha256))
-        )
-    if assignment.role == "head" or recipe.per_node:
-        checks.extend(
-            [
-                *_pinned_script_checks(
-                    "start_script", recipe.start_script_path, recipe.start_sha256
-                ),
-                *_pinned_script_checks(
-                    "stop_script", recipe.stop_script_path, recipe.stop_sha256
-                ),
-                (
-                    "environment_source",
-                    f"test -r {shlex.quote(recipe.environment_path)}",
-                ),
-                (
-                    "environment_overlay_directory",
-                    f"test -w {shlex.quote(recipe.working_directory)}",
-                ),
-                ("user_manager", USER_MANAGER_CHECK),
-            ]
-        )
+    checks = _cluster_checks(recipe, assignment, artifact)
     fields = _run_checks(
         executor,
         node_id,
@@ -224,16 +135,14 @@ def cluster_preflight(
     )
     if isinstance(fields, PreflightCheck):
         return (fields,)
-    observed_recipe_commit = (
-        decode_b64(fields.get("RECIPE_COMMIT_B64", "")) or "unavailable"
-    )
+    observed_commit = decode_b64(fields.get("RECIPE_COMMIT_B64", "")) or "unavailable"
     results = _check_results(
         checks,
         fields,
         "Restore the exact reviewed recipe, model files, environment, "
         "or image pin before retrying.",
         messages={
-            "recipe_commit": f"recipe commit observed {observed_recipe_commit}, "
+            "recipe_commit": f"recipe commit observed {observed_commit}, "
             f"expected {recipe.expected_recipe_commit}"
         },
     )
@@ -244,17 +153,96 @@ def cluster_preflight(
             "Recover the profile-required memory on both nodes before launch.",
         )
     )
-    max_swap = int(safety.get("maximum_swap_used_bytes") or 0)
-    swap_used = parse_int(fields.get("SWAP_USED"))
     results.append(
-        PreflightCheck(
-            "swap_bound",
-            swap_used <= max_swap,
-            f"swap used is {swap_used} bytes",
+        _swap_check(
+            fields,
+            int(safety.get("maximum_swap_used_bytes") or 0),
             "Allow swap to recover before launch.",
         )
     )
     return tuple(results)
+
+
+def _unit_checks(
+    runner: Mapping[str, Any], artifact: Mapping[str, Any], runtime: Mapping[str, Any]
+) -> _Checks:
+    script_path = required_string(runner, "script_path")
+    expected_hash = required_string(runner, "expected_sha256")
+    expected_mode = str(runner.get("expected_mode") or "0644").lstrip("0") or "0"
+    script_size = int(runner.get("expected_size_bytes") or 0)
+    runtime_path = required_string(runtime, "executable_path")
+    primary_path = required_string(artifact, "primary_path")
+    primary_size = int(artifact.get("primary_size_bytes") or 0)
+    checks = [
+        *_pinned_script_checks("script", script_path, expected_hash),
+        ("script_mode", _stat_check("%a", script_path, expected_mode)),
+        ("runtime_executable", f"test -x {shlex.quote(runtime_path)}"),
+        ("primary_model", f"test -r {shlex.quote(primary_path)}"),
+        ("user_manager", USER_MANAGER_CHECK),
+    ]
+    if script_size:
+        checks.append(("script_size", _stat_check("%s", script_path, script_size)))
+    if primary_size:
+        checks.append(
+            ("primary_model_size", _stat_check("%s", primary_path, primary_size))
+        )
+    return checks + _readable_file_checks(_required_files(artifact))
+
+
+def _cluster_checks(
+    recipe: ClusterScriptRecipe, assignment: NodeAssignment, artifact: Mapping[str, Any]
+) -> _Checks:
+    """The gates of one rank.
+
+    A node that launches (the head, or every rank of a per-node recipe) also
+    needs the pinned scripts, the operator environment and a user manager.
+    """
+    working_directory = shlex.quote(recipe.working_directory)
+    commit_file = shlex.quote(f"{recipe.working_directory}/{RECIPE_COMMIT_FILE}")
+    required_files = _required_files(artifact)
+    checks = [
+        (
+            "recipe_commit",
+            f"revision=$(git -C {working_directory} rev-parse HEAD "
+            f'2>/dev/null || true); if [ -z "$revision" ] && [ -r {commit_file} ]; '
+            f"then revision=$(cat {commit_file}); fi; "
+            f'test "$revision" = {shlex.quote(recipe.expected_recipe_commit)}',
+        ),
+        (
+            "image_digest",
+            f"docker image inspect {shlex.quote(recipe.image_digest)} >/dev/null",
+        ),
+        *_readable_file_checks(required_files),
+    ]
+    manifest_sha256 = str(artifact.get("manifest_sha256") or "")
+    if manifest_sha256 and required_files:
+        checks.append(
+            ("manifest_hash", _sha256_check(required_files[-1], manifest_sha256))
+        )
+    if assignment.role == "head" or recipe.per_node:
+        environment_path = shlex.quote(recipe.environment_path)
+        checks += [
+            *_pinned_script_checks(
+                "start_script", recipe.start_script_path, recipe.start_sha256
+            ),
+            *_pinned_script_checks(
+                "stop_script", recipe.stop_script_path, recipe.stop_sha256
+            ),
+            ("environment_source", f"test -r {environment_path}"),
+            ("environment_overlay_directory", f"test -w {working_directory}"),
+            ("user_manager", USER_MANAGER_CHECK),
+        ]
+    return checks
+
+
+def _required_files(artifact: Mapping[str, Any]) -> tuple[str, ...]:
+    return tuple(str(path) for path in artifact.get("required_files") or ())
+
+
+def _stat_check(field: str, path: str, expected: str | int) -> str:
+    return (
+        f'test "$(stat -c {field} {shlex.quote(path)})" = {shlex.quote(str(expected))}'
+    )
 
 
 def _sha256_check(path: str, expected: str) -> str:
@@ -303,12 +291,10 @@ def _run_checks(
     timeout_seconds: float,
 ) -> dict[str, str] | PreflightCheck:
     """Run the gate script; an SSH failure becomes the one failed gate."""
+    script = "\n".join(lines) + "\n"
     try:
         result = executor.run_script(
-            node_id,
-            "\n".join(lines) + "\n",
-            timeout_seconds=timeout_seconds,
-            check=True,
+            node_id, script, timeout_seconds=timeout_seconds, check=True
         )
     except SSHExecutionError as exc:
         return PreflightCheck(
@@ -351,5 +337,17 @@ def _memory_check(
         "memory check deferred until resident deployment stops"
         if deferred
         else f"available memory is {observation.free_memory_bytes} bytes",
+        remediation,
+    )
+
+
+def _swap_check(
+    fields: Mapping[str, str], max_swap_bytes: int, remediation: str
+) -> PreflightCheck:
+    swap_used = parse_int(fields.get("SWAP_USED"))
+    return PreflightCheck(
+        "swap_bound",
+        swap_used <= max_swap_bytes,
+        f"swap used is {swap_used} bytes",
         remediation,
     )

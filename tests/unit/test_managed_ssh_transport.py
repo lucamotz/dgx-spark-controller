@@ -2,23 +2,32 @@
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
 import base64
+import contextlib
 import json
 import os
 import shutil
 import subprocess
 import tempfile
 import unittest
+from collections.abc import Iterator
 from dataclasses import replace
 from pathlib import Path
 
 from harness import BashExecutor, install_stubs
+from transport_specs import (
+    HEAD,
+    SINGLE,
+    WORKER,
+    cluster_recipe,
+    cluster_spec,
+    per_node_recipe,
+    unit_spec,
+)
 
-from controller.operations import DeploymentSpec, NodeAssignment
 from controller.orchestrator import PreflightFailed
 from controller.transport.base import (
     CanaryRequest,
     CommandResult,
-    LogChunk,
     NodeObservation,
     UnitState,
     canary_request_for,
@@ -31,6 +40,7 @@ from controller.transport.managed_ssh import (
     ManagedSSHTransport,
 )
 from controller.transport.preflight_checks import USER_MANAGER_CHECK
+from controller.transport.script_output import parse_fields
 from controller.transport.ssh import SSHExecution, SSHExecutionError
 
 
@@ -60,9 +70,6 @@ class StubRunner:
     def stop_unit(self, node_id, unit_name, *, timeout_seconds, force=False):
         self.calls.append(("stop", node_id, unit_name, timeout_seconds, force))
         return CommandResult(True, "stopped")
-
-    def unit_logs(self, node_id, unit_name, cursor=None, limit=100):
-        return LogChunk(("one",), None)
 
 
 # Records argv and stdin, writes the canned body to the -o file, and prints
@@ -153,12 +160,12 @@ def _cluster_output(
     values = {
         "CONTAINER_PRESENT": "1",
         "RUNNING": "true",
-        "IMAGE": _cluster_recipe().image_digest,
+        "IMAGE": cluster_recipe().image_digest,
         "CMD_B64": _b64(command),
         "ENV_B64": None if environment is None else _b64(json.dumps(environment)),
-        "OWNER": "dep-deepseek-profile",
+        "OWNER": "dep-cluster-profile",
         "HEALTH_CODE": "200",
-        "MODELS_B64": _models_b64("deepseek-v4-flash-0731"),
+        "MODELS_B64": _models_b64("cluster-model"),
         "MEM_AVAILABLE": "20000000000",
         "SWAP_USED": "0",
         **fields,
@@ -168,81 +175,37 @@ def _cluster_output(
     )
 
 
-def _spec() -> DeploymentSpec:
-    return DeploymentSpec(
-        deployment_id="production",
-        profile_id="example-profile",
-        expected_alias="example-model",
-        assignments=(NodeAssignment("spark-1"),),
-        minimum_free_memory_bytes=16 * 1024**3,
-        profile={
-            "runner": {
-                "script_id": "example",
-                "script_path": "/home/operator/load-example.sh",
-                "expected_sha256": "a" * 64,
-                "expected_mode": "0644",
-                "expected_size_bytes": 10,
-            },
-            "artifact": {
-                "primary_path": "/models/example-00001.gguf",
-                "primary_size_bytes": 20,
-                "required_files": ["/models/example-00001.gguf"],
-            },
-            "runtime": {
-                "executable_path": "/opt/llama-server",
-                "build_revision": "10036",
-                "build_commit": "3dafb585f",
-            },
-            "safety": {"maximum_swap_used_bytes": 1024 * 1024**2},
-        },
+def _exited_cluster_output(**changes) -> str:
+    """Cluster probe output after the launcher succeeded and its container exited."""
+    return _cluster_output(
+        **{
+            "RUNNING": "false",
+            "CONTAINER_STATUS": "exited",
+            "CONTAINER_EXIT_CODE": "137",
+            "HEALTH_CODE": "000",
+            "MODELS_B64": "",
+            "LAUNCHER_ACTIVE": "active",
+            "LAUNCHER_SUB": "exited",
+            "LAUNCHER_RESULT": "success",
+            **changes,
+        }
     )
 
 
-def _cluster_recipe() -> ClusterScriptRecipe:
-    return ClusterScriptRecipe(
-        profile_id="deepseek-profile",
-        deployment_id="dep-deepseek-profile",
-        node_ids=("spark-1", "spark-2"),
-        control_node_id="spark-1",
-        start_script_path="/recipes/start.sh",
-        stop_script_path="/recipes/stop.sh",
-        start_sha256="a" * 64,
-        stop_sha256="b" * 64,
-        working_directory="/recipes",
-        environment_path="/recipes/.env",
-        required_environment={"MAX_MODEL_LEN": "1048576", "MAX_NUM_SEQS": "2"},
-        expected_recipe_commit="abc123",
-        image_digest="registry/image@sha256:" + "c" * 64,
-        container_name="deepseek-vllm-1",
-        endpoint_port=8888,
-        health_path="/health",
-        models_path="/v1/models",
-        expected_alias="deepseek-v4-flash-0731",
-        required_command_fragments=(
-            "/usr/local/bin/vllm",
-            "--max-model-len",
-            "1048576",
-            "--max-num-seqs",
-            "2",
-        ),
-    )
-
-
-def _cluster_spec() -> DeploymentSpec:
-    return DeploymentSpec(
-        deployment_id="dep-deepseek-profile",
-        profile_id="deepseek-profile",
-        expected_alias="deepseek-v4-flash-0731",
-        assignments=(
-            NodeAssignment("spark-1", "head"),
-            NodeAssignment("spark-2", "worker"),
-        ),
-        profile={
-            "deployment_mode": "shared-vllm",
-            "runner": {"required_environment": {}},
-            "artifact": {},
-            "safety": {},
-        },
+def _identity_recipe(**changes) -> ClusterScriptRecipe:
+    """A recipe whose identity is the environment and command of `_cluster_output`."""
+    return cluster_recipe(
+        **{
+            "required_environment": {"MAX_MODEL_LEN": "1048576", "MAX_NUM_SEQS": "2"},
+            "required_command_fragments": (
+                "/usr/local/bin/vllm",
+                "--max-model-len",
+                "1048576",
+                "--max-num-seqs",
+                "2",
+            ),
+            **changes,
+        }
     )
 
 
@@ -266,8 +229,30 @@ def _cluster_transport(executor, recipe=None):
             "spark-1": ManagedSSHNode("spark-1", "192.0.2.10"),
             "spark-2": ManagedSSHNode("spark-2", "192.0.2.11"),
         },
-        (recipe or _cluster_recipe(),),
+        (recipe or _identity_recipe(),),
     )
+
+
+def _observe_cluster(output: str, recipe=None) -> NodeObservation:
+    """Observe the otherwise idle head with ``output`` as its cluster probe."""
+    executor = StubExecutor(_idle_observation(), output)
+    return _cluster_transport(executor, recipe).observe("spark-1")
+
+
+def _preflight_output(*passed: str, **fields: str) -> str:
+    return "\n".join(
+        [
+            *(f"CHECK_{name}=ok" for name in passed),
+            *(f"{key}={value}" for key, value in fields.items()),
+        ]
+    )
+
+
+def _run_with_stubs(bin_dir: Path, stubs: dict[str, str], script: str) -> str:
+    """Run a remote script locally with ``stubs`` in place of the node's tools."""
+    install_stubs(bin_dir, stubs)
+    executor = BashExecutor({"PATH": f"{bin_dir}:/usr/bin:/bin"})
+    return executor.run_script("spark-1", script, timeout_seconds=30).stdout
 
 
 class ManagedSSHTransportTests(unittest.TestCase):
@@ -279,19 +264,38 @@ class ManagedSSHTransportTests(unittest.TestCase):
         self.assertEqual(observed.unit_state, UnitState.RUNNING)
         self.assertTrue(observed.ready_for("production", "example-model"))
 
-    def test_stopped_unit_with_stale_pid_is_not_managed(self) -> None:
-        output = (
-            _observation(managed=True)
-            .replace("ACTIVE=active", "ACTIVE=inactive")
-            .replace("SUB=running", "SUB=dead")
-        )
-        transport, _ = _unit_transport(StubExecutor(output))
+    def test_unit_without_a_live_process_is_not_managed(self) -> None:
+        running = _observation(managed=True)
+        for name, output, state in (
+            (
+                "stopped unit with a stale PID",
+                running.replace("=active", "=inactive").replace("=running", "=dead"),
+                UnitState.STOPPED,
+            ),
+            (
+                "running unit without a PID",
+                running.replace("\nPID=42", "\nPID=0"),
+                UnitState.RUNNING,
+            ),
+        ):
+            with self.subTest(name):
+                transport, _ = _unit_transport(StubExecutor(output))
 
-        observed = transport.observe("spark-1")
+                observed = transport.observe("spark-1")
 
-        self.assertEqual(UnitState.STOPPED, observed.unit_state)
+                self.assertEqual(state, observed.unit_state)
+                self.assertFalse(observed.managed)
+                self.assertIsNone(observed.deployment_id)
+
+    def test_two_active_runtimes_leave_the_node_unmanaged(self) -> None:
+        executor = StubExecutor(_observation(managed=True), _cluster_output())
+
+        observed = _cluster_transport(executor).observe("spark-1")
+
+        self.assertEqual(UnitState.RUNNING, observed.unit_state)
         self.assertFalse(observed.managed)
         self.assertIsNone(observed.deployment_id)
+        self.assertIn("multiple model runtimes", observed.message)
 
     def test_foreign_gpu_container_occupies_an_otherwise_idle_node(self) -> None:
         output = (
@@ -385,19 +389,9 @@ esac""",
             "base64": _BASE64_STUB,
         }
         with tempfile.TemporaryDirectory() as directory:
-            bin_dir = Path(directory)
-            install_stubs(bin_dir, stubs)
-            result = subprocess.run(
-                ["bash", "-c", executor.scripts[0]],
-                capture_output=True,
-                text=True,
-                env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-                check=False,
-            )
-        fields = dict(
-            line.split("=", 1) for line in result.stdout.splitlines() if "=" in line
-        )
-        self.assertEqual(" glm", fields["FOREIGN_CONTAINERS"], result.stderr)
+            output = _run_with_stubs(Path(directory), stubs, executor.scripts[0])
+        fields = parse_fields(output)
+        self.assertEqual(" glm", fields["FOREIGN_CONTAINERS"], output)
         self.assertTrue(fields["FOREIGN_ENDPOINTS"].startswith(" 8888="))
         # No container cgroup owns the PID, so it counts as a host GPU process.
         self.assertEqual(" process:4194301", fields["HOST_GPU_PROCESSES"])
@@ -419,14 +413,7 @@ esac""",
                 "systemctl": "exit 0",
                 "pgrep": "exit 1",
             }
-            install_stubs(bin_dir, stubs)
-            subprocess.run(
-                ["bash", "-c", executor.scripts[0]],
-                capture_output=True,
-                text=True,
-                env={"PATH": f"{bin_dir}:/usr/bin:/bin"},
-                check=False,
-            )
+            _run_with_stubs(bin_dir, stubs, executor.scripts[0])
             probes = [call for call in calls.read_text().splitlines() if ":81" in call]
         # Six ports at one second each fit the 15 second observation budget.
         self.assertEqual(6, len(probes))
@@ -455,7 +442,7 @@ esac""",
         self.assertIn("unmanaged", observed.message)
 
     def test_preflight_defers_memory_when_resident_model_is_observed(self) -> None:
-        check_names = [
+        preflight = _preflight_output(
             "script_readable",
             "script_syntax",
             "script_hash",
@@ -466,26 +453,39 @@ esac""",
             "script_size",
             "primary_model_size",
             "model_file_1",
-        ]
-        preflight = "\n".join(
-            [
-                *(f"CHECK_{name}=ok" for name in check_names),
-                f"RUNTIME_VERSION_B64={_b64('version: 10036 (3dafb585f)')}",
-                "SWAP_USED=500000000",
-            ]
+            "model_file_2",
+            RUNTIME_VERSION_B64=_b64("version: 10036 (3dafb585f)"),
+            SWAP_USED="500000000",
         )
         transport, _ = _unit_transport(
             StubExecutor(preflight, _observation(managed=True))
         )
-        checks = transport.preflight("spark-1", _spec(), NodeAssignment("spark-1"))
+        checks = transport.preflight("spark-1", unit_spec(), SINGLE)
         self.assertTrue(all(check.passed for check in checks))
         memory = next(check for check in checks if check.name == "memory")
         self.assertTrue(memory.message.startswith("memory check deferred"))
 
+    def test_preflight_enforces_the_swap_limit_of_the_profile(self) -> None:
+        for spec, assignment, limit in (
+            (unit_spec(), SINGLE, 1024**3),
+            (cluster_spec(), WORKER, 1024),
+        ):
+            for swap_used in (limit, limit + 1):
+                with self.subTest(spec.profile_id, swap_used=swap_used):
+                    executor = StubExecutor(
+                        _preflight_output(SWAP_USED=str(swap_used)),
+                        _idle_observation(),
+                        "CONTAINER_PRESENT=0",
+                    )
+                    checks = _cluster_transport(executor).preflight(
+                        assignment.node_id, spec, assignment
+                    )
+                    swap = next(check for check in checks if check.name == "swap_bound")
+                    self.assertEqual(swap_used == limit, swap.passed)
+
     def test_start_and_stop_delegate_only_to_derived_named_unit(self) -> None:
         transport, runner = _unit_transport(StubExecutor())
-        spec = _spec()
-        self.assertTrue(transport.start("spark-1", spec, spec.assignments[0]).ok)
+        self.assertTrue(transport.start("spark-1", unit_spec(), SINGLE).ok)
         self.assertTrue(transport.stop("spark-1", "production", timeout_seconds=5).ok)
         self.assertEqual(
             runner.calls,
@@ -498,37 +498,75 @@ esac""",
     def test_cluster_observation_requires_marker_image_and_command_identity(
         self,
     ) -> None:
-        transport = _cluster_transport(
-            StubExecutor(_idle_observation(), _cluster_output())
-        )
-
-        observed = transport.observe("spark-1")
+        observed = _observe_cluster(_cluster_output())
 
         self.assertTrue(observed.managed)
-        self.assertTrue(
-            observed.ready_for("dep-deepseek-profile", "deepseek-v4-flash-0731")
-        )
+        self.assertTrue(observed.ready_for("dep-cluster-profile", "cluster-model"))
 
-    def test_cluster_observation_rejects_substring_command_identity(self) -> None:
-        cluster = _cluster_output(
-            command=_vllm_command(
-                "exec /usr/local/bin/vllm --max-model-len 10485760 --max-num-seqs 20"
-            )
-        )
-        transport = _cluster_transport(StubExecutor(_idle_observation(), cluster))
+    def test_running_container_without_its_ownership_marker_is_not_adopted(
+        self,
+    ) -> None:
+        for owner in ("", "other-deployment"):
+            with self.subTest(owner=owner):
+                observed = _observe_cluster(_cluster_output(OWNER=owner))
 
-        self.assertFalse(transport.observe("spark-1").managed)
+                self.assertFalse(observed.managed)
+                self.assertIsNone(observed.deployment_id)
+                self.assertIn("ownership marker is missing", observed.message)
+
+    def test_cluster_observation_rejects_a_misleading_command(self) -> None:
+        vllm = "exec /usr/local/bin/vllm"
+        for name, command in (
+            ("longer value", f"{vllm} --max-model-len 10485760 --max-num-seqs 2"),
+            (
+                "decoys after the flag and after the command",
+                f"{vllm} --max-model-len 4096 --dummy 1048576 --max-num-seqs 2; "
+                "echo --max-model-len 1048576",
+            ),
+            (
+                "decoy before the command",
+                "echo --max-model-len 1048576; "
+                f"{vllm} --max-model-len 4096 --max-num-seqs 2",
+            ),
+            (
+                "decoy in a comment",
+                "# --max-model-len 1048576\n"
+                f"{vllm} --max-model-len 4096 --max-num-seqs 2",
+            ),
+            (
+                "repeated flag",
+                f"{vllm} --max-model-len 1048576 --max-model-len 4096 --max-num-seqs 2",
+            ),
+        ):
+            for environment, mismatch in (
+                (_CLUSTER_ENVIRONMENT, ()),
+                (["MAX_NUM_SEQS=2"], ("MAX_MODEL_LEN",)),
+            ):
+                with self.subTest(name, environment=environment):
+                    observed = _observe_cluster(
+                        _cluster_output(
+                            command=_vllm_command(command), environment=environment
+                        )
+                    )
+
+                    self.assertFalse(observed.managed)
+                    self.assertFalse(observed.facts["static_identity_matches"])
+                    self.assertEqual(
+                        ("MAX_MODEL_LEN",), observed.facts["command_flag_mismatch_keys"]
+                    )
+                    self.assertEqual(
+                        mismatch, observed.facts["environment_mismatch_keys"]
+                    )
 
     def test_cluster_ownership_survives_runtime_directory_loss(self) -> None:
-        recipe = _cluster_recipe()
+        recipe, spec = cluster_recipe(), cluster_spec()
         executor = StubExecutor(
             *("", "", "", "started"),
             *(_idle_observation(), "CONTAINER_PRESENT=0"),
             *("", "stopped", "", ""),
         )
         transport = _cluster_transport(executor, recipe)
-        spec = _cluster_spec()
-        self.assertTrue(transport.start("spark-1", spec, spec.assignments[0]).ok)
+        self.assertTrue(transport.start("spark-1", spec, HEAD).ok)
         transport.observe("spark-1")
         self.assertTrue(
             transport.stop("spark-1", spec.deployment_id, timeout_seconds=5).ok
@@ -583,117 +621,62 @@ esac""",
     def test_failed_cluster_probe_cannot_report_idle(self) -> None:
         idle = _idle_observation(health=0, alias="")
         executor = StubExecutor(idle, SSHExecutionError("probe failed"))
-        transport = ManagedSSHTransport(
-            executor,
-            StubRunner(),
-            {"spark-1": ManagedSSHNode("spark-1", "192.0.2.10")},
-            (_cluster_recipe(),),
-        )
-        observed = transport.observe("spark-1")
+        observed = _cluster_transport(executor).observe("spark-1")
         self.assertFalse(observed.reachable)
         self.assertTrue(observed.facts["cluster_probe_failed"])
 
-    def test_cluster_observation_rejects_wrong_flag_with_expected_decoy_token(
+    def test_cluster_observation_rejects_a_conflicting_environment_value(self) -> None:
+        for key, reviewed, observed_value in (
+            ("MAX_MODEL_LEN", "1048576", "4096"),
+            ("ENABLE_LEGACY_DSV4_TOKENIZER_SHIM", "0", "1"),
+        ):
+            with self.subTest(key):
+                observed = _observe_cluster(
+                    _cluster_output(environment=[f"{key}={observed_value}"]),
+                    _identity_recipe(required_environment={key: reviewed}),
+                )
+
+                self.assertFalse(observed.managed)
+                self.assertEqual((key,), observed.facts["environment_mismatch_keys"])
+
+    def test_cluster_observation_enforces_a_value_that_compose_may_substitute(
         self,
     ) -> None:
-        cluster = _cluster_output(
-            command=_vllm_command(
-                "exec /usr/local/bin/vllm --max-model-len 4096 --dummy 1048576 "
-                "--max-num-seqs 2; echo --max-model-len 1048576"
-            )
-        )
-        transport = _cluster_transport(StubExecutor(_idle_observation(), cluster))
-
-        observed = transport.observe("spark-1")
-
-        self.assertFalse(observed.managed)
-        self.assertEqual(
-            ("MAX_MODEL_LEN",), observed.facts["command_flag_mismatch_keys"]
-        )
-
-    def test_cluster_observation_rejects_profile_environment_mismatch(self) -> None:
-        cluster = _cluster_output(environment=["MAX_MODEL_LEN=4096", "MAX_NUM_SEQS=2"])
-        transport = _cluster_transport(StubExecutor(_idle_observation(), cluster))
-
-        observed = transport.observe("spark-1")
-
-        self.assertFalse(observed.managed)
-        self.assertEqual(
-            ("MAX_MODEL_LEN",), observed.facts["environment_mismatch_keys"]
-        )
-
-    def test_cluster_observation_enforces_long_prefill_threshold(self) -> None:
-        recipe = replace(
-            _cluster_recipe(),
-            required_environment={"LONG_PREFILL_TOKEN_THRESHOLD": "1024"},
-            required_command_fragments=(
-                "/usr/local/bin/vllm",
-                "--long-prefill-token-threshold",
-            ),
-        )
-        for value, argument, expected in (
-            ("1024", "${LONG_PREFILL_TOKEN_THRESHOLD}", True),
-            ("4096", "${LONG_PREFILL_TOKEN_THRESHOLD}", False),
-            ("1024", "4096", False),
-            (None, "1024", True),
-            (None, "4096", False),
+        for key, flag in (
+            ("LONG_PREFILL_TOKEN_THRESHOLD", "--long-prefill-token-threshold"),
+            ("KV_CACHE_MEMORY_BYTES", "--kv-cache-memory-bytes"),
         ):
-            with self.subTest(value=value, argument=argument):
-                cluster = _cluster_output(
-                    command=_vllm_command(
-                        "exec /usr/local/bin/vllm --long-prefill-token-threshold "
-                        f'"{argument}"'
-                    ),
-                    environment=(
-                        []
-                        if value is None
-                        else [f"LONG_PREFILL_TOKEN_THRESHOLD={value}"]
-                    ),
-                )
-                transport = _cluster_transport(
-                    StubExecutor(_idle_observation(), cluster), recipe
-                )
-                self.assertEqual(expected, transport.observe("spark-1").managed)
+            recipe = _identity_recipe(
+                required_environment={key: "1024"},
+                required_command_fragments=("/usr/local/bin/vllm", flag),
+            )
+            for value, argument, managed, mismatch in (
+                ("1024", f"${{{key}}}", True, ()),
+                ("4096", f"${{{key}}}", False, (key,)),
+                ("1024", "4096", False, ()),
+                (None, "1024", True, ()),
+                (None, "4096", False, (key,)),
+            ):
+                with self.subTest(key, value=value, argument=argument):
+                    observed = _observe_cluster(
+                        _cluster_output(
+                            command=_vllm_command(
+                                f'exec /usr/local/bin/vllm {flag} "{argument}"'
+                            ),
+                            environment=[] if value is None else [f"{key}={value}"],
+                        ),
+                        recipe,
+                    )
 
-    def test_cluster_observation_enforces_fixed_kv_cache_bytes(self) -> None:
-        recipe = replace(
-            _cluster_recipe(),
-            required_environment={"KV_CACHE_MEMORY_BYTES": "7753719563"},
-            required_command_fragments=(
-                "/usr/local/bin/vllm",
-                "--kv-cache-memory-bytes",
-            ),
-        )
-        for value, expected_managed in (("7753719563", True), ("7000000000", False)):
-            with self.subTest(value=value):
-                cluster = _cluster_output(
-                    command=_vllm_command(
-                        f"exec /usr/local/bin/vllm --kv-cache-memory-bytes {value}"
-                    ),
-                    environment=[],
-                )
-                transport = _cluster_transport(
-                    StubExecutor(_idle_observation(), cluster), recipe
-                )
-
-                observed = transport.observe("spark-1")
-
-                self.assertEqual(expected_managed, observed.managed)
-                expected_mismatches = (
-                    () if expected_managed else ("KV_CACHE_MEMORY_BYTES",)
-                )
-                self.assertEqual(
-                    expected_mismatches,
-                    observed.facts["environment_mismatch_keys"],
-                )
+                    self.assertEqual(managed, observed.managed)
+                    self.assertEqual(
+                        mismatch, observed.facts["environment_mismatch_keys"]
+                    )
 
     def test_cluster_observation_accepts_compose_substituted_command_identity(
         self,
     ) -> None:
-        cluster = _cluster_output(environment=[])
-        transport = _cluster_transport(StubExecutor(_idle_observation(), cluster))
-
-        observed = transport.observe("spark-1")
+        observed = _observe_cluster(_cluster_output(environment=[]))
 
         self.assertTrue(observed.managed)
         self.assertEqual(
@@ -703,92 +686,37 @@ esac""",
         self.assertEqual((), observed.facts["environment_mismatch_keys"])
 
     def test_cluster_observation_accepts_exact_environment_references(self) -> None:
-        recipe = replace(
-            _cluster_recipe(),
-            required_command_fragments=(
-                "/usr/local/bin/vllm",
-                "--max-model-len",
-                "--max-num-seqs",
+        observed = _observe_cluster(
+            _cluster_output(
+                command=_vllm_command(
+                    'exec /usr/local/bin/vllm --max-model-len "${MAX_MODEL_LEN}" '
+                    '--max-num-seqs "$MAX_NUM_SEQS"'
+                )
+            ),
+            _identity_recipe(
+                required_command_fragments=(
+                    "/usr/local/bin/vllm",
+                    "--max-model-len",
+                    "--max-num-seqs",
+                )
             ),
         )
-        cluster = _cluster_output(
-            command=_vllm_command(
-                'exec /usr/local/bin/vllm --max-model-len "${MAX_MODEL_LEN}" '
-                '--max-num-seqs "$MAX_NUM_SEQS"'
-            )
-        )
-        transport = _cluster_transport(
-            StubExecutor(_idle_observation(), cluster), recipe
-        )
-
-        observed = transport.observe("spark-1")
 
         self.assertTrue(observed.managed)
         self.assertEqual((), observed.facts["command_flag_mismatch_keys"])
 
-    def test_cluster_observation_rejects_decoy_or_duplicate_command_identity(
-        self,
-    ) -> None:
-        commands = (
-            "echo --max-model-len 1048576; exec /usr/local/bin/vllm "
-            "--max-model-len 4096 --max-num-seqs 2",
-            "exec /usr/local/bin/vllm --max-model-len 1048576 "
-            "--max-model-len 4096 --max-num-seqs 2",
-            "# --max-model-len 1048576\nexec /usr/local/bin/vllm "
-            "--max-model-len 4096 --max-num-seqs 2",
-        )
-        for command_text in commands:
-            with self.subTest(command=command_text):
-                cluster = _cluster_output(
-                    command=_vllm_command(command_text),
-                    environment=["MAX_NUM_SEQS=2"],
-                )
-                transport = _cluster_transport(
-                    StubExecutor(_idle_observation(), cluster)
-                )
-
-                observed = transport.observe("spark-1")
-
-                self.assertFalse(observed.managed)
-                self.assertEqual(
-                    ("MAX_MODEL_LEN",),
-                    observed.facts["environment_mismatch_keys"],
-                )
-
-    def test_cluster_observation_enforces_native_vision_tokenizer_mode(self) -> None:
-        recipe = replace(
-            _cluster_recipe(),
-            required_environment={"ENABLE_LEGACY_DSV4_TOKENIZER_SHIM": "0"},
-        )
-        cluster = _cluster_output(environment=["ENABLE_LEGACY_DSV4_TOKENIZER_SHIM=1"])
-        transport = _cluster_transport(
-            StubExecutor(_idle_observation(), cluster), recipe
-        )
-
-        observed = transport.observe("spark-1")
-
-        self.assertFalse(observed.managed)
-        self.assertEqual(
-            ("ENABLE_LEGACY_DSV4_TOKENIZER_SHIM",),
-            observed.facts["environment_mismatch_keys"],
-        )
-
     def test_cluster_observation_enforces_rank_specific_image_id_when_pinned(
         self,
     ) -> None:
-        recipe = replace(
-            _cluster_recipe(),
-            required_environment={
-                "VLLM_HEAD_IMAGE_ID": "sha256:" + "1" * 64,
-                "WORKER_VLLM_IMAGE_ID": "sha256:" + "2" * 64,
-            },
+        observed = _observe_cluster(
+            _cluster_output(environment=None, IMAGE_ID="sha256:" + "9" * 64),
+            _identity_recipe(
+                required_environment={
+                    "VLLM_HEAD_IMAGE_ID": "sha256:" + "1" * 64,
+                    "WORKER_VLLM_IMAGE_ID": "sha256:" + "2" * 64,
+                }
+            ),
         )
-        cluster = _cluster_output(environment=None, IMAGE_ID="sha256:" + "9" * 64)
-        transport = _cluster_transport(
-            StubExecutor(_idle_observation(), cluster), recipe
-        )
-
-        observed = transport.observe("spark-1")
 
         self.assertFalse(observed.managed)
         self.assertFalse(observed.facts["identity_matches"])
@@ -797,9 +725,12 @@ esac""",
     def test_cluster_preflight_accepts_operator_environment_for_managed_overlay(
         self,
     ) -> None:
-        check_names = (
+        preflight = _preflight_output(
             "recipe_commit",
             "image_digest",
+            "model_file_1",
+            "model_file_2",
+            "manifest_hash",
             "start_script_readable",
             "start_script_syntax",
             "start_script_hash",
@@ -809,21 +740,12 @@ esac""",
             "environment_source",
             "environment_overlay_directory",
             "user_manager",
+            RECIPE_COMMIT_B64=_b64("abc123"),
+            SWAP_USED="0",
         )
-        preflight = "\n".join(
-            [
-                *(f"CHECK_{name}=ok" for name in check_names),
-                f"RECIPE_COMMIT_B64={_b64('abc123')}",
-                "SWAP_USED=0",
-            ]
-        )
-        idle = _idle_observation()
-        executor = StubExecutor(preflight, idle, "CONTAINER_PRESENT=0")
-        transport = _cluster_transport(executor)
+        executor = StubExecutor(preflight, _idle_observation(), "CONTAINER_PRESENT=0")
 
-        checks = transport.preflight(
-            "spark-1", _cluster_spec(), NodeAssignment("spark-1", "head")
-        )
+        checks = _cluster_transport(executor).preflight("spark-1", cluster_spec(), HEAD)
 
         self.assertTrue(all(check.passed for check in checks))
         recipe_check = next(check for check in checks if check.name == "recipe_commit")
@@ -835,20 +757,16 @@ esac""",
     def test_cluster_preflight_reports_observed_and_expected_recipe_commits(
         self,
     ) -> None:
-        preflight = "\n".join(
-            [
-                "CHECK_recipe_commit=failed",
-                "CHECK_image_digest=ok",
-                f"RECIPE_COMMIT_B64={_b64('stale123')}",
-                "SWAP_USED=0",
-            ]
+        preflight = _preflight_output(
+            "image_digest",
+            CHECK_recipe_commit="failed",
+            RECIPE_COMMIT_B64=_b64("stale123"),
+            SWAP_USED="0",
         )
-        idle = _idle_observation()
-        executor = StubExecutor(preflight, idle, "CONTAINER_PRESENT=0")
-        transport = _cluster_transport(executor)
+        executor = StubExecutor(preflight, _idle_observation(), "CONTAINER_PRESENT=0")
 
-        checks = transport.preflight(
-            "spark-2", _cluster_spec(), NodeAssignment("spark-2", "worker")
+        checks = _cluster_transport(executor).preflight(
+            "spark-2", cluster_spec(), WORKER
         )
 
         recipe_check = next(check for check in checks if check.name == "recipe_commit")
@@ -870,20 +788,14 @@ esac""",
         self.assertIn("observed stale123, expected abc123", error.message)
 
     def test_cluster_observation_surfaces_failed_durable_launcher(self) -> None:
-        idle = _idle_observation()
-        failed = "\n".join(
-            [
-                "CONTAINER_PRESENT=0",
-                "OWNER=dep-deepseek-profile",
-                "LAUNCHER_ACTIVE=failed",
-                "LAUNCHER_SUB=failed",
-                "LAUNCHER_RESULT=exit-code",
-            ]
+        observed = _observe_cluster(
+            _cluster_output(
+                CONTAINER_PRESENT="0",
+                LAUNCHER_ACTIVE="failed",
+                LAUNCHER_SUB="failed",
+                LAUNCHER_RESULT="exit-code",
+            )
         )
-        executor = StubExecutor(idle, failed)
-        transport = _cluster_transport(executor)
-
-        observed = transport.observe("spark-1")
 
         self.assertEqual(UnitState.FAILED, observed.unit_state)
         self.assertTrue(observed.managed)
@@ -894,14 +806,16 @@ esac""",
     ) -> None:
         for status in ("exited", "dead"):
             with self.subTest(status=status):
-                observed = self._observe_completed_cluster_container(status=status)
+                observed = _observe_cluster(
+                    _exited_cluster_output(CONTAINER_STATUS=status)
+                )
                 self.assertEqual(UnitState.STOPPED, observed.unit_state)
                 self.assertFalse(observed.managed)
                 self.assertIsNone(observed.deployment_id)
                 self.assertFalse(observed.is_process_running)
                 self.assertFalse(observed.facts["launcher_failed"])
                 self.assertEqual(
-                    "dep-deepseek-profile", observed.facts.get("exited_deployment_id")
+                    "dep-cluster-profile", observed.facts.get("exited_deployment_id")
                 )
                 self.assertEqual(status, observed.facts["container_status"])
                 self.assertEqual(137, observed.facts["container_exit_code"])
@@ -909,56 +823,24 @@ esac""",
     def test_container_exit_evidence_requires_terminal_state_completed_launcher_and_identity(  # noqa: E501
         self,
     ) -> None:
-        cases = (
-            {"status": "created"},
-            {"status": "restarting"},
-            {"status": "paused"},
-            {"status": ""},
-            {"running": "true"},
-            {"owner": "other-deployment"},
-            {"owner": ""},
-            {"image": "unreviewed/image:latest"},
+        for change in (
+            {"CONTAINER_STATUS": "created"},
+            {"CONTAINER_STATUS": "restarting"},
+            {"CONTAINER_STATUS": "paused"},
+            {"CONTAINER_STATUS": ""},
+            {"RUNNING": "true"},
+            {"OWNER": "other-deployment"},
+            {"OWNER": ""},
+            {"IMAGE": "unreviewed/image:latest"},
             {"environment": ["MAX_MODEL_LEN=4096", "MAX_NUM_SEQS=2"]},
-            {"launcher_sub": "running"},
-            {"launcher_active": "inactive"},
-            {"present": "0"},
-        )
-        for case in cases:
-            with self.subTest(case=case):
-                observed = self._observe_completed_cluster_container(**case)
+            {"LAUNCHER_SUB": "running"},
+            {"LAUNCHER_ACTIVE": "inactive"},
+            {"LAUNCHER_RESULT": ""},
+            {"CONTAINER_PRESENT": "0"},
+        ):
+            with self.subTest(change=change):
+                observed = _observe_cluster(_exited_cluster_output(**change))
                 self.assertIsNone(observed.facts.get("exited_deployment_id"))
-
-    def _observe_completed_cluster_container(
-        self,
-        *,
-        status="exited",
-        running="false",
-        owner="dep-deepseek-profile",
-        image=None,
-        environment=None,
-        launcher_sub="exited",
-        launcher_active="active",
-        present="1",
-    ):
-        output = _cluster_output(
-            environment=environment or _CLUSTER_ENVIRONMENT,
-            CONTAINER_PRESENT=present,
-            RUNNING=running,
-            CONTAINER_STATUS=status,
-            CONTAINER_EXIT_CODE="137",
-            IMAGE=image or _cluster_recipe().image_digest,
-            OWNER=owner,
-            HEALTH_CODE="000",
-            MODELS_B64="",
-            MEM_AVAILABLE="100",
-            LAUNCHER_ACTIVE=launcher_active,
-            LAUNCHER_SUB=launcher_sub,
-            LAUNCHER_RESULT="success",
-        )
-        transport = _cluster_transport(
-            StubExecutor(_idle_observation(health=0, alias=""), output)
-        )
-        return transport.observe("spark-1")
 
     def test_cluster_recovery_rejects_mismatched_container_identity(self) -> None:
         mismatch = _cluster_output(
@@ -973,7 +855,7 @@ esac""",
         executor = StubExecutor(mismatch)
         transport = _cluster_transport(executor)
 
-        result = transport.recover(_cluster_spec())
+        result = transport.recover(cluster_spec())
 
         self.assertFalse(result.ok)
         self.assertEqual("recovery_identity_mismatch", result.code)
@@ -1001,7 +883,7 @@ esac""",
         executor = StubExecutor(stopped, stopped, "", "stopped", "", "")
         transport = _cluster_transport(executor)
 
-        result = transport.recover(_cluster_spec())
+        result = transport.recover(cluster_spec())
 
         self.assertTrue(result.ok)
         self.assertEqual("cluster stop script completed", result.message)
@@ -1013,29 +895,20 @@ esac""",
         executor = StubExecutor(SSHExecutionError("simulated identity probe outage"))
         transport = _cluster_transport(executor)
 
-        result = transport.recover(_cluster_spec())
+        result = transport.recover(cluster_spec())
 
         self.assertFalse(result.ok)
         self.assertEqual("node_unreachable", result.code)
         self.assertEqual(1, len(executor.scripts))
 
     def test_per_node_recipe_starts_and_stops_each_rank_on_its_own_node(self) -> None:
-        recipe = replace(
-            _cluster_recipe(),
-            launch_mode="per-node",
-            node_environment={
-                "spark-1": {"NODE_RANK": "0", "VLLM_HOST_IP": "198.51.100.1"},
-                "spark-2": {"NODE_RANK": "1", "VLLM_HOST_IP": "198.51.100.2"},
-            },
-        )
         executor = StubExecutor("", "", "started", "", "", "started", "", "stopped", "")
-        transport = _cluster_transport(executor, recipe)
-        spec = _cluster_spec()
+        transport = _cluster_transport(executor, per_node_recipe())
+        spec = cluster_spec()
 
-        worker = transport.start("spark-2", spec, spec.assignments[1])
-        self.assertTrue(worker.ok)
+        self.assertTrue(transport.start("spark-2", spec, WORKER).ok)
         self.assertEqual(["spark-2"] * 3, [call[0] for call in executor.calls[:3]])
-        self.assertTrue(transport.start("spark-1", spec, spec.assignments[0]).ok)
+        self.assertTrue(transport.start("spark-1", spec, HEAD).ok)
         self.assertEqual(["spark-1"] * 3, [call[0] for call in executor.calls[3:6]])
         self.assertTrue(
             transport.stop("spark-2", spec.deployment_id, timeout_seconds=5).ok
@@ -1044,8 +917,7 @@ esac""",
 
     def test_per_node_recipe_requires_an_overlay_for_every_node(self) -> None:
         with self.assertRaises(ValueError):
-            replace(
-                _cluster_recipe(),
+            cluster_recipe(
                 launch_mode="per-node",
                 node_environment={"spark-1": {"NODE_RANK": "0"}},
             )
@@ -1056,6 +928,26 @@ class CompletionCanaryTests(unittest.TestCase):
 
     def _request(self) -> CanaryRequest:
         return CanaryRequest(120, 16, self.PROMPT)
+
+    @contextlib.contextmanager
+    def _endpoint(self, status: str, body: dict) -> Iterator[tuple[BashExecutor, Path]]:
+        """Yield an executor whose ``curl`` answers so, and where it records calls."""
+        with tempfile.TemporaryDirectory() as directory:
+            bin_dir, sent = Path(directory) / "bin", Path(directory) / "sent"
+            bin_dir.mkdir()
+            sent.mkdir()
+            install_stubs(bin_dir, {"curl": _CANARY_CURL_STUB, "base64": _BASE64_STUB})
+            yield (
+                BashExecutor(
+                    {
+                        "PATH": f"{bin_dir}:/usr/bin:/bin",
+                        "CANARY_CAPTURE": str(sent),
+                        "CANARY_STATUS": status,
+                        "CANARY_BODY": json.dumps(body),
+                    }
+                ),
+                sent,
+            )
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_script_posts_one_bounded_request_and_keeps_no_text(self) -> None:
@@ -1074,27 +966,9 @@ class CompletionCanaryTests(unittest.TestCase):
             ("connection refused", "000", {}, False, None, None),
         )
         for name, status, body, passed, reason, tokens in cases:
-            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                bin_dir = root / "bin"
-                capture = root / "capture"
-                bin_dir.mkdir()
-                capture.mkdir()
-                install_stubs(
-                    bin_dir, {"curl": _CANARY_CURL_STUB, "base64": _BASE64_STUB}
-                )
-                executor = BashExecutor(
-                    {
-                        "PATH": f"{bin_dir}:/usr/bin:/bin",
-                        "CANARY_CAPTURE": str(capture),
-                        "CANARY_STATUS": status,
-                        "CANARY_BODY": json.dumps(body),
-                    }
-                )
-                transport = _cluster_transport(executor)
-
-                result = transport.completion_canary(
-                    "spark-1", _cluster_spec(), self._request()
+            with self.subTest(name), self._endpoint(status, body) as (executor, sent):
+                result = _cluster_transport(executor).completion_canary(
+                    "spark-1", cluster_spec(), self._request()
                 )
 
                 self.assertEqual(passed, result.passed, result.message)
@@ -1109,18 +983,18 @@ class CompletionCanaryTests(unittest.TestCase):
                 self.assertNotIn("OK", repr(result.evidence()))
                 node_id, _script, timeout = executor.calls[0]
                 self.assertEqual(("spark-1", 150), (node_id, timeout))
-                argv = (capture / "argv").read_text().splitlines()
+                argv = (sent / "argv").read_text().splitlines()
                 self.assertEqual("http://127.0.0.1:8888/v1/chat/completions", argv[-1])
                 self.assertEqual("120", argv[argv.index("--max-time") + 1])
                 self.assertEqual("@-", argv[argv.index("--data-binary") + 1])
                 self.assertEqual(
                     {
-                        "model": "deepseek-v4-flash-0731",
+                        "model": "cluster-model",
                         "messages": [{"role": "user", "content": self.PROMPT}],
                         "max_tokens": 16,
                         "temperature": 0,
                     },
-                    json.loads((capture / "stdin").read_text()),
+                    json.loads((sent / "stdin").read_text()),
                 )
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
@@ -1131,48 +1005,21 @@ class CompletionCanaryTests(unittest.TestCase):
             message = {"content": content, "reasoning_content": "thinking"}
             return {"choices": [{"message": message, "finish_reason": finish}]}
 
+        fenced = reply("```\n" + "\n".join(lines) + "\n```")
+        cut_off = reply("x = f(a[0]", "length")
         cases = (
-            (
-                "fenced copy",
-                "200",
-                reply("```\n" + "\n".join(lines) + "\n```"),
-                "pass",
-                2,
-            ),
+            ("fenced copy", "200", fenced, "pass", 2),
             ("dropped paren", "200", reply('x = f(a[0], (b)\nprint("a_b")'), "fail", 1),
             ("reasoning only", "200", reply(None), "inconclusive", 0),
-            (
-                "cut off mid-copy",
-                "200",
-                reply("x = f(a[0]", "length"),
-                "inconclusive",
-                0,
-            ),
+            ("cut off mid-copy", "200", cut_off, "inconclusive", 0),
             ("runaway reply", "200", reply("x = f(a[0], (b" * 20, "length"), "fail", 0),
             ("server error", "500", {"error": "boom"}, "inconclusive", 0),
         )
         for name, status, body, verdict, matched in cases:
-            with self.subTest(name), tempfile.TemporaryDirectory() as directory:
-                root = Path(directory)
-                bin_dir = root / "bin"
-                capture = root / "capture"
-                bin_dir.mkdir()
-                capture.mkdir()
-                install_stubs(
-                    bin_dir, {"curl": _CANARY_CURL_STUB, "base64": _BASE64_STUB}
-                )
-                executor = BashExecutor(
-                    {
-                        "PATH": f"{bin_dir}:/usr/bin:/bin",
-                        "CANARY_CAPTURE": str(capture),
-                        "CANARY_STATUS": status,
-                        "CANARY_BODY": json.dumps(body),
-                    }
-                )
-
+            with self.subTest(name), self._endpoint(status, body) as (executor, sent):
                 result = _cluster_transport(executor).copy_probe(
                     "spark-1",
-                    _cluster_spec(),
+                    cluster_spec(),
                     CanaryRequest(300, 3000, copy_prompt(lines)),
                     lines,
                 )
@@ -1182,21 +1029,17 @@ class CompletionCanaryTests(unittest.TestCase):
                     (result.verdict, result.matched_lines, result.lines),
                 )
                 self.assertNotIn("thinking", repr(result))
-                sent = json.loads((capture / "stdin").read_text())
+                payload = json.loads((sent / "stdin").read_text())
                 self.assertEqual(
-                    (0, 3000, copy_prompt(lines)),
-                    (
-                        sent["temperature"],
-                        sent["max_tokens"],
-                        sent["messages"][0]["content"],
-                    ),
+                    (0, 3000), (payload["temperature"], payload["max_tokens"])
                 )
+                self.assertEqual(copy_prompt(lines), payload["messages"][0]["content"])
 
     def test_independent_unit_is_reached_like_observation(self) -> None:
         executor = StubExecutor("RESULT=200 0.010\nBODY_B64=")
         transport, _ = _unit_transport(executor)
 
-        result = transport.completion_canary("spark-1", _spec(), self._request())
+        result = transport.completion_canary("spark-1", unit_spec(), self._request())
 
         self.assertFalse(result.passed)
         self.assertIn(
@@ -1222,7 +1065,7 @@ class CompletionCanaryTests(unittest.TestCase):
                 transport, _ = _unit_transport(executor)
 
                 result = transport.completion_canary(
-                    "spark-1", _spec(), self._request()
+                    "spark-1", unit_spec(), self._request()
                 )
 
                 self.assertFalse(result.passed)
@@ -1270,11 +1113,13 @@ class CompletionCanaryTests(unittest.TestCase):
         self.assertFalse(evaluate_canary_response(200, "not json", 5).passed)
 
     def test_disabled_or_absent_settings_skip_the_canary(self) -> None:
-        self.assertIsNone(canary_request_for(_spec()))
-        disabled = replace(_spec(), profile={"completion_canary": {"enabled": False}})
+        self.assertIsNone(canary_request_for(unit_spec()))
+        disabled = replace(
+            unit_spec(), profile={"completion_canary": {"enabled": False}}
+        )
         self.assertIsNone(canary_request_for(disabled))
         enabled = replace(
-            _spec(),
+            unit_spec(),
             profile={
                 "completion_canary": {
                     "enabled": True,
@@ -1349,7 +1194,7 @@ class ServingEvidenceTests(unittest.TestCase):
                     root, METRICS_STATUS=status, METRICS_BODY=_METRICS_BODY
                 )
 
-                lines = _cluster_transport(executor).metrics("spark-1", _cluster_spec())
+                lines = _cluster_transport(executor).metrics("spark-1", cluster_spec())
 
                 self.assertEqual(expected, lines)
                 self.assertEqual(

@@ -1,13 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Fixed observation probes of managed nodes and the parsers of their output.
+"""The two read-only observation probes of a node and the parsers of their output.
 
-The unit probe reports the controller's ``dgx-model-*`` unit, a legacy model
-process, endpoint health and aliases, memory, and every GPU workload that no
-configured recipe owns. The cluster probe reports one recognized recipe
-container, its ownership marker and its durable launcher unit. A probe only
-reads; ownership is never inferred from a port or a process name alone.
+The unit probe covers the node: the controller's ``dgx-model-*`` unit, a legacy
+model process, its endpoint, memory, and GPU workloads no recipe owns. The
+cluster probe covers one recipe's container, ownership marker and launcher
+unit. Ownership is never inferred from a port or a process name alone.
 """
 
 from __future__ import annotations
@@ -34,7 +33,7 @@ from controller.transport.vllm_identity import (
 def unit_observe_script(
     node: ManagedSSHNode, recipes: Sequence[ClusterScriptRecipe]
 ) -> str:
-    """Render the unit probe; ``recipes`` are the cluster recipes using ``node``."""
+    """Render the unit probe; ``recipes`` are the cluster recipes on ``node``."""
     root = node.endpoint_root
     known_containers = " ".join(recipe.container_name for recipe in recipes)
     known_ports = " ".join(
@@ -132,18 +131,15 @@ printf '%s\\n' \\
 
 def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation:
     """Build the observation of the unit probe; only a live named unit is managed."""
-    node_id = node.id
-    root = node.endpoint_root
     fields = parse_fields(output)
     unit = fields.get("UNIT", "")
     deployment_id = _deployment_from_unit(unit)
-    active = fields.get("ACTIVE", "inactive")
-    sub = fields.get("SUB", "dead")
     pid = parse_int(fields.get("PID"))
     legacy_pid = parse_int(fields.get("LEGACY_PID"))
-    state = _unit_state(active, sub, legacy_pid)
+    state = _unit_state(
+        fields.get("ACTIVE", "inactive"), fields.get("SUB", "dead"), legacy_pid
+    )
     aliases = _model_aliases(decode_b64(fields.get("MODELS_B64", "")))
-    cmdline = decode_b64(fields.get("CMDLINE_B64", ""))
     managed = bool(
         unit
         and deployment_id
@@ -152,7 +148,6 @@ def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation
     )
     free_memory = parse_int(fields.get("MEM_AVAILABLE"))
     swap_total = parse_int(fields.get("SWAP_TOTAL"))
-    swap_free = parse_int(fields.get("SWAP_FREE"))
     foreign_containers = tuple(fields.get("FOREIGN_CONTAINERS", "").split())
     host_gpu_processes = tuple(
         entry.rpartition(":")[0] or entry
@@ -161,20 +156,19 @@ def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation
     foreign_endpoints = _foreign_endpoints(fields.get("FOREIGN_ENDPOINTS", ""))
     foreign_workload = not managed and bool(foreign_containers or host_gpu_processes)
     if foreign_workload and state is UnitState.STOPPED:
-        # A GPU workload this controller did not start occupies the node.
-        # Report it as a running unmanaged process so every lifecycle gate
-        # refuses to start beside it or to stop it.
+        # Report a GPU workload this controller did not start as a running
+        # unmanaged process, so that every lifecycle gate refuses to start
+        # beside it or to stop it.
         state = UnitState.RUNNING
+    message = ""
     if legacy_pid and not managed:
         message = "unmanaged model process observed"
     elif foreign_workload:
         message = _foreign_workload_message(
             foreign_containers, host_gpu_processes, foreign_endpoints
         )
-    else:
-        message = ""
     return NodeObservation(
-        node_id=node_id,
+        node_id=node.id,
         reachable=True,
         free_memory_bytes=free_memory,
         unit_state=state,
@@ -189,18 +183,18 @@ def parse_unit_observation(node: ManagedSSHNode, output: str) -> NodeObservation
             "foreign_gpu_containers": foreign_containers,
             "foreign_gpu_processes": host_gpu_processes,
             "foreign_endpoints": {
-                str(port): list(aliases) for port, aliases in foreign_endpoints.items()
+                str(port): list(served) for port, served in foreign_endpoints.items()
             },
             "unit": unit or None,
             "pid": pid or legacy_pid or None,
             "legacy_pid": legacy_pid or None,
-            "process_command": cmdline or None,
+            "process_command": decode_b64(fields.get("CMDLINE_B64", "")) or None,
             "memory_total_bytes": parse_int(fields.get("MEM_TOTAL")),
             "memory_available_bytes": free_memory,
             "swap_total_bytes": swap_total,
-            "swap_used_bytes": max(0, swap_total - swap_free),
+            "swap_used_bytes": max(0, swap_total - parse_int(fields.get("SWAP_FREE"))),
             "uptime_seconds": parse_int(fields.get("UPTIME_SECONDS")),
-            "endpoint": root,
+            "endpoint": node.endpoint_root,
         },
     )
 
@@ -302,125 +296,125 @@ def parse_cluster_observation(
 ) -> NodeObservation | None:
     """Build the observation of a cluster probe; ``None`` when nothing is there."""
     fields = parse_fields(output)
-    launcher_failed = reads_launcher and (
-        fields.get("LAUNCHER_ACTIVE") == "failed"
-        or fields.get("LAUNCHER_RESULT", "") not in {"", "success"}
-    )
-    launcher_starting = (
-        reads_launcher
-        and fields.get("LAUNCHER_ACTIVE") == "active"
-        and fields.get("LAUNCHER_SUB") != "exited"
-    )
-    owner = fields.get("OWNER")
+    launcher = _launcher_state(fields) if reads_launcher else UnitState.UNKNOWN
+    owned = fields.get("OWNER") == recipe.deployment_id
     if fields.get("CONTAINER_PRESENT") != "1":
-        if owner == recipe.deployment_id and (launcher_failed or launcher_starting):
-            return NodeObservation(
-                node_id=node_id,
-                reachable=True,
-                free_memory_bytes=0,
-                unit_state=UnitState.FAILED if launcher_failed else UnitState.STARTING,
-                deployment_id=recipe.deployment_id,
-                managed=True,
-                message="cluster launcher failed before containers became ready"
-                if launcher_failed
-                else "cluster launcher is starting",
-                facts={
-                    "launcher_failed": launcher_failed,
-                    "launcher_unit": recipe.launcher_unit_name,
-                },
-            )
-        return None
+        return _launcher_only_observation(node_id, recipe, launcher) if owned else None
     running = fields.get("RUNNING") == "true"
-    managed = running and owner == recipe.deployment_id
     aliases = _model_aliases(decode_b64(fields.get("MODELS_B64", "")))
     command = decode_b64(fields.get("CMD_B64", ""))
-    identity = environment_identity(
+    environment = environment_identity(
         recipe.required_environment,
         container_environment(decode_b64(fields.get("ENV_B64", ""))),
         command,
     )
-    expected_image_id = (
-        recipe.required_environment.get("VLLM_HEAD_IMAGE_ID")
-        if is_head
-        else recipe.required_environment.get("WORKER_VLLM_IMAGE_ID")
+    expected_image_id = recipe.required_environment.get(
+        "VLLM_HEAD_IMAGE_ID" if is_head else "WORKER_VLLM_IMAGE_ID"
     )
     static_identity_matches = (
         fields.get("IMAGE") == recipe.image_digest
         and (not expected_image_id or fields.get("IMAGE_ID") == expected_image_id)
         and command_has_exact_tokens(command, recipe.required_command_fragments)
     )
-    identity_matches = static_identity_matches and identity.matches
-    # A successful oneshot launcher can outlive its detached container.
-    # Preserve STOPPED/unmanaged semantics; only readiness consumes this
-    # exact-owner terminal evidence. Absence does not prove an exit.
-    exited_deployment_id = (
-        recipe.deployment_id
-        if reads_launcher
-        and fields.get("LAUNCHER_ACTIVE") == "active"
-        and fields.get("LAUNCHER_SUB") == "exited"
-        and fields.get("LAUNCHER_RESULT") == "success"
+    identity_matches = static_identity_matches and environment.matches
+    managed = running and owned and identity_matches
+    # The launcher can succeed and its detached container exit later. The rank
+    # stays STOPPED and unmanaged; only readiness reads this evidence. An absent
+    # container proves no exit, so the branch above reports none.
+    exited = (
+        launcher is UnitState.STOPPED
         and fields.get("RUNNING") == "false"
         and fields.get("CONTAINER_STATUS") in {"exited", "dead"}
-        and owner == recipe.deployment_id
+        and owned
         and identity_matches
-        else None
     )
-    unit_state = (
-        UnitState.FAILED
-        if launcher_failed
-        else UnitState.STARTING
-        if launcher_starting
-        else UnitState.RUNNING
-        if running
-        else UnitState.STOPPED
-    )
+    if launcher in {UnitState.FAILED, UnitState.STARTING}:
+        unit_state = launcher
+    else:
+        unit_state = UnitState.RUNNING if running else UnitState.STOPPED
+    if managed:
+        message = ""
+    elif running and identity_matches:
+        message = (
+            "reviewed cluster identity matches but the controller ownership "
+            "marker is missing or mismatched"
+        )
+    else:
+        message = (
+            "recognized cluster container ownership or identity does not match "
+            "the reviewed recipe"
+        )
+    # A worker rank serves no model list that could name its alias.
+    worker_alias = recipe.expected_alias if running and not is_head else None
     return NodeObservation(
         node_id=node_id,
         reachable=True,
         free_memory_bytes=parse_int(fields.get("MEM_AVAILABLE")),
         unit_state=unit_state,
-        deployment_id=recipe.deployment_id if managed and identity_matches else None,
-        active_alias=aliases[0]
-        if aliases
-        else (recipe.expected_alias if running and not is_head else None),
+        deployment_id=recipe.deployment_id if managed else None,
+        active_alias=aliases[0] if aliases else worker_alias,
         served_aliases=aliases,
         endpoint_healthy=fields.get("HEALTH_CODE") == "200",
-        managed=managed and identity_matches,
-        message=(
-            ""
-            if managed and identity_matches
-            else (
-                "reviewed cluster identity matches but the controller "
-                "ownership marker is missing or mismatched"
-            )
-            if running and identity_matches
-            else (
-                "recognized cluster container ownership or identity does not "
-                "match the reviewed recipe"
-            )
-        ),
+        managed=managed,
+        message=message,
         facts={
             "container": recipe.container_name,
             "container_status": fields.get("CONTAINER_STATUS"),
             "container_exit_code": parse_int(fields["CONTAINER_EXIT_CODE"])
             if fields.get("CONTAINER_EXIT_CODE")
             else None,
-            "exited_deployment_id": exited_deployment_id,
+            "exited_deployment_id": recipe.deployment_id if exited else None,
             "image": fields.get("IMAGE"),
             "image_id": fields.get("IMAGE_ID"),
             "expected_image_id": expected_image_id,
-            "environment_identity_matches": not identity.mismatch_keys,
-            "environment_mismatch_keys": identity.mismatch_keys,
-            "command_substituted_environment_keys": (identity.command_substituted_keys),
-            "command_flag_mismatch_keys": identity.command_flag_mismatch_keys,
+            "environment_identity_matches": not environment.mismatch_keys,
+            "environment_mismatch_keys": environment.mismatch_keys,
+            "command_substituted_environment_keys": (
+                environment.command_substituted_keys
+            ),
+            "command_flag_mismatch_keys": environment.command_flag_mismatch_keys,
             "static_identity_matches": static_identity_matches,
             "process_command": command,
             "identity_matches": identity_matches,
-            "ownership_matches": owner == recipe.deployment_id,
-            "launcher_failed": launcher_failed,
+            "ownership_matches": owned,
+            "launcher_failed": launcher is UnitState.FAILED,
             "launcher_unit": recipe.launcher_unit_name if reads_launcher else None,
             "swap_used_bytes": parse_int(fields.get("SWAP_USED")),
         },
+    )
+
+
+def _launcher_state(fields: Mapping[str, str]) -> UnitState:
+    """State of the oneshot launcher unit; ``STOPPED`` means that it succeeded."""
+    active = fields.get("LAUNCHER_ACTIVE")
+    result = fields.get("LAUNCHER_RESULT", "")
+    if active == "failed" or result not in {"", "success"}:
+        return UnitState.FAILED
+    if active != "active":
+        return UnitState.UNKNOWN
+    if fields.get("LAUNCHER_SUB") != "exited":
+        return UnitState.STARTING
+    return UnitState.STOPPED if result == "success" else UnitState.UNKNOWN
+
+
+def _launcher_only_observation(
+    node_id: str, recipe: ClusterScriptRecipe, launcher: UnitState
+) -> NodeObservation | None:
+    """Build the observation of an owned rank with a launcher but no container."""
+    if launcher not in {UnitState.FAILED, UnitState.STARTING}:
+        return None
+    failed = launcher is UnitState.FAILED
+    return NodeObservation(
+        node_id=node_id,
+        reachable=True,
+        free_memory_bytes=0,
+        unit_state=launcher,
+        deployment_id=recipe.deployment_id,
+        managed=True,
+        message="cluster launcher failed before containers became ready"
+        if failed
+        else "cluster launcher is starting",
+        facts={"launcher_failed": failed, "launcher_unit": recipe.launcher_unit_name},
     )
 
 
@@ -440,22 +434,21 @@ def _unit_state(active: str, sub: str, legacy_pid: int) -> UnitState:
 
 
 def _model_aliases(payload: str) -> tuple[str, ...]:
-    if not payload:
-        return ()
+    """Return the model ids of a ``/v1/models`` body."""
     try:
         value = json.loads(payload)
     except json.JSONDecodeError:
         return ()
     rows = value.get("data", []) if isinstance(value, dict) else []
-    aliases = []
-    for row in rows:
-        if isinstance(row, dict) and isinstance(row.get("id"), str):
-            aliases.append(row["id"])
-    return tuple(aliases)
+    return tuple(
+        row["id"]
+        for row in rows
+        if isinstance(row, dict) and isinstance(row.get("id"), str)
+    )
 
 
 def _foreign_endpoints(raw: str) -> dict[int, tuple[str, ...]]:
-    """Parse ``port=<base64 /v1/models body>`` pairs from the observe script."""
+    """Parse the ``port=<base64 /v1/models body>`` pairs of the unit probe."""
     endpoints: dict[int, tuple[str, ...]] = {}
     for item in raw.split():
         port, _, payload = item.partition("=")
@@ -484,9 +477,8 @@ def _foreign_workload_message(
 
 
 def _deployment_from_unit(unit: str) -> str | None:
-    prefix = "dgx-model-"
-    suffix = ".service"
-    if not unit.startswith(prefix) or not unit.endswith(suffix):
+    prefix, suffix = "dgx-model-", ".service"
+    if not (unit.startswith(prefix) and unit.endswith(suffix)):
         return None
     value = unit[len(prefix) : -len(suffix)]
     return value if DEPLOYMENT_ID_RE.fullmatch(value) else None

@@ -16,10 +16,18 @@ from __future__ import annotations
 import os
 import unittest
 from collections.abc import Callable
-from dataclasses import replace
 from pathlib import Path
 
-from controller.operations import DeploymentSpec, NodeAssignment
+from transport_specs import (
+    HEAD,
+    SINGLE,
+    WORKER,
+    cluster_recipe,
+    cluster_spec,
+    per_node_recipe,
+    unit_spec,
+)
+
 from controller.recipes.nodeops import SSHRecipeNodeOps
 from controller.runners.systemd_user import ScriptUnitRecipe, SystemdUserRunner
 from controller.transport.base import CanaryRequest, copy_prompt
@@ -56,105 +64,20 @@ class RecordingExecutor:
         return "".join(parts) + "### end\n"
 
 
-def _cluster_recipe(**changes) -> ClusterScriptRecipe:
-    recipe = ClusterScriptRecipe(
-        profile_id="cluster-profile",
-        deployment_id="dep-cluster-profile",
-        node_ids=("spark-1", "spark-2"),
-        control_node_id="spark-1",
-        start_script_path="/recipes/start vllm.sh",
-        stop_script_path="/recipes/stop.sh",
-        start_sha256="a" * 64,
-        stop_sha256="b" * 64,
-        working_directory="/recipes",
-        environment_path="/recipes/.env",
-        required_environment={
-            "MAX_MODEL_LEN": "1048576",
-            "EXTRA_ARGS": "--note 'quoted $value'",
-            "VLLM_HEAD_IMAGE_ID": "sha256:" + "1" * 64,
-        },
-        expected_recipe_commit="abc123",
-        image_digest="registry/image@sha256:" + "c" * 64,
-        container_name="cluster-vllm-1",
-        endpoint_port=8888,
-        health_path="/health",
-        models_path="/v1/models",
-        expected_alias="cluster-model",
-        required_command_fragments=("/usr/local/bin/vllm", "--max-model-len"),
-    )
-    return replace(recipe, **changes) if changes else recipe
-
-
-def _per_node_recipe() -> ClusterScriptRecipe:
-    return _cluster_recipe(
-        launch_mode="per-node",
-        node_environment={
-            "spark-1": {"NODE_RANK": "0", "VLLM_HOST_IP": "198.51.100.1"},
-            "spark-2": {"NODE_RANK": "1", "VLLM_HOST_IP": "198.51.100.2"},
-        },
-    )
-
-
-def _cluster_spec() -> DeploymentSpec:
-    return DeploymentSpec(
-        deployment_id="dep-cluster-profile",
-        profile_id="cluster-profile",
-        expected_alias="cluster-model",
-        assignments=(
-            NodeAssignment("spark-1", "head"),
-            NodeAssignment("spark-2", "worker"),
-        ),
-        profile={
-            "deployment_mode": "shared-vllm",
-            "artifact": {
-                "required_files": ["/models/a b.safetensors", "/models/index.json"],
-                "manifest_sha256": "d" * 64,
-            },
-            "safety": {"maximum_swap_used_bytes": 1024},
-        },
-        startup_timeout_seconds=900,
-        stop_timeout_seconds=120,
-    )
-
-
-def _unit_spec() -> DeploymentSpec:
-    return DeploymentSpec(
-        deployment_id="production",
-        profile_id="example-profile",
-        expected_alias="example-model",
-        assignments=(NodeAssignment("spark-1"),),
-        minimum_free_memory_bytes=16 * 1024**3,
-        profile={
-            "runner": {
-                "script_id": "example",
-                "script_path": "/home/operator/load example.sh",
-                "expected_sha256": "e" * 64,
-                "expected_mode": "0644",
-                "expected_size_bytes": 10,
-            },
-            "artifact": {
-                "primary_path": "/models/example-00001.gguf",
-                "primary_size_bytes": 20,
-                "required_files": ["/models/example-00001.gguf", "/models/x'y.gguf"],
-            },
-            "runtime": {
-                "executable_path": "/opt/llama-server",
-                "build_revision": "10036",
-                "build_commit": "3dafb585f",
-            },
-            "safety": {"maximum_swap_used_bytes": 1024 * 1024**2},
-        },
-    )
-
-
 def _transport(
-    executor: RecordingExecutor,
-    *recipes: ClusterScriptRecipe,
-    runner: SystemdUserRunner | None = None,
+    executor: RecordingExecutor, *recipes: ClusterScriptRecipe
 ) -> ManagedSSHTransport:
+    runner = SystemdUserRunner(
+        executor,  # type: ignore[arg-type]
+        {
+            "example": ScriptUnitRecipe(
+                "example", "/home/operator/load example.sh", "e" * 64, 60
+            )
+        },
+    )
     return ManagedSSHTransport(
         executor,  # type: ignore[arg-type]
-        runner or _runner(executor),
+        runner,
         {
             "spark-1": ManagedSSHNode(
                 "spark-1", "192.0.2.10", probe_port_range=(8000, 8999)
@@ -170,15 +93,12 @@ def _transport(
     )
 
 
-def _runner(executor: RecordingExecutor) -> SystemdUserRunner:
-    return SystemdUserRunner(
-        executor,  # type: ignore[arg-type]
-        {
-            "example": ScriptUnitRecipe(
-                "example", "/home/operator/load example.sh", "e" * 64, 60
-            )
-        },
-    )
+def _head_script(executor: RecordingExecutor) -> ManagedSSHTransport:
+    return _transport(executor, cluster_recipe())
+
+
+def _per_node(executor: RecordingExecutor) -> ManagedSSHTransport:
+    return _transport(executor, per_node_recipe())
 
 
 _FAILED = SSHExecution(1, "", "launch refused")
@@ -186,95 +106,69 @@ _FAILED = SSHExecution(1, "", "launch refused")
 
 def _scenarios() -> dict[str, Callable[[RecordingExecutor], object]]:
     canary = CanaryRequest(120, 16, 'Reply with OK. It\'s "$(true)"; `x`')
+    copied = ("x = f(a[0])", "y = '$(b)'")
+    copy = CanaryRequest(300, 3000, copy_prompt(copied))
+    cluster, unit = cluster_spec(), unit_spec()
     return {
         "observe_plain_node": lambda ex: _transport(ex).observe("spark-2"),
-        "observe_head_script_head": lambda ex: _transport(
-            ex, _cluster_recipe()
-        ).observe("spark-1"),
-        "observe_head_script_worker": lambda ex: _transport(
-            ex, _cluster_recipe()
-        ).observe("spark-2"),
-        "observe_per_node_worker": lambda ex: _transport(
-            ex, _per_node_recipe()
-        ).observe("spark-2"),
-        "preflight_unit": lambda ex: _transport(ex).preflight(
-            "spark-1", _unit_spec(), NodeAssignment("spark-1")
+        "observe_head_script_head": lambda ex: _head_script(ex).observe("spark-1"),
+        "observe_head_script_worker": lambda ex: _head_script(ex).observe("spark-2"),
+        "observe_per_node_worker": lambda ex: _per_node(ex).observe("spark-2"),
+        "preflight_unit": lambda ex: _transport(ex).preflight("spark-1", unit, SINGLE),
+        "preflight_cluster_head": lambda ex: _head_script(ex).preflight(
+            "spark-1", cluster, HEAD
         ),
-        "preflight_cluster_head": lambda ex: _transport(
-            ex, _cluster_recipe()
-        ).preflight("spark-1", _cluster_spec(), NodeAssignment("spark-1", "head")),
-        "preflight_cluster_worker": lambda ex: _transport(
-            ex, _cluster_recipe()
-        ).preflight("spark-2", _cluster_spec(), NodeAssignment("spark-2", "worker")),
-        "preflight_per_node_worker": lambda ex: _transport(
-            ex, _per_node_recipe()
-        ).preflight("spark-2", _cluster_spec(), NodeAssignment("spark-2", "worker")),
-        "start_unit": lambda ex: _transport(ex).start(
-            "spark-1", _unit_spec(), NodeAssignment("spark-1")
+        "preflight_cluster_worker": lambda ex: _head_script(ex).preflight(
+            "spark-2", cluster, WORKER
         ),
+        "preflight_per_node_worker": lambda ex: _per_node(ex).preflight(
+            "spark-2", cluster, WORKER
+        ),
+        "start_unit": lambda ex: _transport(ex).start("spark-1", unit, SINGLE),
         "start_head_script": lambda ex: [
-            _transport(ex, _cluster_recipe()).start(
-                "spark-2", _cluster_spec(), NodeAssignment("spark-2", "worker")
-            ),
-            _transport(ex, _cluster_recipe()).start(
-                "spark-1", _cluster_spec(), NodeAssignment("spark-1", "head")
-            ),
+            _head_script(ex).start("spark-2", cluster, WORKER),
+            _head_script(ex).start("spark-1", cluster, HEAD),
         ],
-        "start_head_script_launch_fails": lambda ex: _transport(
-            ex, _cluster_recipe()
-        ).start("spark-1", _cluster_spec(), NodeAssignment("spark-1", "head")),
-        "start_per_node_worker": lambda ex: _transport(ex, _per_node_recipe()).start(
-            "spark-2", _cluster_spec(), NodeAssignment("spark-2", "worker")
+        "start_head_script_launch_fails": lambda ex: _head_script(ex).start(
+            "spark-1", cluster, HEAD
         ),
-        "start_per_node_launch_fails": lambda ex: _transport(
-            ex, _per_node_recipe()
-        ).start("spark-2", _cluster_spec(), NodeAssignment("spark-2", "worker")),
+        "start_per_node_worker": lambda ex: _per_node(ex).start(
+            "spark-2", cluster, WORKER
+        ),
+        "start_per_node_launch_fails": lambda ex: _per_node(ex).start(
+            "spark-2", cluster, WORKER
+        ),
         "stop_unit": lambda ex: [
-            _transport(ex).stop("spark-1", "production", timeout_seconds=30),
+            _transport(ex).stop("spark-1", unit.deployment_id, timeout_seconds=30),
             _transport(ex).stop(
-                "spark-1", "production", timeout_seconds=7.5, force=True
+                "spark-1", unit.deployment_id, timeout_seconds=7.5, force=True
             ),
         ],
         "stop_head_script": lambda ex: [
-            _transport(ex, _cluster_recipe()).stop(
-                "spark-2", "dep-cluster-profile", timeout_seconds=120
-            ),
-            _transport(ex, _cluster_recipe()).stop(
-                "spark-1", "dep-cluster-profile", timeout_seconds=120
-            ),
+            _head_script(ex).stop(node_id, cluster.deployment_id, timeout_seconds=120)
+            for node_id in ("spark-2", "spark-1")
         ],
-        "stop_per_node": lambda ex: _transport(ex, _per_node_recipe()).stop(
-            "spark-2", "dep-cluster-profile", timeout_seconds=5
+        "stop_per_node": lambda ex: _per_node(ex).stop(
+            "spark-2", cluster.deployment_id, timeout_seconds=5
         ),
-        "recover_head_script": lambda ex: _transport(ex, _cluster_recipe()).recover(
-            _cluster_spec()
+        "recover_head_script": lambda ex: _head_script(ex).recover(cluster),
+        "recover_per_node": lambda ex: _per_node(ex).recover(cluster),
+        "canary_cluster": lambda ex: _head_script(ex).completion_canary(
+            "spark-1", cluster, canary
         ),
-        "recover_per_node": lambda ex: _transport(ex, _per_node_recipe()).recover(
-            _cluster_spec()
-        ),
-        "canary_cluster": lambda ex: _transport(
-            ex, _cluster_recipe()
-        ).completion_canary("spark-1", _cluster_spec(), canary),
         "canary_unit": lambda ex: _transport(ex).completion_canary(
-            "spark-1", _unit_spec(), canary
+            "spark-1", unit, canary
         ),
         "logs": lambda ex: [
-            _transport(ex, _cluster_recipe()).logs(
-                "spark-2", "dep-cluster-profile", limit=900
-            ),
-            _transport(ex).logs("spark-1", "production", cursor="x", limit=0),
+            _head_script(ex).logs("spark-2", cluster.deployment_id, limit=900),
+            _transport(ex).logs("spark-1", unit.deployment_id, cursor="x", limit=0),
         ],
         "serving_evidence": lambda ex: [
-            _transport(ex, _cluster_recipe()).metrics("spark-1", _cluster_spec()),
-            _transport(ex).metrics("spark-1", _unit_spec()),
+            _head_script(ex).metrics("spark-1", cluster),
+            _transport(ex).metrics("spark-1", unit),
             _transport(ex).kernel_faults("spark-1", 900),
             _transport(ex).kernel_faults("spark-1", 50, since=1_765_180_800),
-            _transport(ex, _cluster_recipe()).copy_probe(
-                "spark-1",
-                _cluster_spec(),
-                CanaryRequest(300, 3000, copy_prompt(("x = f(a[0])", "y = '$(b)'"))),
-                ("x = f(a[0])", "y = '$(b)'"),
-            ),
+            _head_script(ex).copy_probe("spark-1", cluster, copy, copied),
         ],
     }
 

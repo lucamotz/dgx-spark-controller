@@ -14,10 +14,7 @@ from collections.abc import Iterable
 
 
 def parse_key_values(items: Iterable[str]) -> dict[str, str]:
-    """Split each item on its first ``=``; items without a key are skipped.
-
-    A repeated key keeps its last value.
-    """
+    """Split each item on its first ``=``; a repeated key keeps its last value."""
     fields: dict[str, str] = {}
     for item in items:
         key, separator, value = item.partition("=")
@@ -27,14 +24,11 @@ def parse_key_values(items: Iterable[str]) -> dict[str, str]:
 
 
 def parse_fields(text: str) -> dict[str, str]:
-    """Parse newline-delimited ``KEY=VALUE`` script output."""
     return parse_key_values(text.splitlines())
 
 
 def decode_b64(value: str) -> str:
     """Decode one base64 field as UTF-8 text, or return ``""`` if malformed."""
-    if not value:
-        return ""
     try:
         return base64.b64decode(value, validate=True).decode("utf-8", errors="replace")
     except (ValueError, UnicodeError):
@@ -42,7 +36,7 @@ def decode_b64(value: str) -> str:
 
 
 def parse_int(value: str | None) -> int:
-    """Read a numeric field, truncating any fraction; missing or non-numeric is 0."""
+    """Read a number without its fraction; a missing or malformed one is 0."""
     try:
         return int(float(value or "0"))
     except ValueError:

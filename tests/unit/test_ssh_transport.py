@@ -18,17 +18,22 @@ class SSHTransportTests(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory()
         self.root = Path(self.temporary.name)
+        self.key = self.root / "spark key"
+        self.key.write_text("not-a-real-private-key")
 
     def tearDown(self) -> None:
         self.temporary.cleanup()
 
-    def node(self, key_path: str) -> SSHNode:
-        return SSHNode("spark-1", "192.0.2.10", "operator", key_path, 7)
+    def executor(self, *node_ids: str) -> SSHExecutor:
+        return SSHExecutor(
+            {
+                node_id: SSHNode(node_id, "192.0.2.10", "operator", str(self.key), 7)
+                for node_id in node_ids or ("spark-1",)
+            }
+        )
 
     def test_command_is_argument_array_and_remote_script_is_stdin(self) -> None:
-        key = self.root / "spark key"
-        key.write_text("not-a-real-private-key")
-        executor = SSHExecutor({"spark-1": self.node(str(key))})
+        executor = self.executor()
         with patch(
             "controller.transport.ssh.subprocess.run",
             return_value=CompletedProcess([], 0, "ready\n", ""),
@@ -39,11 +44,12 @@ class SSHTransportTests(unittest.TestCase):
         self.assertTrue(result.ok)
         command = run.call_args.args[0]
         self.assertEqual(command[-2:], ["operator@192.0.2.10", "bash -s"])
-        self.assertEqual(command[command.index("-i") + 1], str(key))
+        self.assertEqual(command[command.index("-i") + 1], str(self.key))
         self.assertEqual(run.call_args.kwargs["input"], "printf '%s\\n' ready\n")
 
     def test_unknown_node_and_missing_key_fail_before_subprocess(self) -> None:
-        executor = SSHExecutor({"spark-1": self.node(str(self.root / "missing"))})
+        executor = self.executor()
+        self.key.unlink()
         with patch("controller.transport.ssh.subprocess.run") as run:
             with self.assertRaisesRegex(SSHExecutionError, "unknown configured node"):
                 executor.run_script("spark-2", "true\n", timeout_seconds=1)
@@ -54,9 +60,6 @@ class SSHTransportTests(unittest.TestCase):
         run.assert_not_called()
 
     def test_remote_failure_is_actionable_when_checking(self) -> None:
-        key = self.root / "key"
-        key.write_text("x")
-        executor = SSHExecutor({"spark-1": self.node(str(key))})
         with (
             patch(
                 "controller.transport.ssh.subprocess.run",
@@ -64,12 +67,9 @@ class SSHTransportTests(unittest.TestCase):
             ),
             self.assertRaisesRegex(SSHExecutionError, "script hash mismatch"),
         ):
-            executor.run_script("spark-1", "false\n", timeout_seconds=5, check=True)
-
-    def executor(self) -> SSHExecutor:
-        key = self.root / "key"
-        key.write_text("x")
-        return SSHExecutor({"spark-1": self.node(str(key))})
+            self.executor().run_script(
+                "spark-1", "false\n", timeout_seconds=5, check=True
+            )
 
     def test_reverse_tunnel_binds_node_loopback_and_ends_with_stdin(self) -> None:
         executor = self.executor()
@@ -144,14 +144,7 @@ class SSHTransportTests(unittest.TestCase):
         self.assertNotIn("hunter2", rendered)
 
     def test_pipeline_streams_between_nodes_and_stops_on_request(self) -> None:
-        key = self.root / "key"
-        key.write_text("x")
-        executor = SSHExecutor(
-            {
-                node_id: SSHNode(node_id, host, "operator", str(key), 7)
-                for node_id, host in (("head", "192.0.2.10"), ("worker", "192.0.2.11"))
-            }
-        )
+        executor = self.executor("head", "worker")
         bin_dir = self.root / "bin"
         bin_dir.mkdir()
         # Run the remote command locally, as the node's login shell would.
@@ -159,19 +152,24 @@ class SSHTransportTests(unittest.TestCase):
         (bin_dir / "ssh").chmod(0o755)
         received = self.root / "received"
         save = f"cat > {shlex.quote(str(received))}"
+        # Reads everything first, so that SIGPIPE cannot stop the stage before it.
+        fail = "cat > /dev/null; exit 4"
         with patch.dict("os.environ", {"PATH": f"{bin_dir}:{os.environ['PATH']}"}):
             for stages, data, expected in (
-                ((("head", "tr a-z A-Z"), ("worker", save)), b"image", (True, "IMAGE")),
-                ((("head", "exit 3"), ("worker", save)), b"", (False, "")),
-                ((("head", "cat"), ("worker", "exit 4")), b"image", (False, "")),
-                ((("head", save),), b"context", (True, "context")),
+                ((("head", "tr a-z A-Z"), ("worker", save)), b"image", (0, "IMAGE")),
+                ((("head", "exit 3"), ("worker", save)), b"", (3, "")),
+                ((("head", "cat"), ("worker", fail)), b"image", (4, "")),
+                ((("head", "cat; exit 3"), ("worker", fail)), b"image", (3, "")),
+                ((("head", save),), b"context", (0, "context")),
             ):
                 received.write_text("")
                 with self.subTest(stages=stages):
                     result = executor.pipeline(
                         stages, data=data, timeout_seconds=10, stop=lambda: False
                     )
-                    self.assertEqual(expected, (result.ok, received.read_text()))
+                    self.assertEqual(
+                        expected, (result.returncode, received.read_text())
+                    )
             started = time.monotonic()
             with self.assertRaisesRegex(SSHExecutionError, "stopped"):
                 executor.pipeline(

@@ -3,11 +3,10 @@
 
 """Fixed remote scripts that start and stop the Docker ranks of a cluster recipe.
 
-The recipe's own start and stop scripts stay the source of truth for launch
-flags; each is re-verified on the node (readable, Bash syntax, reviewed
-SHA-256) immediately before it runs. The controller itself only renders a
-private environment overlay beside the operator ``.env`` and one ownership
-marker per rank.
+The recipe's own start and stop scripts hold the launch flags and are verified
+on the node immediately before they run. The controller adds only a private
+environment overlay beside the operator's ``.env`` and one ownership marker per
+rank.
 """
 
 from __future__ import annotations
@@ -16,14 +15,13 @@ import shlex
 
 from controller.transport.managed_config import ClusterScriptRecipe
 
-# Shell expressions of the ownership-marker directories; the observation probe
-# reads exactly what these scripts write.
+# Shell expressions; the observation probe reads the markers from here, too.
 MARKER_ROOT = "${XDG_STATE_HOME:-$HOME/.local/state}/dgx-controller"
 LEGACY_MARKER_ROOT = "${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/dgx-controller"
 
 
 def environment_overlay_script(recipe: ClusterScriptRecipe, node_id: str) -> str:
-    """Copy the operator environment and pin only profile-reviewed values."""
+    """Copy the operator's environment and set the values the profile pins."""
     replacements: list[str] = []
     for key, value in sorted(recipe.environment_for(node_id).items()):
         replacements.extend(
@@ -57,11 +55,7 @@ trap - EXIT HUP INT TERM
 
 
 def write_marker_script(recipe: ClusterScriptRecipe) -> str:
-    """Record controller ownership in persistent per-user state.
-
-    The marker lives under ``XDG_STATE_HOME`` so ownership survives the loss
-    of the runtime directory on logout or reboot.
-    """
+    """Record ownership where it survives a logout and a reboot."""
     return f"""set -eu
 umask 077
 root={MARKER_ROOT}
@@ -72,7 +66,7 @@ chmod 600 "$root/{recipe.marker_name}"
 
 
 def remove_marker_script(recipe: ClusterScriptRecipe) -> str:
-    """Remove the ownership marker, including one in the legacy runtime dir."""
+    """Remove the ownership marker, also from the legacy runtime directory."""
     return f"""set -u
 root={MARKER_ROOT}
 test ! -f "$root/{recipe.marker_name}" || unlink "$root/{recipe.marker_name}"
@@ -85,7 +79,7 @@ test ! -f "$legacy_root/{recipe.marker_name}" \\
 def launch_script(
     recipe: ClusterScriptRecipe, node_id: str, stop_timeout_seconds: float
 ) -> str:
-    """Start the pinned launcher as a durable unit once the overlay is proven."""
+    """Start the pinned script as a durable unit once the overlay is proven."""
     environment_checks = "\n".join(
         (
             f"grep -Fqx -- {shlex.quote(f'{key}={value}')} "
@@ -105,15 +99,15 @@ cd {shlex.quote(recipe.working_directory)}
 
 
 def launcher_reset_script(recipe: ClusterScriptRecipe) -> str:
-    """Stop a still-running launcher before the stop script runs."""
+    """Stop a launcher that still runs, before the stop script does."""
     return "set -u\n" + _launcher_reset_lines(recipe)
 
 
 def stop_script(recipe: ClusterScriptRecipe) -> str:
-    """Run the pinned stop script against the rendered (or base) environment."""
+    """Run the pinned stop script with the rendered environment."""
     if recipe.per_node:
-        # A rank whose start failed before its overlay was rendered still has
-        # the installed base environment, which names the exact container.
+        # A rank whose start failed before its overlay existed still has the
+        # installed base environment, which names the exact container.
         environment_lines = (
             f"env_file={shlex.quote(recipe.managed_environment_path)}\n"
             'test -r "$env_file" || '
@@ -144,9 +138,9 @@ def container_logs_script(recipe: ClusterScriptRecipe, line_limit: int) -> str:
 
 
 def verified_script_prologue(script_path: str, sha256: str) -> str:
-    """Stop the script unless ``script_path`` is readable, valid Bash and pinned.
+    """End the script unless ``script_path`` is readable, valid Bash and pinned.
 
-    The lines set ``script_path`` for the caller's launch line.
+    The caller's launch line uses the ``$script_path`` set here.
     """
     return (
         "set -eu\n"

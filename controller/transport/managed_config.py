@@ -3,8 +3,7 @@
 
 """Validated node and cluster-recipe settings of the managed SSH transport.
 
-Both records are built from reviewed configuration at startup; every value
-that reaches a remote script is validated here first.
+Both records are built from reviewed configuration at startup.
 """
 
 from __future__ import annotations
@@ -14,10 +13,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
+from controller.domain import LaunchMode
+
 DEPLOYMENT_ID_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,52}\Z")
-PROJECT_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\Z")
-HEAD_SCRIPT_LAUNCH = "head-script"
-PER_NODE_LAUNCH = "per-node"
+_CONTAINER_NAME_RE = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}\Z")
 
 
 @dataclass(frozen=True)
@@ -47,13 +46,13 @@ class ClusterScriptRecipe:
     models_path: str
     expected_alias: str
     required_command_fragments: tuple[str, ...]
-    launch_mode: str = HEAD_SCRIPT_LAUNCH
+    launch_mode: str = LaunchMode.HEAD_SCRIPT.value
     node_environment: Mapping[str, Mapping[str, str]] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         if not DEPLOYMENT_ID_RE.fullmatch(self.deployment_id):
             raise ValueError("invalid fixed cluster deployment id")
-        if self.launch_mode not in {HEAD_SCRIPT_LAUNCH, PER_NODE_LAUNCH}:
+        if self.launch_mode not in {mode.value for mode in LaunchMode}:
             raise ValueError("unsupported cluster launch mode")
         minimum_nodes = 1 if self.per_node else 2
         if (
@@ -66,19 +65,21 @@ class ClusterScriptRecipe:
             )
         if self.per_node and set(self.node_environment) != set(self.node_ids):
             raise ValueError("per-node recipes need one environment overlay per node")
-        if not PROJECT_NAME_RE.fullmatch(self.container_name):
+        if not _CONTAINER_NAME_RE.fullmatch(self.container_name):
             raise ValueError("invalid cluster container name")
 
     @property
     def per_node(self) -> bool:
         """Whether the controller starts every rank itself (generated recipes)."""
-        return self.launch_mode == PER_NODE_LAUNCH
+        return self.launch_mode == LaunchMode.PER_NODE.value
 
     def environment_for(self, node_id: str) -> dict[str, str]:
-        """Profile-wide values plus this node's rank overlay, as rendered remotely."""
-        values = dict(self.required_environment)
-        values.update(self.node_environment.get(node_id, {}))
-        return values
+        """Return the profile-wide values plus this node's rank overlay."""
+        return {**self.required_environment, **self.node_environment.get(node_id, {})}
+
+    def nodes_started_from(self, node_id: str) -> tuple[str, ...]:
+        """The nodes whose ranks one launch on ``node_id`` starts."""
+        return (node_id,) if self.per_node else self.node_ids
 
     @property
     def marker_name(self) -> str:
@@ -86,18 +87,18 @@ class ClusterScriptRecipe:
 
     @property
     def managed_environment_path(self) -> str:
-        """Private recipe environment rendered from the reviewed profile."""
+        """The rendered environment file, beside the operator's own."""
         return f"{self.working_directory}/.env.dgx-controller-{self.profile_id}"
 
     @property
     def launcher_unit_name(self) -> str:
-        """Stable remote unit that owns one in-flight cluster launcher."""
+        """The unit that runs the start script and records its result."""
         return f"dgx-cluster-{self.deployment_id}.service"
 
 
 @dataclass(frozen=True)
 class ManagedSSHNode:
-    """Observed-service settings for one configured Spark."""
+    """The single-node endpoint observed on one configured node."""
 
     id: str
     management_address: str
@@ -105,8 +106,8 @@ class ManagedSSHNode:
     health_path: str = "/health"
     models_path: str = "/v1/models"
     legacy_process_pattern: str = "build/bin/llama-server -m"
-    # Listening ports in this inclusive range are asked for /v1/models so an
-    # inference server the controller did not start is named, not just counted.
+    # Inclusive range asked for /v1/models, so that an inference server the
+    # controller did not start is named, not just counted.
     probe_port_range: tuple[int, int] | None = None
 
     def __post_init__(self) -> None:
@@ -129,7 +130,6 @@ class ManagedSSHNode:
 
 
 def required_mapping(value: Mapping[str, Any], key: str) -> Mapping[str, Any]:
-    """Return one object of a projected profile, failing closed if absent."""
     result = value.get(key)
     if not isinstance(result, Mapping):
         raise ValueError(f"deployment profile is missing object {key!r}")
@@ -137,7 +137,6 @@ def required_mapping(value: Mapping[str, Any], key: str) -> Mapping[str, Any]:
 
 
 def required_string(value: Mapping[str, Any], key: str) -> str:
-    """Return one non-empty string of a projected profile, failing closed."""
     result = value.get(key)
     if not isinstance(result, str) or not result:
         raise ValueError(f"deployment profile is missing string {key!r}")

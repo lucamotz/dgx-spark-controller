@@ -1,12 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Exact identity checks of a recognized vLLM container's command and environment.
+"""Exact identity checks of a vLLM container's command and environment.
 
-A cluster container is adopted only when its effective vLLM argv and its
-environment carry the reviewed recipe values. Matching works on whole argv
-tokens after the one reviewed executable, so a substring, a decoy ``echo`` or a
-comment can never satisfy a check.
+A container is adopted only when both carry the reviewed recipe values.
+Matching works on whole argv tokens after the one reviewed executable, so a
+substring, a decoy ``echo`` or a comment can never satisfy a check.
 """
 
 from __future__ import annotations
@@ -43,11 +42,9 @@ IDENTITY_ENVIRONMENT_KEYS = (
     "FLASHINFER_AUTOTUNE",
 )
 
-# Docker Compose can consume these recipe variables while rendering
-# Config.Cmd, so they may be absent from Config.Env even though their
-# effective values remain fixed in the container identity. Only fall back to
-# the rendered command when the variable is absent; an explicitly conflicting
-# environment value must still fail closed.
+# Docker Compose can substitute these variables into Config.Cmd and leave them
+# out of Config.Env. The command proves the value only when the variable is
+# absent; a conflicting environment value must still fail closed.
 COMMAND_SUBSTITUTED_ENVIRONMENT_FLAGS = {
     "MAX_MODEL_LEN": "--max-model-len",
     "MAX_NUM_SEQS": "--max-num-seqs",
@@ -60,7 +57,7 @@ COMMAND_SUBSTITUTED_ENVIRONMENT_FLAGS = {
 
 @dataclass(frozen=True)
 class EnvironmentIdentity:
-    """How a container's environment and argv compare with reviewed values."""
+    """The reviewed environment keys that a container proves or contradicts."""
 
     command_substituted_keys: tuple[str, ...]
     mismatch_keys: tuple[str, ...]
@@ -120,9 +117,7 @@ def environment_identity(
 
 
 def container_environment(payload: str) -> dict[str, str]:
-    """Decode Docker's JSON environment list without retaining it in observations."""
-    if not payload:
-        return {}
+    """Parse Docker's JSON environment list; an observation never retains it."""
     try:
         values = json.loads(payload)
     except json.JSONDecodeError:
@@ -133,7 +128,7 @@ def container_environment(payload: str) -> dict[str, str]:
 
 
 def effective_vllm_arguments(payload: str) -> list[str] | None:
-    """Return tokens after the one reviewed absolute vLLM executable."""
+    """Return the argv after the one reviewed executable, up to a shell operator."""
     if not payload:
         return None
     try:
@@ -149,28 +144,21 @@ def effective_vllm_arguments(payload: str) -> list[str] | None:
             lexer = shlex.shlex(part, posix=True, punctuation_chars=";&|")
             lexer.whitespace_split = True
             lexer.commenters = "#"
-            part_tokens = list(lexer)
+            tokens.extend(lexer)
         except ValueError:
             return None
-        tokens.extend(part_tokens)
-
-    # Ignore setup commands, diagnostics, and comments before the final
-    # executable. The reviewed recipes invoke vLLM by absolute path.
-    executable_positions = [
-        index for index, token in enumerate(tokens) if token == VLLM_EXECUTABLE
-    ]
-    if len(executable_positions) != 1:
+    if tokens.count(VLLM_EXECUTABLE) != 1:
         return None
-    arguments = tokens[executable_positions[0] + 1 :]
-    shell_controls = {";", "&", "&&", "|", "||"}
+    arguments = tokens[tokens.index(VLLM_EXECUTABLE) + 1 :]
+    shell_operators = {";", "&", "&&", "|", "||"}
     for index, token in enumerate(arguments):
-        if token in shell_controls:
+        if token in shell_operators:
             return arguments[:index]
     return arguments
 
 
 def command_has_exact_tokens(payload: str, required_tokens: tuple[str, ...]) -> bool:
-    """Require every identity fragment as a complete effective argv token."""
+    """Require every token in order, and each flag's value as its only value."""
     arguments = effective_vllm_arguments(payload)
     if arguments is None:
         return False

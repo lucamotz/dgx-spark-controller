@@ -1,12 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Deterministic in-memory ``NodeTransport`` for lifecycle and failure tests.
+"""Deterministic in-memory ``NodeTransport`` for tests and the simulated mode.
 
-It models enough node reality to prove the controller invariants: a model consumes
-memory, an endpoint can be healthy with the wrong alias, and an unmanaged process
-is visible but never eligible for a generic stop.  No timers or subprocesses are
-used; delayed readiness advances on successive observations.
+A model consumes memory, and an endpoint can be healthy with the wrong alias.
+``stop`` checks only the deployment id: refusing an unmanaged process is the
+orchestrator's task. Without timers, a delayed readiness advances on successive
+observations.
 """
 
 from __future__ import annotations
@@ -34,7 +34,7 @@ from controller.transport.base import (
 
 @dataclass
 class FakeNode:
-    """Mutable fake-node fixture with explicit, opt-in fault injection fields."""
+    """The state of one node; a test sets the fields that inject a fault."""
 
     node_id: str
     baseline_free_memory_bytes: int = 64 * 1024 * 1024 * 1024
@@ -66,8 +66,6 @@ class FakeNode:
 
 
 class FakeNodeTransport:
-    """A transport fixture whose public fault fields are intentionally test-friendly."""
-
     def __init__(self, nodes: Mapping[str, FakeNode] | Sequence[str]) -> None:
         if isinstance(nodes, Mapping):
             self.nodes = dict(nodes)
@@ -78,7 +76,6 @@ class FakeNodeTransport:
         self.calls: list[tuple[str, str, str]] = []
 
     def node(self, node_id: str) -> FakeNode:
-        """Return a fixture node for deliberate test setup."""
         try:
             return self.nodes[node_id]
         except KeyError as error:
@@ -94,7 +91,7 @@ class FakeNodeTransport:
         managed: bool = True,
         endpoint_healthy: bool = True,
     ) -> None:
-        """Place a running process on a fake node without going through start."""
+        """Place a running process on a node without going through ``start``."""
         node = self.node(node_id)
         node.active_deployment_id = deployment_id
         node.active_alias = alias
@@ -156,11 +153,9 @@ class FakeNodeTransport:
     ) -> Sequence[PreflightCheck]:
         node = self.node(node_id)
         self.calls.append(("preflight", node_id, spec.deployment_id))
-        required_memory = int(spec.profile.get("required_memory_bytes", 0))
-        required_free = max(spec.minimum_free_memory_bytes, required_memory)
-        # A managed deployment selected for replacement is intentionally still
-        # consuming memory during static preflight.  The orchestrator validates
-        # actual free memory only after its targeted stop has been proven.
+        required_free = max(spec.minimum_free_memory_bytes, _required_memory(spec))
+        # A managed deployment about to be replaced still holds its memory; the
+        # orchestrator checks the free memory after its targeted stop.
         deferred_for_managed_conflict = bool(node.active_deployment_id and node.managed)
         checks = [
             PreflightCheck(
@@ -212,7 +207,7 @@ class FakeNodeTransport:
             return CommandResult(
                 False, "another deployment is still active", "conflicting_deployment"
             )
-        required_memory = int(spec.profile.get("required_memory_bytes", 0))
+        required_memory = _required_memory(spec)
         if node.free_memory_bytes < required_memory:
             return CommandResult(
                 False, "insufficient free memory", "insufficient_memory"
@@ -364,12 +359,6 @@ class FakeNodeTransport:
     def kernel_faults(
         self, node_id: str, limit: int, since: int | None = None
     ) -> LogChunk:
-        """Read ``kernel_log``.
-
-        With ``since``, a line stamped with an earlier ISO time, the way
-        ``journalctl -o short-iso`` stamps it, is left out; an unstamped line
-        counts as logged now.
-        """
         node = self.node(node_id)
         if not node.reachable:
             return LogChunk(("kernel log retrieval failed: simulated SSH loss",), None)
@@ -381,7 +370,12 @@ class FakeNodeTransport:
         return LogChunk(tuple(lines[-limit:]), None)
 
 
+def _required_memory(spec: DeploymentSpec) -> int:
+    return int(spec.profile.get("required_memory_bytes", 0))
+
+
 def _logged_at(line: str) -> float:
+    """Read the ``journalctl -o short-iso`` stamp; a line without one is new."""
     try:
         return datetime.fromisoformat(line.split(" ", 1)[0]).timestamp()
     except ValueError:
