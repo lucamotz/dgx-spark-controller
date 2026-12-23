@@ -460,14 +460,18 @@ def interpret_probe(target: SSHTarget, stdout: str) -> NodeIdentity:
     return replace(identity, warnings=_onboarding_warnings(identity))
 
 
+# All pings run at once, so any number of peers fits the timeout. Each result is one
+# short write, which cannot mix with another. A ping ends by itself after two seconds,
+# so nothing keeps running on the node when the SSH session is lost.
 LINK_SCRIPT_TEMPLATE = """set -u
 for peer in {peers}; do
   if ping -c 2 -W 1 "$peer" >/dev/null 2>&1; then
     printf 'LINK %s ok\\n' "$peer"
   else
     printf 'LINK %s failed\\n' "$peer"
-  fi
+  fi &
 done
+wait
 """
 
 
@@ -479,7 +483,7 @@ def check_cluster_links(
     runner: Runner = subprocess.run,
 ) -> dict[str, bool]:
     """Ping peer cluster addresses from ``target``; a failed check reads as no link."""
-    addresses = [str(ipaddress.IPv4Address(peer)) for peer in peers[:16]]
+    addresses = [str(ipaddress.IPv4Address(peer)) for peer in peers]
     if not addresses:
         return {}
     results = dict.fromkeys(addresses, False)

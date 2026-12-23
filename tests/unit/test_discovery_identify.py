@@ -12,15 +12,18 @@ from __future__ import annotations
 
 import base64
 import shutil
+import socket
 import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from typing import Any
 
 from discovery_fakes import FakeRunner, printing_runner
 from harness import install_stubs
 
 from controller.discovery.identify import (
+    LINK_SCRIPT_TEMPLATE,
     PROBE_SCRIPT,
     SSHTarget,
     check_cluster_links,
@@ -159,6 +162,50 @@ class ProbeCommandTests(unittest.TestCase):
                     runner=FakeRunner({"ssh": answer}),
                 )
                 self.assertEqual(dict(zip(peers, (first_link, False, False))), links)
+
+
+class LinkScriptTests(unittest.TestCase):
+    """The real script in a local Bash with a stub ``ping``."""
+
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.env = {"PATH": f"{directory}:/usr/bin:/bin"}
+        # One second per ping: more than 30 in turn would exceed the timeout.
+        stub = 'sleep 1; case "${@: -1}" in *.3|*.40) exit 1;; esac'
+        install_stubs(Path(directory), {"ping": stub})
+
+    def test_one_session_checks_every_peer(self) -> None:
+        peers = [f"10.0.0.{i}" for i in range(1, 41)]
+        sessions = []
+
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess:
+            sessions.append(argv)
+            return subprocess.run(["bash", "-s"], env=self.env, **kwargs)
+
+        links = check_cluster_links(TARGET, peers, known_hosts_options=(), runner=run)
+        dead = {"10.0.0.3", "10.0.0.40"}
+        self.assertEqual({peer: peer not in dead for peer in peers}, links)
+        self.assertEqual(1, len(sessions))
+
+    def test_each_result_is_one_write(self) -> None:
+        """So results that are ready at the same time cannot mix within a line."""
+        peers = [f"10.0.0.{i}" for i in range(1, 9)]
+        # A datagram socket keeps the data of separate writes apart.
+        reader, writer = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        with reader, writer:
+            subprocess.run(
+                ["bash", "-s"],
+                input=LINK_SCRIPT_TEMPLATE.format(peers=" ".join(peers)).encode(),
+                stdout=writer,
+                env=self.env,
+                check=True,
+            )
+            reader.settimeout(5)
+            writes = {reader.recv(1024).decode() for _ in peers}
+        self.assertEqual(
+            {f"LINK {p} {'failed' if p == '10.0.0.3' else 'ok'}\n" for p in peers},
+            writes,
+        )
 
 
 class GPUContainerSupportTests(unittest.TestCase):
