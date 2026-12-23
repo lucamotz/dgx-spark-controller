@@ -126,7 +126,9 @@ of a generated profile is its provenance, for example
 
 The detail lists the phases of the operation's action, in the order the
 controller runs them (`OperationPhase`), and marks those the run has passed. A
-finished run's duration ends at its `updated_at`.
+finished run's duration ends at its `updated_at`. While the page is open, only
+the operator changes the selected run, by selecting or starting one. A run that
+begins while another page is open is selected.
 
 ### Updates
 
