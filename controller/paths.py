@@ -30,7 +30,7 @@ class AppPaths:
     config_dir: Path
     data_dir: Path
     log_dir: Path
-    home_dir: Path | None = None  # DGX_CONTROLLER_HOME, when it is set
+    home_dir: Path | None = None  # DGX_CONTROLLER_HOME as an absolute path, if set
 
     @property
     def nodes_file(self) -> Path:
@@ -139,7 +139,7 @@ def resolve_app_paths(
 
     override = environment.get("DGX_CONTROLLER_HOME", "").strip()
     if override:
-        root = Path(override).expanduser()
+        root = Path(override).expanduser().absolute()
         return AppPaths(
             config_dir=root / "config",
             data_dir=root / "data",

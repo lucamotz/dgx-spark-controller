@@ -68,13 +68,19 @@ def build_service_command(python: str, port: int) -> list[str]:
     return [python, "-m", "controller", "--host", LOOPBACK_HOST, "--port", str(port)]
 
 
-def build_child_environment(base: Mapping[str, str]) -> dict[str, str]:
+def build_child_environment(
+    base: Mapping[str, str], home_dir: Path | None
+) -> dict[str, str]:
     """Copy ``base`` and make the child exit when the launcher disappears."""
-    return {
+    environment = {
         **base,
         "DGX_CONTROLLER_EXIT_WITH_PARENT": "1",
         "PYTHONUNBUFFERED": "1",
     }
+    if home_dir is not None:
+        # The child has another working directory, where a relative home would differ.
+        environment["DGX_CONTROLLER_HOME"] = str(home_dir)
+    return environment
 
 
 # Loopback probes must never go through an HTTP proxy from the environment.
@@ -300,7 +306,7 @@ class LocalService:
                 process = self._popen(
                     self.command,
                     cwd=str(self._cwd),
-                    env=build_child_environment(self._environ),
+                    env=build_child_environment(self._environ, self._paths.home_dir),
                     stdin=subprocess.DEVNULL,
                     stdout=log,
                     stderr=subprocess.STDOUT,

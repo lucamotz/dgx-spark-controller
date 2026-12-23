@@ -18,8 +18,9 @@ The controller keeps per-user state in three directories, resolved by
 
 With `DGX_CONTROLLER_HOME=/some/dir` everything lives in
 `/some/dir/{config,data,logs}` instead, which is how tests and throwaway fake
-runs stay isolated. Relative XDG values are ignored. Directories are created
-with mode `0700`.
+runs stay isolated. A relative value counts from the directory the command is
+started in; `run.sh` and the macOS app change to the checkout first. Relative
+XDG values are ignored. Directories are created with mode `0700`.
 
 | File | Directory | Written by |
 | --- | --- | --- |

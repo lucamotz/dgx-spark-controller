@@ -23,6 +23,7 @@ is on the node, in the unit journal or the prepare status file.
 | Symptom or code | Cause | Fix |
 | --- | --- | --- |
 | `409 setup_required` | no `nodes.json`, or it failed validation | run Setup; if `setup.config_error` is set, fix the file it names and restart |
+| Setup is empty after an update | the launcher runs with a relative `DGX_CONTROLLER_HOME` | [use the old directory's absolute path](#setup-is-empty-after-an-update) |
 | `reload_pending` stays true | a load, unload, recover or reconcile is still running | wait; the reload happens when it finishes |
 | `scan_target_not_private`, `scan_target_too_large` | target outside the private ranges or larger than a /22 | enter the node's /24, or add the host by address |
 | scan finds nothing | different subnet, SSH not listening, a firewall, or a VPN interface | add the host by address or name; check `ssh <user>@<host>` from a terminal |
@@ -33,6 +34,25 @@ is on the node, in the unit journal or the prepare status file.
 | `ssh_key_permissions` | the private key is readable by others | `chmod 600 <key>` |
 | identify hangs or fails with a passphrase key | `BatchMode=yes` cannot prompt | use a key without a passphrase or load it into `ssh-agent` |
 | `node_not_identified` | identification is older than 30 minutes or the controller restarted | identify the node again, then save |
+
+### Setup is empty after an update
+
+This happens when you start the launcher with a relative
+`DGX_CONTROLLER_HOME`, for example `DGX_CONTROLLER_HOME=home`. Older versions
+kept only the log in the directory you started it in. The nodes, profiles and
+the journal were in the same relative directory below the checkout, or below
+`site-packages` for an installed package. The value now counts from the
+directory you start the launcher in.
+
+Your files are still there, and you need not move anything. Print the old
+directory with the Python that runs the controller; replace `home` with your
+value:
+
+```bash
+.venv/bin/python -c "import controller, pathlib; print(pathlib.Path(controller.__file__).parents[1] / 'home')"
+```
+
+Set `DGX_CONTROLLER_HOME` to that absolute path and start the launcher again.
 
 ### Identify warnings
 
