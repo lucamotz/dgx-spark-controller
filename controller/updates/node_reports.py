@@ -145,9 +145,12 @@ def parse_run_status(text: str) -> RunStatus:
 def parse_check(text: str) -> UpdateCheck:
     fields = parse_fields(text)
     if "ERROR" in fields:
+        code = reported_error_code(fields, "update_check_failed")
         raise UpdateNodeError(
-            reported_error_code(fields, "update_check_failed"),
-            "The node could not check for updates through the controller relay.",
+            code,
+            "The update helper on the node is still busy with an earlier run."
+            if code == "update_running"
+            else "The node could not check for updates through the controller relay.",
         )
     try:
         return UpdateCheck(

@@ -191,7 +191,7 @@ class ClusterUpdateTests(LifecycleTestCase):
 
     def test_a_node_whose_probe_fails_is_named_with_the_reason(self) -> None:
         facts = self.updates.facts
-        reason = "the node answered without a readable LINKS_EXPECTED"
+        reason = "Host key verification failed."
         self.updates.facts = lambda node_id: (
             NodeFacts(node_id, reachable=False, message=reason)
             if node_id == "node-b"
@@ -202,22 +202,30 @@ class ClusterUpdateTests(LifecycleTestCase):
 
         self.assertEqual(OperationState.FAILED, operation.state)
         self.assertEqual("node_unreachable", operation.error_code)
-        self.assertIn(f"node-b could not be read: {reason}", operation.error_message)
+        self.assertEqual(
+            f"The state of node-b could not be read: {reason}", operation.error_message
+        )
         self.assertNotIn("Install the update helper", operation.remediation)
         self.assertTrue(self.serving())
         self.assertReadable(operation)
 
-    def test_a_connection_lost_during_the_check_is_not_the_sources_fault(self) -> None:
-        def lose_connection(node_id):
-            raise UpdateNodeError("node_unreachable", "The SSH connection failed.")
+    def test_a_failed_check_gets_advice_that_fits_its_cause(self) -> None:
+        for code, advice in (
+            ("node_unreachable", "the connection to the node and the update source"),
+            ("update_check_failed", "free disk space and its apt sources"),
+            ("update_running", "Wait until"),
+            ("apt_update_failed", "Check the update source"),
+        ):
 
-        self.updates.check = lose_connection
+            def fail(node_id, code=code):
+                raise UpdateNodeError(code, "The check failed.")
 
-        operation = self.update()
-
-        self.assertEqual("node_unreachable", operation.error_code)
-        self.assertIn("connection to the node", operation.remediation)
-        self.assertReadable(operation)
+            self.updates.check = fail
+            with self.subTest(code):
+                operation = self.update()
+                self.assertEqual(code, operation.error_code)
+                self.assertIn(advice, operation.remediation)
+                self.assertReadable(operation)
 
     def test_install_that_cannot_start_still_restores(self) -> None:
         start_run = self.updates.start_run

@@ -247,6 +247,12 @@ class ParserTests(unittest.TestCase):
             with self.subTest(text), raises_code(self, UpdateNodeError, code):
                 parse_check(text)
 
+    def test_a_check_during_an_earlier_run_says_that_the_helper_is_busy(self) -> None:
+        with self.assertRaises(UpdateNodeError) as caught:
+            parse_check("ERROR=update-running\n")
+        self.assertEqual("update_running", caught.exception.code)
+        self.assertIn("still busy", caught.exception.message)
+
 
 class HelperCallTests(unittest.TestCase):
     def test_a_node_without_readable_links_is_not_observable(self) -> None:
@@ -260,16 +266,21 @@ class HelperCallTests(unittest.TestCase):
                     self.assertIn(key, facts.message)
 
     def test_a_lost_connection_is_not_an_unreadable_answer(self) -> None:
-        lost = SSHExecution(255, f"BOOT_ID={BOOT_ID}\nPACKAGES=3\n", "")
-        ops = SSHUpdateNodeOps(RecordingExecutor(lost, lost), {})
+        lost = SSHExecution(255, "PACKAGES=3\n", "")
+        ops = SSHUpdateNodeOps(RecordingExecutor(lost), {})
         with self.assertRaises(UpdateNodeError) as caught:
             ops.check("spark-a")
         self.assertEqual("node_unreachable", caught.exception.code)
         self.assertIn("SSH connection to spark-a failed", caught.exception.message)
 
-        facts = ops.facts("spark-a")
-        self.assertFalse(facts.reachable)
-        self.assertEqual("the SSH connection was lost", facts.message)
+    def test_a_probe_that_loses_its_connection_is_not_observable(self) -> None:
+        # Without its last lines the helper would read as missing.
+        for output in (f"BOOT_ID={BOOT_ID}\n", f"BOOT_ID={BOOT_ID}\n{NO_LINKS}"):
+            executor = RecordingExecutor(SSHExecution(255, output, ""))
+            with self.subTest(output):
+                facts = SSHUpdateNodeOps(executor, {}).facts("spark-a")
+                self.assertFalse(facts.reachable)
+                self.assertEqual("the SSH connection was lost", facts.message)
 
     def test_every_helper_call_checks_the_hash_before_sudo(self) -> None:
         calls = {

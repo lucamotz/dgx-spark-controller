@@ -37,7 +37,12 @@ from typing import Protocol
 
 from controller.resources import readable_lines
 from controller.transport.script_output import UnreadableOutput, parse_fields
-from controller.transport.ssh import SSHExecution, SSHExecutionError, SSHExecutor
+from controller.transport.ssh import (
+    SSH_FAILED,
+    SSHExecution,
+    SSHExecutionError,
+    SSHExecutor,
+)
 from controller.updates.node_reports import (
     RUN_MODES,
     NodeFacts,
@@ -230,15 +235,14 @@ class SSHUpdateNodeOps:
                 reachable=False,
                 message=result.stderr.strip()[:300] or "probe failed",
             )
+        if result.returncode == SSH_FAILED:
+            return NodeFacts(
+                node_id=node_id, reachable=False, message="the SSH connection was lost"
+            )
         try:
             return parse_facts(node_id, result.stdout, self._sha256)
         except UnreadableOutput as error:
-            lost = result.returncode == 255  # ssh's own status, see _call_helper
-            return NodeFacts(
-                node_id=node_id,
-                reachable=False,
-                message="the SSH connection was lost" if lost else str(error),
-            )
+            return NodeFacts(node_id=node_id, reachable=False, message=str(error))
 
     def check(self, node_id: str) -> UpdateCheck:
         return parse_check(
@@ -401,7 +405,7 @@ exec sudo -n "$helper" {shlex.quote(subcommand)}
             )
         except SSHExecutionError as error:
             raise UpdateNodeError("node_unreachable", str(error)) from None
-        if result.returncode == 255:  # ssh's own status when the connection fails
+        if result.returncode == SSH_FAILED:
             raise UpdateNodeError(
                 "node_unreachable",
                 f"The SSH connection to {node_id} failed before the update helper "
@@ -460,7 +464,7 @@ def _failure_reason(stderr: str, password: str) -> str:
 
 
 def _require_connection(node_id: str, result: SSHExecution) -> None:
-    if result.returncode == 255:  # ssh's own status when the connection fails
+    if result.returncode == SSH_FAILED:
         raise UpdateNodeError(
             "node_unreachable",
             f"The SSH connection to {node_id} failed during the installation. "

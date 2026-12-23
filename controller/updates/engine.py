@@ -48,6 +48,14 @@ from controller.updates.relay import UpdateRelay
 from controller.updates.settings import UpdateSettings
 
 _RUN_LABELS = {"download": "Downloading", "apply": "Installing"}
+_CHECK_ADVICE = {
+    "node_unreachable": "Check the connection to the node and the update source, "
+    "then update again.",
+    "update_check_failed": "The update helper stopped early on the node. Check its "
+    "free disk space and its apt sources, then update again.",
+    "update_running": "Wait until the helper's run on the node has finished, then "
+    "update again.",
+}
 
 
 @contextlib.contextmanager
@@ -235,7 +243,8 @@ class ClusterUpdateEngine:
             node_id: self.node_ops.facts(node_id) for node_id in update.node_ids
         }
         unreadable = [
-            f"The state of {node_id} could not be read: {safe_text(facts.message)}."
+            f"The state of {node_id} could not be read: "
+            f"{safe_text(facts.message).rstrip('.')}."
             for node_id, facts in update.before.items()
             if not facts.reachable
         ]
@@ -344,9 +353,9 @@ class ClusterUpdateEngine:
                 raise OperationError(
                     error.code,
                     f"Checking for updates failed on {node_id}: {error.message}",
-                    "Check the connection to the node, then update again."
-                    if error.code == "node_unreachable"
-                    else "Check the update source on the Updates page.",
+                    _CHECK_ADVICE.get(
+                        error.code, "Check the update source on the Updates page."
+                    ),
                 ) from None
         found = ", ".join(
             f"{node_id} {check.packages} packages and {check.firmware} firmware"
