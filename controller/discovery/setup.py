@@ -399,15 +399,15 @@ class SetupService:
 
         One that cannot be read may be a good configuration, so it is never replaced.
         """
+        path = self.paths.nodes_file
         try:
-            return self.paths.nodes_file.read_bytes()
-        except FileNotFoundError:
-            return None
-        except OSError as error:
+            return path.read_bytes() if nodes_file_exists(path) else None
+        except (ConfigError, OSError) as error:
             raise DiscoveryError(
                 "nodes_file_unreadable",
                 "The existing nodes.json or its folder cannot be read.",
-                "Give your user account access to both, then save again.",
+                "Give your user account access to both. If nodes.json is a link, "
+                "make sure that its target is there. Then save again.",
             ) from error
 
     def _saved_nodes(self) -> list[dict[str, Any]]:

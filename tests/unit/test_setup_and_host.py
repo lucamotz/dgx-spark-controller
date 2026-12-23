@@ -351,6 +351,24 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
             path.chmod(mode)
             self.assertEqual(saved, self.paths.nodes_file.read_bytes())
 
+    def test_a_link_to_a_missing_configuration_is_reported_and_kept(self) -> None:
+        self.onboard(self.host.setup)
+        nodes_file = self.paths.nodes_file
+        # Such as a file on a volume that is not mounted at the moment.
+        nodes_file.rename(self.paths.data_dir / "nodes.json")
+        nodes_file.symlink_to(self.paths.data_dir / "volume" / "nodes.json")
+        self.host.request_reload()
+
+        self.assertIsNotNone(self.host.status()["config_error"])
+        self.assertTrue(self.host.setup.overview()["nodes_file_exists"])
+        for replace in (False, True):
+            with (
+                self.subTest(replace=replace),
+                assert_discovery_error(self, "nodes_file_unreadable"),
+            ):
+                self.host.setup.save_nodes({**SAVE_FAKE_HOSTS, "replace": replace})
+            self.assertTrue(nodes_file.is_symlink())
+
     def test_setup_mode_to_loaded_generated_recipe(self) -> None:
         self.assertIsNone(self.host.app)
         self.assertTrue(self.host.status()["setup_required"])

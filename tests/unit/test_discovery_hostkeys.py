@@ -472,6 +472,25 @@ class KnownHostsStoreTests(unittest.TestCase):
         with assert_discovery_error(self, "known_hosts_too_large"):
             self.store.trusted_keys("spark")
 
+    def test_a_link_to_a_missing_file_is_reported_and_kept(self) -> None:
+        self.path.parent.mkdir(mode=0o700)
+        self.path.symlink_to(self.path.parent / "volume" / "known_hosts")
+        for use in (
+            lambda: self.store.trust([self.ed]),
+            lambda: self.store.trusted_keys("spark"),
+        ):
+            with assert_discovery_error(self, "invalid_known_hosts_path"):
+                use()
+        self.assertTrue(self.path.is_symlink())
+
+    @unittest.skipIf(os.geteuid() == 0, "root has access to everything")
+    def test_a_folder_without_access_is_reported(self) -> None:
+        self.store.trust([self.ed])
+        self.addCleanup(self.path.parent.chmod, 0o700)
+        self.path.parent.chmod(0)
+        with assert_discovery_error(self, "invalid_known_hosts_path"):
+            self.store.trusted_keys("spark")
+
 
 class SshOptionTests(unittest.TestCase):
     def test_plain_and_quoted_paths(self) -> None:

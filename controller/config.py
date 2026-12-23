@@ -884,10 +884,11 @@ def _load_json(path: Path) -> Any:
 def nodes_file_exists(path: Path) -> bool:
     """Whether the nodes document exists; fail if its folder cannot be read.
 
-    ``Path.exists`` calls such a file missing on Python 3.14.
+    ``Path.exists`` calls such a file missing on Python 3.14, and always one whose
+    link leads nowhere, for example to a volume that is not mounted.
     """
     try:
-        path.stat()
+        path.lstat()
     except FileNotFoundError:
         return False
     except OSError as exc:
