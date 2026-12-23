@@ -3,21 +3,14 @@
 
 """vLLM release discovery and digest-pinned ``linux/arm64`` runtime images.
 
-Safety boundary: release tags come from GitHub and image digests from Docker
-Hub; both are untrusted. Only tags matching ``RELEASE_TAG_RE`` are surfaced,
-only manylinux ``aarch64`` CUDA wheels are listed, and an image is returned
-only as an immutable ``vllm/vllm-openai@sha256:<arm64 manifest>`` reference.
-Pinning the per-platform arm64 manifest (not the multi-arch index or a mutable
-tag) means every Spark node pulls byte-identical image content.
+Release tags come from GitHub and image digests from Docker Hub; both are
+untrusted. An image is returned only as ``vllm/vllm-openai@sha256:<digest>`` of its
+arm64 manifest, not of the multi-arch index or a mutable tag, so every Spark node
+pulls byte-identical content.
 
-GB10 compatibility: DGX Spark is a GB10 superchip (aarch64 Grace CPU, Blackwell
-GPU with compute capability sm_121, 128 GB unified memory). The official vLLM
-wheels and images are built and tested upstream for other targets, and this
-project has not qualified any of them on GB10. A resolved image is therefore
-only a pinned candidate: recipes generated from it must stay marked
-unqualified until a live readiness check (process identity, ``/health`` and
-the exact ``/v1/models`` alias) and a completion canary pass on the actual
-Spark nodes.
+Upstream builds and tests the wheels and images for other targets than the GB10 of
+a DGX Spark. A resolved image is therefore only a candidate until a live readiness
+check and a completion canary pass on the actual nodes.
 """
 
 from __future__ import annotations
@@ -25,14 +18,13 @@ from __future__ import annotations
 import re
 import urllib.parse
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
-from typing import Any
+from typing import Any, TypeGuard
 
+from controller.catalog import http
+from controller.catalog.http import CatalogError
 from controller.domain import DIGEST_RE, RELEASE_TAG_RE
-
-from . import http
-from .http import CatalogError
 
 GITHUB_RELEASES_URL = "https://api.github.com/repos/vllm-project/vllm/releases"
 RELEASE_HTML_PREFIX = "https://github.com/vllm-project/vllm/releases/tag/"
@@ -55,19 +47,14 @@ _WHEEL_RE = re.compile(
 _AARCH64_PLATFORM_RE = re.compile(r"^manylinux(?:_\d+_\d+|2014)_aarch64$")
 _CUDA_LOCAL_RE = re.compile(r"^cu\d{3}$")
 _ARM64_VARIANTS = (None, "", "v8")
-_IMAGE_REMEDIATION = (
-    "Choose another vLLM release or CUDA variant. Official linux/arm64 images "
-    "exist only for recent releases."
-)
 
 
 @dataclass(frozen=True)
 class WheelAsset:
     """One manylinux aarch64 CUDA wheel attached to a GitHub release.
 
-    ``sha256`` is the bare lowercase hex digest GitHub reports, or ``None``
-    for older releases without asset digests. ``cuda_variant`` is
-    ``default`` for the plain wheel and e.g. ``cu129`` for ``+cu129`` builds.
+    ``sha256`` is ``None`` for older releases without asset digests, and
+    ``cuda_variant`` is ``default`` for the plain wheel or e.g. ``cu129``.
     """
 
     name: str
@@ -75,16 +62,6 @@ class WheelAsset:
     sha256: str | None
     cuda_variant: str
     download_url: str
-
-    def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable representation."""
-        return {
-            "name": self.name,
-            "size_bytes": self.size_bytes,
-            "sha256": self.sha256,
-            "cuda_variant": self.cuda_variant,
-            "download_url": self.download_url,
-        }
 
 
 @dataclass(frozen=True)
@@ -100,25 +77,15 @@ class VllmRelease:
     aarch64_wheels: tuple[WheelAsset, ...]
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable representation."""
         return {
-            "tag": self.tag,
-            "version": self.version,
-            "name": self.name,
-            "published_at": self.published_at,
-            "prerelease": self.prerelease,
-            "html_url": self.html_url,
-            "aarch64_wheels": [wheel.to_dict() for wheel in self.aarch64_wheels],
+            **asdict(self),
+            "aarch64_wheels": [asdict(wheel) for wheel in self.aarch64_wheels],
         }
 
 
 @dataclass(frozen=True)
 class RuntimeImage:
-    """A ``vllm/vllm-openai`` tag resolved to its immutable arm64 manifest.
-
-    ``reference`` pins the linux/arm64 manifest digest, not the multi-arch
-    ``index_digest``, so every node pulls identical content.
-    """
+    """A ``vllm/vllm-openai`` tag resolved to ``reference``, its arm64 manifest."""
 
     repository: str
     tag: str
@@ -130,17 +97,8 @@ class RuntimeImage:
     last_updated: str | None
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable representation."""
-        return {
-            "repository": self.repository,
-            "tag": self.tag,
-            "release_tag": self.release_tag,
-            "cuda_variant": self.cuda_variant,
-            "index_digest": self.index_digest,
-            "arm64_digest": self.arm64_digest,
-            "reference": self.reference,
-            "last_updated": self.last_updated,
-        }
+        """Every field, ready for JSON."""
+        return asdict(self)
 
 
 def _github_shape_error(detail: str) -> CatalogError:
@@ -159,13 +117,18 @@ def _docker_shape_error(detail: str) -> CatalogError:
     )
 
 
-def _timestamp(value: Any) -> datetime | None:
+def _is_digest(value: Any) -> TypeGuard[str]:
+    return isinstance(value, str) and DIGEST_RE.fullmatch(value) is not None
+
+
+def _is_utc_timestamp(value: Any) -> TypeGuard[str]:
     if not isinstance(value, str) or not _TIMESTAMP_RE.fullmatch(value):
-        return None
+        return False
     try:
-        return datetime.fromisoformat(value[:19] + "+00:00")
+        datetime.fromisoformat(value[:19])
     except ValueError:
-        return None
+        return False
+    return True
 
 
 def _display_name(value: Any, fallback: str) -> str:
@@ -176,6 +139,7 @@ def _display_name(value: Any, fallback: str) -> str:
 
 
 def _wheel_variant(name: str, version: str) -> str | None:
+    """The CUDA variant of an aarch64 wheel of ``version``, or ``None`` for others."""
     match = _WHEEL_RE.fullmatch(name)
     if match is None or match["version"] != version:
         return None
@@ -205,7 +169,7 @@ def _wheel(asset: dict[str, Any], tag: str, version: str) -> WheelAsset | None:
     digest = asset.get("digest")
     sha256: str | None = None
     if digest is not None:
-        if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+        if not _is_digest(digest):
             raise _github_shape_error("a wheel asset has a malformed digest")
         sha256 = digest.split(":", 1)[1]
     url = asset.get("browser_download_url")
@@ -241,34 +205,33 @@ def _wheels(assets: Any, tag: str, version: str) -> tuple[WheelAsset, ...]:
     return tuple(wheels)
 
 
-def _release(
-    entry: Any, include_prereleases: bool
-) -> tuple[datetime, VllmRelease] | None:
+def _release_flag(entry: dict[str, Any], key: str) -> bool:
+    value = entry.get(key)
+    if value is not None and not isinstance(value, bool):
+        raise _github_shape_error(f"a release has a malformed {key} flag")
+    return bool(value)
+
+
+def _release(entry: Any, include_prereleases: bool) -> VllmRelease | None:
+    """The release in a GitHub API entry, or ``None`` if it is not to be listed."""
     if not isinstance(entry, dict):
         raise _github_shape_error("a release is not an object")
     tag = entry.get("tag_name")
     if not isinstance(tag, str):
         raise _github_shape_error("a release has no tag")
-    draft = entry.get("draft")
-    if draft is not None and not isinstance(draft, bool):
-        raise _github_shape_error("a release has a malformed draft flag")
-    if draft or not RELEASE_TAG_RE.fullmatch(tag):
+    if _release_flag(entry, "draft") or not RELEASE_TAG_RE.fullmatch(tag):
         return None
-    flagged = entry.get("prerelease")
-    if flagged is not None and not isinstance(flagged, bool):
-        raise _github_shape_error("a release has a malformed prerelease flag")
-    prerelease = bool(flagged) or "rc" in tag
+    prerelease = _release_flag(entry, "prerelease") or "rc" in tag
     if prerelease and not include_prereleases:
         return None
     published_at = entry.get("published_at")
-    published = _timestamp(published_at)
-    if published is None or not isinstance(published_at, str):
+    if not _is_utc_timestamp(published_at):
         raise _github_shape_error(f"release {tag} has a malformed publication time")
     html_url = entry.get("html_url")
     if html_url != f"{RELEASE_HTML_PREFIX}{tag}":
         raise _github_shape_error(f"release {tag} has an unexpected page URL")
     version = tag[1:]
-    release = VllmRelease(
+    return VllmRelease(
         tag=tag,
         version=version,
         name=_display_name(entry.get("name"), tag),
@@ -277,7 +240,6 @@ def _release(
         html_url=html_url,
         aarch64_wheels=_wheels(entry.get("assets"), tag, version),
     )
-    return published, release
 
 
 def list_releases(
@@ -286,25 +248,15 @@ def list_releases(
     token: str | None = None,
     get_json: Callable[..., Any] = http.get_json,
 ) -> list[VllmRelease]:
-    """List published vLLM releases, newest first, with aarch64 CUDA wheels.
+    """List up to ``RELEASE_LIMIT`` published vLLM releases, newest first.
 
-    Reads one page of ``repos/vllm-project/vllm/releases``. Drafts and tags
-    that do not match ``RELEASE_TAG_RE`` (nightlies, branches) are skipped,
-    as are prereleases unless requested.
-
-    Args:
-        include_prereleases: Also return ``rc`` and GitHub-flagged
-            prereleases.
-        token: Optional GitHub token for higher rate limits.
-        get_json: JSON fetcher with the ``http.get_json`` signature.
-
-    Returns:
-        Up to ``RELEASE_LIMIT`` releases sorted by ``published_at`` descending.
+    Drafts and tags that do not match ``RELEASE_TAG_RE`` (nightlies, branches) are
+    skipped, as are prereleases unless requested. ``token`` raises GitHub's rate
+    limit.
 
     Raises:
-        CatalogError: ``invalid_token`` for a malformed token,
-            ``upstream_unavailable`` for unusable response shapes, or any
-            transport error from ``get_json``.
+        CatalogError: ``invalid_token``, ``upstream_unavailable`` for unusable
+            response shapes, or a transport error from ``get_json``.
 
     """
     headers = {
@@ -329,18 +281,32 @@ def list_releases(
         raise
     if not isinstance(data, list):
         raise _github_shape_error("the release list is not an array")
-    found: dict[str, tuple[datetime, VllmRelease]] = {}
+    releases: dict[str, VllmRelease] = {}
     for entry in data:
-        parsed = _release(entry, include_prereleases)
-        if parsed is not None and parsed[1].tag not in found:
-            found[parsed[1].tag] = parsed
-    ordered = sorted(
-        found.values(), key=lambda item: (item[0], item[1].tag), reverse=True
+        release = _release(entry, include_prereleases)
+        if release is not None:
+            releases.setdefault(release.tag, release)
+    # UTC timestamps sort as text; [:19] drops the optional fraction.
+    newest_first = sorted(
+        releases.values(),
+        key=lambda release: (release.published_at[:19], release.tag),
+        reverse=True,
     )
-    return [release for _, release in ordered[:RELEASE_LIMIT]]
+    return newest_first[:RELEASE_LIMIT]
+
+
+def _image_unavailable(message: str, *, status: int | None = None) -> CatalogError:
+    return CatalogError(
+        "runtime_image_unavailable",
+        message,
+        "Choose another vLLM release or CUDA variant. Official linux/arm64 images "
+        "exist only for recent releases.",
+        status=status,
+    )
 
 
 def _arm64_digest(images: Any, docker_tag: str) -> str:
+    """The digest of the tag's one linux/arm64 manifest."""
     if not isinstance(images, list):
         raise _docker_shape_error("the platform image list is missing")
     candidates: set[str] = set()
@@ -352,21 +318,17 @@ def _arm64_digest(images: Any, docker_tag: str) -> str:
         if image.get("variant") not in _ARM64_VARIANTS:
             continue
         digest = image.get("digest")
-        if not isinstance(digest, str) or not DIGEST_RE.fullmatch(digest):
+        if not _is_digest(digest):
             raise _docker_shape_error("the linux/arm64 digest is missing or malformed")
         candidates.add(digest)
     if not candidates:
-        raise CatalogError(
-            "runtime_image_unavailable",
-            f"{IMAGE_REPOSITORY}:{docker_tag} has no linux/arm64 image.",
-            _IMAGE_REMEDIATION,
+        raise _image_unavailable(
+            f"{IMAGE_REPOSITORY}:{docker_tag} has no linux/arm64 image."
         )
     if len(candidates) > 1:
-        raise CatalogError(
-            "runtime_image_unavailable",
+        raise _image_unavailable(
             f"{IMAGE_REPOSITORY}:{docker_tag} lists several linux/arm64 images, "
-            "so no unique pin exists.",
-            _IMAGE_REMEDIATION,
+            "so no unique pin exists."
         )
     return candidates.pop()
 
@@ -379,23 +341,14 @@ def resolve_release_image(
 ) -> RuntimeImage:
     """Resolve an official vLLM image tag to its pinned arm64 manifest.
 
-    ``default`` maps to the plain release tag (``v0.31.0``); ``cu129`` and
-    ``cu130`` map to ``v0.31.0-cu129`` and ``v0.31.0-cu130``.
-
-    Args:
-        release_tag: A tag matching ``RELEASE_TAG_RE``.
-        cuda_variant: One of ``CUDA_VARIANTS``.
-        get_json: JSON fetcher with the ``http.get_json`` signature.
-
-    Returns:
-        The image with ``reference`` set to
-        ``vllm/vllm-openai@<arm64 manifest digest>``.
+    A ``cuda_variant`` other than ``default`` is a suffix of the image tag, for
+    example ``v0.31.0-cu129``.
 
     Raises:
-        CatalogError: ``invalid_release_tag`` or ``invalid_cuda_variant`` for
-            bad input; ``runtime_image_unavailable`` when the tag does not
-            exist or has no unique linux/arm64 image; ``upstream_unavailable``
-            for malformed digests or shapes; or any transport error.
+        CatalogError: ``invalid_release_tag``, ``invalid_cuda_variant``,
+            ``runtime_image_unavailable`` for a missing tag or no unique
+            linux/arm64 image, ``upstream_unavailable`` for malformed digests or
+            shapes, or a transport error from ``get_json``.
 
     """
     if not isinstance(release_tag, str) or not RELEASE_TAG_RE.fullmatch(release_tag):
@@ -418,10 +371,8 @@ def resolve_release_image(
         data = get_json(f"{DOCKER_HUB_TAG_URL}{docker_tag}", max_bytes=TAG_MAX_BYTES)
     except CatalogError as exc:
         if exc.code == "not_found":
-            raise CatalogError(
-                "runtime_image_unavailable",
+            raise _image_unavailable(
                 f"Docker Hub has no {IMAGE_REPOSITORY}:{docker_tag} image.",
-                _IMAGE_REMEDIATION,
                 status=exc.status,
             ) from None
         raise
@@ -431,7 +382,7 @@ def resolve_release_image(
     if name is not None and name != docker_tag:
         raise _docker_shape_error("the tag document names a different tag")
     index_digest = data.get("digest")
-    if not isinstance(index_digest, str) or not DIGEST_RE.fullmatch(index_digest):
+    if not _is_digest(index_digest):
         raise _docker_shape_error("the tag digest is missing or malformed")
     arm64_digest = _arm64_digest(data.get("images"), docker_tag)
     last_updated = data.get("last_updated")
@@ -443,5 +394,5 @@ def resolve_release_image(
         index_digest=index_digest,
         arm64_digest=arm64_digest,
         reference=f"{IMAGE_REPOSITORY}@{arm64_digest}",
-        last_updated=last_updated if _timestamp(last_updated) is not None else None,
+        last_updated=last_updated if _is_utc_timestamp(last_updated) else None,
     )

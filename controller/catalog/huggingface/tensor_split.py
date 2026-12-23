@@ -1,7 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Routed-expert and Engram table sizes from the safetensors shard headers."""
+"""Routed-expert and Engram table sizes from the safetensors shard headers.
+
+Only a shard's header lists tensor sizes. ``fetch_tensor_split`` reads the
+untrusted JSON headers at the pinned commit, never weights (ADR-0012).
+"""
 
 from __future__ import annotations
 
@@ -30,22 +34,11 @@ _ROUTED_EXPERT_RE = re.compile(r"\.experts\.")
 _ENGRAM_TABLE_RE = re.compile(r"\.engram\.embed\.")
 
 
-def _header_split(header: bytes, data_bytes: int) -> tuple[int, int]:
-    """Routed-expert and Engram-table bytes listed in one safetensors header.
+def _split_header(header: bytes, data_bytes: int) -> tuple[int, int]:
+    """Routed-expert and Engram table bytes listed in one shard's JSON header.
 
-    Args:
-        header: The untrusted JSON header.
-        data_bytes: Size of the shard's data section, which every tensor's
-            ``data_offsets`` must lie within.
-
-    Returns:
-        The routed-expert and Engram embedding tensor bytes.
-
-    Raises:
-        CatalogError: ``upstream_unavailable`` for a header that is not a JSON
-            object, a tensor without two integer offsets inside the data
-            section, or tensors that add up to more than it holds.
-
+    ``data_bytes`` is the size of the shard's data section, which every tensor
+    must lie within and which their sizes together must not exceed.
     """
     try:
         tensors = json.loads(header)
@@ -76,18 +69,18 @@ def _header_split(header: bytes, data_bytes: int) -> tuple[int, int]:
     return routed, engram
 
 
-def _shard_split(
+def _read_shard_split(
     get_prefix: Callable[..., bytes],
     url: str,
     size_bytes: int,
     headers: dict[str, str] | None,
 ) -> tuple[int, int]:
-    """Read one shard's header length, then its header, and split its bytes."""
+    """Read a shard's 8-byte header length, then its header, and split its bytes."""
     length = int.from_bytes(get_prefix(url, 8, headers=headers), "little")
     if not 2 <= length <= min(SAFETENSORS_HEADER_MAX_BYTES, size_bytes - 8):
         raise shape_error("a safetensors header length is implausible")
     header = get_prefix(url, 8 + length, headers=headers)[8:]
-    return _header_split(header, size_bytes - 8 - length)
+    return _split_header(header, size_bytes - 8 - length)
 
 
 def fetch_tensor_split(
@@ -98,26 +91,13 @@ def fetch_tensor_split(
 ) -> HFModelInfo:
     """Add the routed-expert and Engram table bytes from the shard headers.
 
-    For a safetensors model whose config names routed experts or Engram
-    layers, reads the header of each shard from ``/{repo}/resolve/{sha}/{file}``
-    at the pinned commit, ``HEADER_FETCH_WORKERS`` at a time. Any other model
-    is returned unchanged without a request.
-
-    Args:
-        info: Metadata from ``fetch_model_info``.
-        token: Optional Hugging Face token, sent only as ``Authorization``.
-        get_prefix: File prefix fetcher with the ``http.get_hf_file_prefix``
-            signature.
-
-    Returns:
-        ``info`` with ``routed_expert_bytes`` and ``engram_table_bytes`` set.
+    Returns ``info`` unchanged, without a request, unless it is a safetensors
+    model whose config names routed experts or Engram layers.
 
     Raises:
-        CatalogError: ``invalid_token``, any transport error from
-            ``get_prefix``, or ``upstream_unavailable`` for more than
-            ``MAX_HEADER_SHARDS`` shards, a malformed header, or headers
-            without the routed-expert or Engram table tensors the config
-            reports.
+        CatalogError: ``invalid_token``, a transport error from ``get_prefix``, or
+            ``upstream_unavailable`` for too many shards, a malformed header, or
+            headers without the tensors the config reports.
 
     """
     if info.weight_format != "safetensors" or not (
@@ -130,7 +110,7 @@ def fetch_tensor_split(
 
     def split(item: WeightFile) -> tuple[int, int]:
         url = file_url(info.repo_id, info.revision, item.name)
-        return _shard_split(get_prefix, url, item.size_bytes, headers)
+        return _read_shard_split(get_prefix, url, item.size_bytes, headers)
 
     pool = ThreadPoolExecutor(
         max_workers=HEADER_FETCH_WORKERS, thread_name_prefix="dgx-catalog-headers"
@@ -138,9 +118,10 @@ def fetch_tensor_split(
     try:
         splits = list(pool.map(split, info.weight_files))
     finally:
+        # After the first failure the queued shards need no request.
         pool.shutdown(cancel_futures=True)
-    routed = sum(item[0] for item in splits)
-    engram = sum(item[1] for item in splits)
+    routed = sum(routed_bytes for routed_bytes, _ in splits)
+    engram = sum(engram_bytes for _, engram_bytes in splits)
     # Tensors whose names the patterns miss would count as replicated weights.
     if (info.routed_experts and not routed) or (info.engram_layers and not engram):
         raise shape_error(

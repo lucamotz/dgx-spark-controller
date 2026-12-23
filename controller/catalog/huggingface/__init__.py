@@ -1,7 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Hugging Face model links, pinned model metadata, and memory-fit estimates."""
+"""Hugging Face model links, pinned model metadata, and memory-fit estimates.
+
+An inspection runs ``links`` -> ``model_info`` -> ``tensor_split`` -> ``memory_fit``.
+"""
 
 from __future__ import annotations
 

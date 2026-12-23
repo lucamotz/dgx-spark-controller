@@ -1,7 +1,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Parse a pasted Hugging Face model link or ``org/name[@revision]`` id."""
+"""Parse the model link an operator pastes into a repository id and revision.
+
+The text is untrusted: it is reduced to a validated ``org/name`` and an optional
+revision, or rejected, so no part of it becomes a URL host, a path traversal, a
+shell word or a flag.
+"""
 
 from __future__ import annotations
 
@@ -63,7 +68,8 @@ def _invalid_link(message: str) -> CatalogError:
     return CatalogError("invalid_model_link", message, _LINK_REMEDIATION)
 
 
-def check_repo_part(part: str, label: str) -> str:
+def check_repo_part(part: str, label: str) -> None:
+    """Reject an organization or model name outside the Hub's syntax."""
     if (
         not _REPO_PART_RE.fullmatch(part)
         or ".." in part
@@ -76,10 +82,9 @@ def check_repo_part(part: str, label: str) -> str:
             "with a letter or digit, contain no '..' or '--', and not end with "
             "'.', '-' or '.git'."
         )
-    return part
 
 
-def _validate_revision(revision: str) -> str:
+def _check_revision(revision: str) -> None:
     if (
         not _REVISION_RE.fullmatch(revision)
         or ".." in revision
@@ -90,10 +95,9 @@ def _validate_revision(revision: str) -> str:
             "The revision must be a branch, tag or commit of 1-128 letters, "
             "digits, '.', '_', '-' or '/' and must not contain '..'."
         )
-    return revision
 
 
-def _check_first_segment(segment: str) -> None:
+def _check_model_section(segment: str) -> None:
     lowered = segment.lower()
     if lowered in _NON_MODEL_SECTIONS:
         raise _invalid_link(_NON_MODEL_SECTIONS[lowered])
@@ -102,15 +106,16 @@ def _check_first_segment(segment: str) -> None:
 
 
 def _reference(org: str, name: str, revision: str | None) -> HFReference:
-    _check_first_segment(org)
+    _check_model_section(org)
     check_repo_part(org, "organization")
     check_repo_part(name, "model name")
     if revision is not None:
-        _validate_revision(revision)
+        _check_revision(revision)
     return HFReference(repo_id=f"{org}/{name}", revision=revision)
 
 
 def _url_segments(value: str) -> list[str]:
+    """The percent-decoded path segments of a link on a Hugging Face host."""
     parts = urllib.parse.urlsplit(value)
     if parts.scheme.lower() not in ("http", "https"):
         raise _invalid_link("Only https links to huggingface.co models are accepted.")
@@ -120,13 +125,10 @@ def _url_segments(value: str) -> list[str]:
         raise _invalid_link("Model links must not contain a port.")
     if parts.netloc.lower() not in LINK_HOSTS:
         raise _invalid_link("Only huggingface.co and hf.co model links are accepted.")
-    path = parts.path
-    if not path.startswith("/") or path == "/":
+    if parts.path in ("", "/"):
         raise _invalid_link("The link does not name a model.")
-    segments = path[1:].split("/")
-    if segments[-1] == "":
-        segments.pop()
-    if any(segment == "" for segment in segments):
+    segments = parts.path.removeprefix("/").removesuffix("/").split("/")
+    if "" in segments:
         raise _invalid_link("The link contains an empty path segment.")
     try:
         decoded = [
@@ -140,31 +142,32 @@ def _url_segments(value: str) -> list[str]:
     return decoded
 
 
+def _linked_revision(section: str, rest: list[str]) -> str:
+    """The revision of a ``/{section}/...`` link; ``rest`` follows the section."""
+    if section in ("tree", "blob", "resolve"):
+        if not rest:
+            raise _invalid_link(f"The {section} link does not name a revision.")
+        return rest[0]
+    if section == "commit":
+        if len(rest) != 1 or not _COMMIT_LINK_RE.fullmatch(rest[0]):
+            raise _invalid_link(
+                "A commit link must end with a 7-40 character hex commit id."
+            )
+        return rest[0].lower()
+    raise _invalid_link(
+        "Only model page, tree, blob, resolve and commit links are supported."
+    )
+
+
 def _parse_url(value: str) -> HFReference:
-    decoded = _url_segments(value)
-    _check_first_segment(decoded[0])
-    if len(decoded) < 2:
+    segments = _url_segments(value)
+    _check_model_section(segments[0])
+    if len(segments) < 2:
         raise _invalid_link(
             "The link must include the organization, e.g. huggingface.co/org/name."
         )
-    org, name, rest = decoded[0], decoded[1], decoded[2:]
-    revision: str | None = None
-    if rest:
-        section = rest[0]
-        if section in ("tree", "blob", "resolve"):
-            if len(rest) < 2:
-                raise _invalid_link(f"The {section} link does not name a revision.")
-            revision = rest[1]
-        elif section == "commit":
-            if len(rest) != 2 or not _COMMIT_LINK_RE.fullmatch(rest[1]):
-                raise _invalid_link(
-                    "A commit link must end with a 7-40 character hex commit id."
-                )
-            revision = rest[1].lower()
-        else:
-            raise _invalid_link(
-                "Only model page, tree, blob, resolve and commit links are supported."
-            )
+    org, name, *rest = segments
+    revision = _linked_revision(rest[0], rest[1:]) if rest else None
     return _reference(org, name, revision)
 
 
@@ -173,7 +176,7 @@ def _parse_plain(value: str) -> HFReference:
     if separator and not revision:
         raise _invalid_link("The revision after '@' is empty.")
     segments = repo.split("/")
-    _check_first_segment(segments[0])
+    _check_model_section(segments[0])
     if len(segments) == 1:
         raise _invalid_link("The model id must include the organization: org/name.")
     if len(segments) != 2:
@@ -184,24 +187,13 @@ def _parse_plain(value: str) -> HFReference:
 def parse_hf_link(text: str) -> HFReference:
     """Parse a pasted Hugging Face model link or ``org/name[@revision]`` id.
 
-    Accepted forms: ``https://huggingface.co/org/name`` and its ``http``,
-    ``www.``, ``hf.co`` and scheme-less equivalents (a trailing slash, query
-    and fragment are ignored), optionally followed by ``/tree/<rev>[/...]``,
-    ``/blob/<rev>/<file>``, ``/resolve/<rev>/<file>`` or ``/commit/<sha>``;
-    plain ``org/name``; and ``org/name@rev``. Path segments are
+    A link may lack the scheme, use ``www.`` or ``hf.co``, and continue with
+    ``/tree/<rev>``, ``/blob/<rev>/<file>``, ``/resolve/<rev>/<file>`` or
+    ``/commit/<sha>``; its query and fragment are ignored. Path segments are
     percent-decoded exactly once, so ``refs%2Fpr%2F1`` becomes ``refs/pr/1``.
 
-    Args:
-        text: Untrusted operator input.
-
-    Returns:
-        The validated reference; ``revision`` is ``None`` when not given.
-
     Raises:
-        CatalogError: ``invalid_model_link`` for datasets, spaces,
-            collections, other hosts, credentials, ports, ``..``, ``--``, a
-            ``.git`` suffix, ids without an organization, or characters
-            outside the Hub's repository and revision syntax.
+        CatalogError: ``invalid_model_link`` for anything else.
 
     """
     if not isinstance(text, str):
@@ -218,9 +210,8 @@ def parse_hf_link(text: str) -> HFReference:
         raise _invalid_link(
             "The model link must not contain spaces, control characters or backslashes."
         )
-    schemeless_prefixes = tuple(f"{host}/" for host in LINK_HOSTS)
-    if "://" not in value and value.lower().startswith(schemeless_prefixes):
-        value = "https://" + value
     if "://" in value:
         return _parse_url(value)
+    if value.lower().startswith(tuple(f"{host}/" for host in LINK_HOSTS)):
+        return _parse_url("https://" + value)
     return _parse_plain(value)

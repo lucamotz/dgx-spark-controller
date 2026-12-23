@@ -1,34 +1,20 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""Hugging Face model links, pinned model metadata, and memory-fit estimates.
+"""Model metadata from the Hugging Face Hub, pinned to one commit.
 
-Safety boundary: an operator pastes free text. ``parse_hf_link`` reduces it to
-a validated ``org/name`` repository id and an optional revision, or rejects it;
-nothing from the link is ever used as a URL host, path traversal, shell word or
-flag. ``fetch_model_info`` then reads only two public documents from
-``huggingface.co`` (the model API and ``config.json`` at the resolved commit),
-treats both as untrusted, and returns metadata pinned to the exact 40-hex
-commit the Hub resolved. For a model whose config names routed experts or
-Engram layers, ``fetch_tensor_split`` reads the JSON header of each of at most
-``MAX_HEADER_SHARDS`` safetensors shards at that commit through
-``http.get_hf_file_prefix``, which may follow the Hub's redirect to its hf.co
-CDN, and treats each header as untrusted. A token, when supplied, is sent only
-as an ``Authorization`` header to ``huggingface.co`` and never appears in a
-result, warning or error.
-
-The fit estimate is advisory arithmetic over weight bytes, not a
-qualification: KV-cache layout, activation peaks, CUDA graphs and the GB10
-runtime are proven only by a live readiness check and canary.
+Reads two untrusted documents from ``huggingface.co``: the model API and, at the
+40-hex commit it resolved, ``config.json``. A token is sent only as an
+``Authorization`` header and never appears in a result, warning or error.
 """
 
 from __future__ import annotations
 
 import re
 import urllib.parse
-from collections.abc import Callable, Mapping
-from dataclasses import dataclass
-from typing import Any
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import asdict, dataclass, replace
+from typing import Any, TypeGuard
 
 from controller.catalog import http
 from controller.catalog.http import CatalogError
@@ -51,6 +37,20 @@ _DTYPE_RE = re.compile(r"^[A-Za-z0-9_]{1,32}$")
 _LICENSE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 _PYTORCH_BIN_RE = re.compile(r"^pytorch_model(?:-\d{1,5}-of-\d{1,5})?\.bin$")
 _WEIGHT_SUFFIXES = (".safetensors", ".gguf", ".bin", ".pth", ".pt")
+# The config keys vLLM reads for these counts, in its order.
+_ROUTED_EXPERT_KEYS = (
+    "num_experts",
+    "moe_num_experts",
+    "n_routed_experts",
+    "num_local_experts",
+)
+_KV_HEAD_KEYS = (
+    "n_head_kv",
+    "num_kv_heads",
+    "num_key_value_heads",
+    "multi_query_group_num",
+    "num_attention_groups",
+)
 _ACCESS_REMEDIATION = (
     "Accept the model's terms on huggingface.co with the account that owns "
     "the token, set HF_TOKEN for the controller so it can read config.json, "
@@ -66,26 +66,16 @@ class WeightFile:
     name: str
     size_bytes: int
 
-    def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable representation."""
-        return {"name": self.name, "size_bytes": self.size_bytes}
-
 
 @dataclass(frozen=True)
 class HFModelInfo:
     """Hub metadata pinned to ``revision``, the commit the Hub resolved.
 
-    ``requires_remote_code`` is true when ``config.json`` or the Hub's
-    embedded config declares ``auto_map``, i.e. the repository ships custom
-    modelling code that vLLM would need ``--trust-remote-code`` for.
-    ``routed_experts``, ``attention_heads`` and ``kv_heads`` come from the
-    text model's ``config.json`` and bound how many ranks can share the model.
-    ``engram_layers`` counts the text model's ``engram_layer_ids``, the layers
-    with Engram embedding tables. ``routed_expert_bytes`` and
-    ``engram_table_bytes`` sum the routed-expert and Engram embedding tensors
-    listed in the safetensors headers; they are ``None`` unless
-    ``fetch_tensor_split`` read them, which it does only for a model with
-    routed experts or Engram layers.
+    ``requires_remote_code`` means a config declares ``auto_map``: the repository
+    ships modelling code that vLLM would need ``--trust-remote-code`` for. The
+    expert, head and Engram layer counts come from the text model's config and
+    bound how many ranks can share the model. ``routed_expert_bytes`` and
+    ``engram_table_bytes`` are ``None`` until ``fetch_tensor_split`` reads them.
     """
 
     repo_id: str
@@ -117,39 +107,17 @@ class HFModelInfo:
     engram_table_bytes: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-serializable representation."""
+        """Every field as the API returns it, with lists for the tuples."""
         return {
-            "repo_id": self.repo_id,
-            "revision": self.revision,
-            "requested_revision": self.requested_revision,
-            "gated": self.gated,
-            "private": self.private,
-            "license": self.license,
-            "pipeline_tag": self.pipeline_tag,
-            "library_name": self.library_name,
+            **asdict(self),
             "architectures": list(self.architectures),
-            "model_type": self.model_type,
-            "max_position_embeddings": self.max_position_embeddings,
-            "torch_dtype": self.torch_dtype,
-            "quantization": self.quantization,
-            "parameter_count": self.parameter_count,
-            "weight_format": self.weight_format,
-            "weight_files": [item.to_dict() for item in self.weight_files],
-            "weight_bytes": self.weight_bytes,
-            "total_bytes": self.total_bytes,
-            "file_count": self.file_count,
+            "weight_files": [asdict(item) for item in self.weight_files],
             "warnings": list(self.warnings),
-            "requires_remote_code": self.requires_remote_code,
-            "routed_experts": self.routed_experts,
-            "attention_heads": self.attention_heads,
-            "kv_heads": self.kv_heads,
-            "engram_layers": self.engram_layers,
-            "routed_expert_bytes": self.routed_expert_bytes,
-            "engram_table_bytes": self.engram_table_bytes,
         }
 
 
 def shape_error(detail: str) -> CatalogError:
+    """The error for a Hub document that fails validation."""
     return CatalogError(
         "upstream_unavailable",
         f"Hugging Face returned unusable model metadata: {detail}.",
@@ -160,6 +128,7 @@ def shape_error(detail: str) -> CatalogError:
 def _model_api_error(
     exc: CatalogError, ref: HFReference, has_token: bool
 ) -> CatalogError:
+    """``exc`` as a missing or gated model if that is what the Hub reported."""
     repo = ref.repo_id
     if exc.code == "not_found":
         if exc.upstream_code == "RevisionNotFound" and ref.revision is not None:
@@ -175,6 +144,7 @@ def _model_api_error(
             message = f"Hugging Face denied access to {repo}."
             remediation = _ACCESS_REMEDIATION
         else:
+            # Without a token the Hub answers 401 for a missing repository, too.
             code = "model_not_found"
             message = f"{repo} does not exist or is private."
             remediation = (
@@ -199,7 +169,7 @@ def _bool_field(data: Mapping[str, Any], key: str) -> bool:
     raise shape_error(f"{key!r} has an unexpected type")
 
 
-def _safe_file_name(name: Any) -> bool:
+def _is_safe_file_name(name: Any) -> TypeGuard[str]:
     if not isinstance(name, str) or not 1 <= len(name) <= 1024:
         return False
     if name.startswith("/") or "\\" in name:
@@ -209,7 +179,7 @@ def _safe_file_name(name: Any) -> bool:
     return all(segment not in ("", ".", "..") for segment in name.split("/"))
 
 
-def _siblings(data: Mapping[str, Any]) -> list[WeightFile]:
+def _listed_files(data: Mapping[str, Any]) -> list[WeightFile]:
     raw = data.get("siblings")
     if not isinstance(raw, list):
         raise shape_error("the file listing is missing")
@@ -219,7 +189,7 @@ def _siblings(data: Mapping[str, Any]) -> list[WeightFile]:
             raise shape_error("a file entry is not an object")
         name = item.get("rfilename")
         size = item.get("size")
-        if not isinstance(name, str) or not _safe_file_name(name):
+        if not _is_safe_file_name(name):
             raise shape_error("a file entry has an unsafe or missing name")
         if not http.is_int(size) or not 0 <= size <= MAX_FILE_BYTES:
             raise shape_error("a file entry has a missing or implausible size")
@@ -239,6 +209,7 @@ def _display_folder(name: str) -> str:
 def _select_safetensors(
     files: list[WeightFile], safetensors: list[WeightFile], warnings: list[str]
 ) -> list[WeightFile]:
+    """The top-level ``safetensors`` files that vLLM loads."""
     sharded = [item for item in safetensors if not item.name.startswith("consolidated")]
     chosen = safetensors
     if sharded and len(sharded) < len(safetensors):
@@ -278,6 +249,7 @@ def _select_safetensors(
 def _select_weights(
     files: list[WeightFile], warnings: list[str]
 ) -> tuple[str, list[WeightFile]]:
+    """The weight format of a repository and the files that hold the weights."""
     top_level = [item for item in files if "/" not in item.name]
     safetensors = [item for item in top_level if item.name.endswith(".safetensors")]
     if safetensors:
@@ -311,6 +283,7 @@ def _select_weights(
 def _token_field(
     value: Any, pattern: re.Pattern[str], malformed: list[str], label: str
 ) -> str | None:
+    """``value`` if it matches ``pattern``; else ``None``, noted in ``malformed``."""
     if value is None:
         return None
     if isinstance(value, str) and pattern.fullmatch(value.strip()):
@@ -347,13 +320,31 @@ def _bounded_int(value: Any, maximum: int) -> int | None:
     return value if http.is_int(value) and 0 < value <= maximum else None
 
 
+def _first_count(
+    candidates: Iterable[tuple[str, Any]], maximum: int, malformed: list[str]
+) -> int | None:
+    """The first valid count; labels of unusable values go to ``malformed``."""
+    for label, value in candidates:
+        if value is None:
+            continue
+        count = _bounded_int(value, maximum)
+        if count is not None:
+            return count
+        malformed.append(label)
+    return None
+
+
+def _section(data: Mapping[str, Any], key: str) -> Mapping[str, Any]:
+    """The object at ``key``, or an empty one if there is none."""
+    value = data.get(key)
+    return value if isinstance(value, dict) else {}
+
+
 def _parameter_count(data: Mapping[str, Any], malformed: list[str]) -> int | None:
     for key in ("safetensors", "gguf"):
-        section = data.get(key)
-        if section is None:
+        if data.get(key) is None:
             continue
-        total = section.get("total") if isinstance(section, dict) else None
-        count = _bounded_int(total, MAX_PARAMETER_COUNT)
+        count = _bounded_int(_section(data, key).get("total"), MAX_PARAMETER_COUNT)
         if count is not None:
             return count
         malformed.append(f"{key}.total")
@@ -361,31 +352,21 @@ def _parameter_count(data: Mapping[str, Any], malformed: list[str]) -> int | Non
 
 
 def _context_length(
-    config: Mapping[str, Any], gguf: Any, malformed: list[str]
+    config: Mapping[str, Any], data: Mapping[str, Any], malformed: list[str]
 ) -> int | None:
-    candidates: list[tuple[str, Any]] = [
-        ("max_position_embeddings", config.get("max_position_embeddings"))
+    text_config = _section(config, "text_config")
+    candidates = [
+        ("max_position_embeddings", config.get("max_position_embeddings")),
+        (
+            "text_config.max_position_embeddings",
+            text_config.get("max_position_embeddings"),
+        ),
+        ("max_seq_len", config.get("max_seq_len")),
+        ("seq_length", config.get("seq_length")),
+        ("n_positions", config.get("n_positions")),
+        ("gguf.context_length", _section(data, "gguf").get("context_length")),
     ]
-    text_config = config.get("text_config")
-    if isinstance(text_config, dict):
-        candidates.append(
-            (
-                "text_config.max_position_embeddings",
-                text_config.get("max_position_embeddings"),
-            )
-        )
-    for key in ("max_seq_len", "seq_length", "n_positions"):
-        candidates.append((key, config.get(key)))
-    if isinstance(gguf, dict):
-        candidates.append(("gguf.context_length", gguf.get("context_length")))
-    for label, value in candidates:
-        if value is None:
-            continue
-        length = _bounded_int(value, MAX_CONTEXT_LENGTH)
-        if length is not None:
-            return length
-        malformed.append(label)
-    return None
+    return _first_count(candidates, MAX_CONTEXT_LENGTH, malformed)
 
 
 def _text_config(config: Mapping[str, Any]) -> tuple[Mapping[str, Any], str]:
@@ -399,17 +380,12 @@ def _text_config(config: Mapping[str, Any]) -> tuple[Mapping[str, Any], str]:
 def _text_count(
     config: Mapping[str, Any], keys: tuple[str, ...], malformed: list[str]
 ) -> int | None:
-    """The first of ``keys`` set in the text model's config, as vLLM reads it."""
+    """The first of ``keys`` set in the text model's config; 0 means unset."""
     source, prefix = _text_config(config)
-    for key in keys:
-        value = source.get(key)
-        if value is None or value == 0:
-            continue
-        count = _bounded_int(value, MAX_CONFIG_COUNT)
-        if count is not None:
-            return count
-        malformed.append(prefix + key)
-    return None
+    candidates = [
+        (prefix + key, source.get(key)) for key in keys if source.get(key) != 0
+    ]
+    return _first_count(candidates, MAX_CONFIG_COUNT, malformed)
 
 
 def _engram_layers(config: Mapping[str, Any], malformed: list[str]) -> int | None:
@@ -431,11 +407,7 @@ def _engram_layers(config: Mapping[str, Any], malformed: list[str]) -> int | Non
 
 
 def _dtype(config: Mapping[str, Any], malformed: list[str]) -> str | None:
-    sources: list[Mapping[str, Any]] = [config]
-    text_config = config.get("text_config")
-    if isinstance(text_config, dict):
-        sources.append(text_config)
-    for source in sources:
+    for source in (config, _section(config, "text_config")):
         for key in ("torch_dtype", "dtype"):
             value = _token_field(source.get(key), _DTYPE_RE, malformed, key)
             if value is not None:
@@ -484,35 +456,36 @@ def _architectures(
     return ()
 
 
-def _first_token(
-    configs: tuple[Mapping[str, Any], ...], key: str, malformed: list[str]
+def _model_type(
+    configs: tuple[Mapping[str, Any], ...], malformed: list[str]
 ) -> str | None:
     for config in configs:
-        value = _token_field(config.get(key), _TOKEN_RE, malformed, key)
+        value = _token_field(
+            config.get("model_type"), _TOKEN_RE, malformed, "model_type"
+        )
         if value is not None:
             return value
     return None
 
 
 def auth_headers(token: str | None) -> dict[str, str] | None:
+    """The request headers for an optional Hugging Face token."""
     if token is None:
         return None
     return http.bearer_header(token, service="Hugging Face", env_name="HF_TOKEN")
 
 
 def file_url(repo_id: str, sha: str, name: str) -> str:
+    """Where the Hub serves the repository file ``name`` at commit ``sha``."""
     repo = urllib.parse.quote(repo_id, safe="/")
     return f"{HF_API_ROOT}/{repo}/resolve/{sha}/{urllib.parse.quote(name)}"
 
 
 def _model_api_url(ref: HFReference) -> str:
-    repo = "/".join(
-        urllib.parse.quote(part, safe="") for part in ref.repo_id.split("/")
-    )
-    if ref.revision is None:
-        return f"{HF_API_ROOT}/api/models/{repo}?blobs=true"
-    revision = urllib.parse.quote(ref.revision, safe="")
-    return f"{HF_API_ROOT}/api/models/{repo}/revision/{revision}?blobs=true"
+    url = f"{HF_API_ROOT}/api/models/{urllib.parse.quote(ref.repo_id)}"
+    if ref.revision is not None:
+        url += f"/revision/{urllib.parse.quote(ref.revision, safe='')}"
+    return f"{url}?blobs=true"
 
 
 def _canonical_repo_id(
@@ -534,6 +507,27 @@ def _canonical_repo_id(
     return raw
 
 
+def _resolved_commit(data: Mapping[str, Any], ref: HFReference) -> str:
+    """The commit the Hub resolved, which must equal a requested full commit."""
+    sha = data.get("sha")
+    if not isinstance(sha, str) or not COMMIT_RE.fullmatch(sha):
+        raise shape_error("the resolved commit is not a 40-hex lowercase sha")
+    requested = (ref.revision or "").lower()
+    if COMMIT_RE.fullmatch(requested) and sha != requested:
+        raise shape_error("the resolved commit does not match the requested one")
+    return sha
+
+
+def _embedded_config(data: Mapping[str, Any]) -> dict[str, Any]:
+    """The excerpt of ``config.json`` that the model API repeats."""
+    config = data.get("config")
+    if config is None:
+        return {}
+    if not isinstance(config, dict):
+        raise shape_error("the embedded config is not an object")
+    return config
+
+
 def _fetch_config(
     get_json: Callable[..., Any],
     url: str,
@@ -541,8 +535,9 @@ def _fetch_config(
     gated: bool,
     warnings: list[str],
 ) -> dict[str, Any]:
+    """Fetch ``config.json``; empty, with a warning, if the gate or a CDN hides it."""
     try:
-        raw_config = get_json(url, headers=headers, max_bytes=CONFIG_MAX_BYTES)
+        config = get_json(url, headers=headers, max_bytes=CONFIG_MAX_BYTES)
     except CatalogError as exc:
         if exc.code == "upstream_unauthorized" and gated:
             warnings.append(
@@ -570,100 +565,22 @@ def _fetch_config(
                 "config.json is listed but missing at the resolved commit"
             ) from None
         raise
-    if not isinstance(raw_config, dict):
+    if not isinstance(config, dict):
         raise shape_error("config.json is not an object")
-    return raw_config
+    return config
 
 
-def fetch_model_info(
-    ref: HFReference,
-    *,
-    token: str | None = None,
-    get_json: Callable[..., Any] = http.get_json,
-) -> HFModelInfo:
-    """Fetch Hub metadata for ``ref`` pinned to the commit the Hub resolved.
-
-    Reads ``/api/models/{repo}[/revision/{rev}]?blobs=true`` and, when the
-    repository lists one, ``/{repo}/resolve/{sha}/config.json``. A gated
-    model whose ``config.json`` is refused is still returned, with a warning
-    and an unknown context length.
-
-    Args:
-        ref: Reference from ``parse_hf_link``.
-        token: Optional Hugging Face token, sent only as ``Authorization``.
-        get_json: JSON fetcher with the ``http.get_json`` signature.
-
-    Returns:
-        Validated metadata; malformed optional fields become ``None`` and
-        are named in a warning.
-
-    Raises:
-        CatalogError: ``invalid_model_link`` or ``invalid_token`` for bad
-            input; ``model_not_found`` for a 404, a disabled repository, or
-            a 401 without a token (the Hub hides private repositories);
-            ``model_gated`` for a 403, ``GatedRepo`` or a 401 with a token;
-            ``upstream_unavailable`` for unusable required fields; or any
-            transport error from ``get_json``.
-
-    """
-    headers = auth_headers(token)
-    try:
-        data = get_json(
-            _model_api_url(ref), headers=headers, max_bytes=MODEL_API_MAX_BYTES
-        )
-    except CatalogError as exc:
-        raise _model_api_error(exc, ref, token is not None) from None
-    if not isinstance(data, dict):
-        raise shape_error("the response is not an object")
-
+def _operator_warnings(
+    *, requires_remote_code: bool, gated: bool, private: bool, total_bytes: int
+) -> list[str]:
+    """What the operator must review or prepare before the nodes can use the model."""
     warnings: list[str] = []
-    malformed: list[str] = []
-    repo_id = _canonical_repo_id(data, ref, warnings)
-    sha = data.get("sha")
-    if not isinstance(sha, str) or not COMMIT_RE.fullmatch(sha):
-        raise shape_error("the resolved commit is not a 40-hex lowercase sha")
-    requested = ref.revision if ref.revision is not None else "main"
-    pinned_request = ref.revision is not None and COMMIT_RE.fullmatch(
-        ref.revision.lower()
-    )
-    if pinned_request and sha != requested.lower():
-        raise shape_error("the resolved commit does not match the requested one")
-    gated = _bool_field(data, "gated")
-    private = _bool_field(data, "private")
-    if data.get("disabled") is True:
-        raise CatalogError(
-            "model_not_found",
-            f"{repo_id} has been disabled on Hugging Face.",
-            "Choose another repository.",
-        )
-    files = _siblings(data)
-    weight_format, weights = _select_weights(files, warnings)
-
-    api_config = data.get("config")
-    if api_config is None:
-        api_config = {}
-    elif not isinstance(api_config, dict):
-        raise shape_error("the embedded config is not an object")
-
-    config: dict[str, Any] = {}
-    if any(item.name == "config.json" for item in files):
-        config_url = file_url(repo_id, sha, "config.json")
-        config = _fetch_config(get_json, config_url, headers, gated, warnings)
-    elif weight_format != "gguf":
-        warnings.append(
-            "No config.json at the repository root; architecture details come "
-            "from Hub metadata only."
-        )
-
-    configs = (config, api_config)
-    requires_remote_code = any("auto_map" in item for item in configs)
     if requires_remote_code:
         warnings.append(
             "config.json declares auto_map custom code; vLLM may need "
             "--trust-remote-code. Review the repository's Python files before "
             "enabling it."
         )
-    total_bytes = sum(item.size_bytes for item in files)
     if gated:
         warnings.append(
             "Gated model: accept its terms on huggingface.co and run "
@@ -679,81 +596,108 @@ def fetch_model_info(
             f"Large download: {format_gib(total_bytes)} in total; every node that "
             "serves the model needs a local copy."
         )
-    license_name = _license(data.get("cardData"), malformed)
-    pipeline_tag = _token_field(
-        data.get("pipeline_tag"), _TOKEN_RE, malformed, "pipeline_tag"
-    )
-    library_name = _token_field(
-        data.get("library_name"), _TOKEN_RE, malformed, "library_name"
-    )
-    architectures = _architectures(configs, malformed)
-    model_type = _first_token(configs, "model_type", malformed)
-    context_length = _context_length(config, data.get("gguf"), malformed)
-    torch_dtype = _dtype(config, malformed)
-    quantization = _quantization(configs, malformed)
-    parameter_count = _parameter_count(data, malformed)
-    routed_experts = _text_count(
-        config,
-        ("num_experts", "moe_num_experts", "n_routed_experts", "num_local_experts"),
-        malformed,
-    )
-    attention_heads = _text_count(config, ("num_attention_heads",), malformed)
-    kv_heads = _text_count(
-        config,
-        (
-            "n_head_kv",
-            "num_kv_heads",
-            "num_key_value_heads",
-            "multi_query_group_num",
-            "num_attention_groups",
-        ),
-        malformed,
-    )
-    engram_layers = _engram_layers(config, malformed)
-    if malformed:
-        fields = ", ".join(sorted(set(malformed))[:8])
-        warnings.append(f"Ignored malformed metadata field(s): {fields}.")
-    return HFModelInfo(
-        repo_id=repo_id,
-        revision=sha,
-        requested_revision=requested,
+    return warnings
+
+
+def fetch_model_info(
+    ref: HFReference,
+    *,
+    token: str | None = None,
+    get_json: Callable[..., Any] = http.get_json,
+) -> HFModelInfo:
+    """Fetch Hub metadata for ``ref`` pinned to the commit the Hub resolved.
+
+    A malformed optional field becomes ``None`` and is named in a warning. A gated
+    model whose ``config.json`` is refused is still returned, with a warning.
+
+    Raises:
+        CatalogError: ``invalid_token``, ``model_not_found`` (also for a disabled
+            repository), ``model_gated``, ``upstream_unavailable`` for unusable
+            required fields, or a transport error from ``get_json``.
+
+    """
+    headers = auth_headers(token)
+    try:
+        data = get_json(
+            _model_api_url(ref), headers=headers, max_bytes=MODEL_API_MAX_BYTES
+        )
+    except CatalogError as exc:
+        raise _model_api_error(exc, ref, token is not None) from None
+    if not isinstance(data, dict):
+        raise shape_error("the response is not an object")
+
+    warnings: list[str] = []
+    malformed: list[str] = []
+    repo_id = _canonical_repo_id(data, ref, warnings)
+    sha = _resolved_commit(data, ref)
+    gated = _bool_field(data, "gated")
+    private = _bool_field(data, "private")
+    if data.get("disabled") is True:
+        raise CatalogError(
+            "model_not_found",
+            f"{repo_id} has been disabled on Hugging Face.",
+            "Choose another repository.",
+        )
+    files = _listed_files(data)
+    weight_format, weights = _select_weights(files, warnings)
+    embedded_config = _embedded_config(data)
+    config: dict[str, Any] = {}
+    if any(item.name == "config.json" for item in files):
+        config_url = file_url(repo_id, sha, "config.json")
+        config = _fetch_config(get_json, config_url, headers, gated, warnings)
+    elif weight_format != "gguf":
+        warnings.append(
+            "No config.json at the repository root; architecture details come "
+            "from Hub metadata only."
+        )
+    configs = (config, embedded_config)
+    requires_remote_code = any("auto_map" in item for item in configs)
+    total_bytes = sum(item.size_bytes for item in files)
+    warnings += _operator_warnings(
+        requires_remote_code=requires_remote_code,
         gated=gated,
         private=private,
-        license=license_name,
-        pipeline_tag=pipeline_tag,
-        library_name=library_name,
-        architectures=architectures,
-        model_type=model_type,
-        max_position_embeddings=context_length,
-        torch_dtype=torch_dtype,
-        quantization=quantization,
-        parameter_count=parameter_count,
+        total_bytes=total_bytes,
+    )
+    info = HFModelInfo(
+        repo_id=repo_id,
+        revision=sha,
+        requested_revision=ref.revision if ref.revision is not None else "main",
+        gated=gated,
+        private=private,
+        license=_license(data.get("cardData"), malformed),
+        pipeline_tag=_token_field(
+            data.get("pipeline_tag"), _TOKEN_RE, malformed, "pipeline_tag"
+        ),
+        library_name=_token_field(
+            data.get("library_name"), _TOKEN_RE, malformed, "library_name"
+        ),
+        architectures=_architectures(configs, malformed),
+        model_type=_model_type(configs, malformed),
+        max_position_embeddings=_context_length(config, data, malformed),
+        torch_dtype=_dtype(config, malformed),
+        quantization=_quantization(configs, malformed),
+        parameter_count=_parameter_count(data, malformed),
         weight_format=weight_format,
         weight_files=tuple(weights),
         weight_bytes=sum(item.size_bytes for item in weights),
         total_bytes=total_bytes,
         file_count=len(files),
-        warnings=tuple(warnings),
+        warnings=(),
         requires_remote_code=requires_remote_code,
-        routed_experts=routed_experts,
-        attention_heads=attention_heads,
-        kv_heads=kv_heads,
-        engram_layers=engram_layers,
+        routed_experts=_text_count(config, _ROUTED_EXPERT_KEYS, malformed),
+        attention_heads=_text_count(config, ("num_attention_heads",), malformed),
+        kv_heads=_text_count(config, _KV_HEAD_KEYS, malformed),
+        engram_layers=_engram_layers(config, malformed),
     )
+    if malformed:
+        fields = ", ".join(sorted(set(malformed))[:8])
+        warnings.append(f"Ignored malformed metadata field(s): {fields}.")
+    return replace(info, warnings=tuple(warnings))
 
 
 def default_served_alias(info: HFModelInfo) -> str:
-    """Return a default ``--served-model-name`` alias for the model.
-
-    Args:
-        info: Metadata from ``fetch_model_info``.
-
-    Returns:
-        The lowercase model name with invalid characters replaced by ``-``,
-        dashes collapsed, at most 64 characters, matching
-        ``^[a-z0-9][a-z0-9._-]{0,63}$``; ``model`` if nothing remains.
-
-    """
+    """A ``--served-model-name`` that matches ``^[a-z0-9][a-z0-9._-]{0,63}$``."""
     name = info.repo_id.rsplit("/", 1)[-1].lower()
     alias = re.sub(r"[^a-z0-9._-]+", "-", name)
     alias = re.sub(r"-{2,}", "-", alias)
