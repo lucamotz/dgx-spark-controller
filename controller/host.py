@@ -133,6 +133,9 @@ class ServiceHost:
             app=lambda: self.app, state_path=paths.data_dir / "watchdog.json"
         )
         self._build(start_reconciliation=start_reconciliation)
+        # As of the last finished build. The health route reads it without the mutex:
+        # the launcher takes a service that does not answer in time for a dead one.
+        self.setup_required = self._app is None
         self.recipes.recover_interrupted()
         self.updates.start()
         self.watchdog.start()
@@ -185,7 +188,6 @@ class ServiceHost:
             if self._app is not None and not self._app.close_if_idle():
                 return
             self._app = self._node_ops = self._update_ops = None
-            self._reload_pending = False
             try:
                 self._build(start_reconciliation=self._unsettled)
             except Exception as error:
@@ -196,6 +198,9 @@ class ServiceHost:
                 if problem != self._config_error:
                     logger.exception("the reload failed and will be tried again")
                 self._config_error = problem
+            else:
+                self._reload_pending = False
+            self.setup_required = self._app is None
 
     def close(self) -> None:
         """Stop local workers; remote deployments are intentionally left running."""

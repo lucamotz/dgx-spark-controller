@@ -98,8 +98,10 @@ watchdog, and the update service and relay for the whole process. It builds a
   setup mode and requests are told why. Without an application, every request
   and watchdog tick tries again, so a repaired or new `nodes.json` needs no
   restart. If the service started without an application, the first one runs the
-  startup reconciliation. The journal, wizard state and the prepare worker
-  survive rebuilds.
+  startup reconciliation, unless the journal is empty. API requests wait for
+  it; only `GET /api/health` does not, because the launcher takes a service that
+  does not answer it for another program. The journal, wizard state and the
+  prepare worker survive rebuilds.
 
 Profiles are loaded from the hand-reviewed directory (`<config>/profiles`) and
 the generated directory (`<data>/profiles`); see

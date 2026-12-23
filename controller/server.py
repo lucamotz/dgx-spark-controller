@@ -301,13 +301,13 @@ class ControllerRequestHandler(BaseHTTPRequestHandler):
             )
 
     def _health(self) -> dict[str, Any]:
-        status = self.server.host.status()
+        host = self.server.host
         return {
             "status": "ok",
             "version": VERSION,
             "schema_version": SCHEMA_VERSION,
-            "mode": status["mode"],
-            "setup_required": status["setup_required"],
+            "mode": host.mode,
+            "setup_required": host.setup_required,
         }
 
     def _setup_bootstrap(self, host: ServiceHost) -> dict[str, Any]:

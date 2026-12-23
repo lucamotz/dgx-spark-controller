@@ -118,10 +118,13 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         self.onboard(self.host.setup)
         nodes = sorted(self.host.current_nodes())
         answers: list[Future] = []
+        health: list[tuple[int, dict]] = []
 
         def load_nodes_under_requests(path: Path):
+            # Without an answer in time, the launcher takes the service for dead.
+            answer = clients.submit(self.request, "GET", "/api/health")
+            health.append(answer.result(timeout=2))
             for route in (
-                ("GET", "/api/health"),
                 ("GET", "/api/v1/nodes"),
                 ("GET", "/api/v1/operations"),
                 ("POST", "/api/v1/reconcile"),
@@ -137,10 +140,10 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
             patch("controller.host.load_nodes", load_nodes_under_requests),
         ):
             self.host.request_reload()
-            health, listed, operations, reconcile, recipe_nodes = (
+            listed, operations, reconcile, recipe_nodes = (
                 answer.result(timeout=5) for answer in answers
             )
-        self.assertFalse(health[1]["setup_required"])
+        self.assertEqual([False], [body["setup_required"] for _, body in health])
         self.assertEqual(200, listed[0], listed)
         self.assertEqual(nodes, sorted(node["id"] for node in listed[1]["items"]))
         self.assertEqual(200, operations[0], operations)
@@ -174,6 +177,23 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         status, nodes = self.request("GET", "/api/v1/nodes")
         self.assertEqual((200, 2), (status, len(nodes["items"])))
         self.assertIsNone(self.host.status()["config_error"])
+
+    def test_a_reload_whose_refresh_cannot_start_is_tried_again(self) -> None:
+        self.onboard(self.host.setup)
+        with (
+            self.assertLogs("controller.host", "ERROR"),
+            patch(
+                "controller.host.threading.Thread",
+                side_effect=RuntimeError("can't start new thread"),
+            ),
+        ):
+            self.host.request_reload()
+        self.assertTrue(self.host.status()["reload_pending"])
+        self.assertIsNotNone(self.host.app)
+        status = self.host.status()
+        self.assertEqual(
+            (False, None), (status["reload_pending"], status["config_error"])
+        )
 
     def test_requests_name_the_invalid_configuration_file_until_its_repair(
         self,
