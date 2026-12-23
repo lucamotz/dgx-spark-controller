@@ -472,7 +472,8 @@ All setup routes work in setup mode. None of them changes anything on a node.
   remains as a boolean.
 - `POST /api/v1/setup/links` with `{"host", "port"}` pings the cluster
   addresses of every other identified node from that node and returns
-  `{"links": {"198.51.100.2": true}}`.
+  `{"links": {"198.51.100.2": true}}`. More than 256 addresses are refused with
+  `too_many_cluster_addresses` before anything runs on a node.
 - `POST /api/v1/setup/nodes` with `{"nodes": [...], "replace": false}` writes
   `nodes.json` from nodes identified in the last 30 minutes (`409
   node_not_identified` otherwise). Each entry needs `host`, `port` and

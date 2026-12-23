@@ -225,6 +225,7 @@ An operation created while the controller shuts down is cancelled with event
 | `invalid_ssh_user`, `invalid_ssh_key_path`, `ssh_key_not_found`, `ssh_key_permissions` | key or user rejected |
 | `ssh_key_exists`, `ssh_key_generation_failed`, `public_key_missing`, `public_key_invalid` | controller key generation or public key problems |
 | `node_not_identified` | save attempted for a node not identified in the last 30 minutes |
+| `too_many_cluster_addresses` | link check refused: the other nodes report more than 256 cluster addresses |
 | `invalid_node_id`, `invalid_display_name`, `invalid_model_root`, `invalid_cluster_address`, `duplicate_node_id`, `invalid_node_config` | save rejected |
 | `nodes_file_unreadable` | the existing `nodes.json` cannot be merged; save with replace |
 

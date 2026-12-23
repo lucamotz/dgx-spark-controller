@@ -19,7 +19,7 @@ import unittest
 from pathlib import Path
 from typing import Any
 
-from discovery_fakes import FakeRunner, printing_runner
+from discovery_fakes import FakeRunner, assert_discovery_error, printing_runner
 from harness import install_stubs
 
 from controller.discovery.identify import (
@@ -186,6 +186,18 @@ class LinkScriptTests(unittest.TestCase):
         dead = {"10.0.0.3", "10.0.0.40"}
         self.assertEqual({peer: peer not in dead for peer in peers}, links)
         self.assertEqual(1, len(sessions))
+
+    def test_too_many_peers_are_refused_before_ssh(self) -> None:
+        """A faulty node must not make another one start thousands of pings."""
+        peers = [f"10.0.{i // 256}.{i % 256}" for i in range(257)]
+        runner = FakeRunner({"ssh": ""})
+        with assert_discovery_error(self, "too_many_cluster_addresses"):
+            check_cluster_links(TARGET, peers, known_hosts_options=(), runner=runner)
+        self.assertEqual([], runner.calls)
+        links = check_cluster_links(
+            TARGET, peers[:256], known_hosts_options=(), runner=runner
+        )
+        self.assertEqual((256, 1), (len(links), len(runner.calls)))
 
     def test_each_result_is_one_write(self) -> None:
         """So results that are ready at the same time cannot mix within a line."""
