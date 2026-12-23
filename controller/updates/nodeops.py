@@ -357,7 +357,7 @@ echo STAGED=1
         raise UpdateNodeError(
             "relay_tunnel_failed",
             f"Node {node_id} could not reach the controller's update relay. "
-            f"another program may hold port {RELAY_REMOTE_PORT} there.",
+            f"Another program may hold port {RELAY_REMOTE_PORT} there.",
         )
 
     def _call_helper(

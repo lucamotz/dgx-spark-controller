@@ -288,10 +288,12 @@ class HelperCallTests(unittest.TestCase):
         with (
             patch("controller.updates.nodeops.subprocess.Popen", return_value=process),
             patch("controller.updates.nodeops.time", clock),
-            raises_code(self, UpdateNodeError, "relay_tunnel_failed"),
+            self.assertRaises(UpdateNodeError) as caught,
         ):
             SSHUpdateNodeOps(executor, {}).open_relay(["spark-a"], RELAY)
 
+        self.assertEqual("relay_tunnel_failed", caught.exception.code)
+        self.assertIn("relay. Another program may hold", caught.exception.message)
         self.assertTrue(process.terminated)
 
     def test_open_relay_closes_every_tunnel_when_one_fails(self) -> None:

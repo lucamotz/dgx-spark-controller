@@ -342,8 +342,17 @@ class CrashDetectionTests(WatchdogTestCase):
         self.tick(2)
 
         self.assertEqual("deployment_unrecognized", report.error_code)
+        self.assertIn(f"but {HEAD} runs a workload", report.error_message)
         self.assertEqual([], self.operations(RECOVER))
         self.assertEqual("tts", self.transport.node(HEAD).active_deployment_id)
+
+    def test_foreign_workloads_on_several_nodes_are_all_named(self) -> None:
+        self.build(AUTO_RECOVER)
+        self.serve(HEAD, WORKER, managed=False)
+        report = self.confirm()
+
+        self.assertEqual("deployment_unrecognized", report.error_code)
+        self.assertIn(f"but {HEAD}, {WORKER} run a workload", report.error_message)
 
     def test_a_crash_is_recovered_once_the_foreign_workload_is_gone(self) -> None:
         self.build(AUTO_RECOVER)
