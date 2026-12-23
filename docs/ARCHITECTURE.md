@@ -57,7 +57,7 @@ controller.host               ServiceHost: setup mode, hot reload, long-lived se
 └─ controller.watchdog        probes serving deployments and their draft acceptance; queues reports and recoveries
 controller.catalog            allowlisted HTTPS JSON and safetensors headers: huggingface, vllm_releases, http
 controller.config, domain     strict JSON parsing into immutable records
-controller.errors             base class of the failures the API reports
+controller.errors             base class of failures with a code and a next step
 controller.operations, persistence  operation records and the SQLite journal
 controller.paths              per-OS config, data and log directories; private file writes
 controller.webui              static HTML, CSS and ES modules

@@ -23,7 +23,7 @@ controller/                 the installable package
 ├── operations.py           operation records and phase transitions
 ├── persistence.py          SQLite journal, events, idempotency, leases
 ├── domain.py, config.py    immutable records and strict JSON parsing
-├── errors.py               base class of the failures the API reports
+├── errors.py               base class of failures with a code and a next step
 ├── paths.py                per-OS directories, DGX_CONTROLLER_HOME
 ├── telemetry.py            shared capacity sample cache
 ├── transport/              NodeTransport, fake, SSH executor, managed SSH and its probe/preflight/cluster scripts, telemetry probe

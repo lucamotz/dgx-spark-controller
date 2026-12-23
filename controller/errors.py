@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the DGX Spark Controller project
 
-"""The base class of every failure the API reports to the operator."""
+"""The base class of failures that carry a code and a next step."""
 
 from __future__ import annotations
 
@@ -11,7 +11,8 @@ class ControllerError(Exception):
 
     Attributes:
         code: Stable machine-readable code.
-        message: Explanation without secrets or untrusted remote text.
+        message: Explanation. It can quote a node, so pass it through
+            ``resources.safe_text`` before display.
         remediation: Next step for the operator, possibly empty.
 
     """

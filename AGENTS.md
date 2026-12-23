@@ -10,10 +10,10 @@ correctness and safety come before convenience. The rules follow the
 - Search the open issues and pull requests before you start. Do not open a
   second pull request for the same change; explain a different approach in the
   issue.
-- No busywork pull requests: bundle a typo, a rename or a style fix with
-  substantive work.
-- One concern per pull request. A refactor changes no behavior: no API field,
-  error code, journal event, remote script byte or test expectation.
+- One concern per pull request, and no busywork: collect small fixes of one
+  kind into one pull request instead of opening one for each.
+- A refactor changes no behavior: no API field, error code, journal event or
+  remote script byte.
 - A human submitter understands and defends every changed line, also when an
   agent wrote it. The description says that AI assistance was used, what
   changes and why, and which checks ran with their results.
@@ -85,11 +85,12 @@ synchronize with a fixed sleep; poll a condition with a timeout.
 
   | Need | Use |
   | --- | --- |
-  | an error the operator sees | a subclass of `errors.ControllerError` |
+  | an error with a code and a next step | a subclass of `errors.ControllerError` |
   | a private local file | `paths.write_private_file`, `paths.write_private_json` |
   | a timestamp or a cutoff | `operations.utc_now` |
-  | a hash, digest, commit or release tag check | the patterns in `domain` |
-  | end an operation with an error | `OperationJournal.finish_with_error` |
+  | a lowercase hash, digest, commit or release tag check | the patterns in `domain` |
+  | end a load, unload, recover or update with an `OperationError` | `OperationJournal.finish_with_error` |
+  | end a recipe operation with an error | `recipes.journaling` |
   | `KEY=VALUE` output of a remote script | `transport.script_output` |
   | text shown in the browser | `resources.safe_text` |
 
@@ -108,7 +109,7 @@ synchronize with a fixed sleep; poll a condition with a timeout.
 
 The service uses only the Python standard library, and the UI has no packages
 and no build step. Keep both that way. A new development tool needs a reason
-that the present ones do not cover, and its version is pinned in one place.
+that the present ones do not cover.
 
 ### Commit messages
 

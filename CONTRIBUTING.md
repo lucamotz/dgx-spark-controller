@@ -8,6 +8,6 @@ tests, coding style and the safety contracts. Read it first.
    [AGENTS.md](AGENTS.md).
 2. Work on a branch, and sign off your commits (`git commit -s`; the
    pre-commit hook adds the line for you).
-3. Run the tests and `.venv/bin/pre-commit run --all-files`. Both are offline
-   and never contact a node.
+3. Run the tests and `.venv/bin/pre-commit run --all-files`. Neither
+   contacts a node.
 4. Open a pull request and fill in its template.
