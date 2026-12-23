@@ -39,6 +39,7 @@ class Element {
   // What the user or a script entered, else what the markup says.
   get value() {
     if (this.entered !== undefined) return this.entered;
+    if (this.type === "number" && Number.isNaN(Number(this.attributes.value))) return "";
     if (this.tagName !== "SELECT") return this.attributes.value ?? "";
     const options = this.querySelectorAll("option");
     const shown = options.find((option) => "selected" in option.attributes) ?? options[0];
@@ -49,13 +50,16 @@ class Element {
 
   get textContent() { return this.children.map((child) => child.textContent ?? child).join(""); }
 
-  set textContent(text) { this.children = [String(text)]; }
+  set textContent(text) {
+    this.children.forEach(detach);
+    this.children = [String(text)];
+  }
 
   get innerHTML() { return this.markup ?? ""; }
 
   set innerHTML(markup) {
     this.markup = markup;
-    for (const child of this.children) if (child instanceof Element) child.parent = null;
+    this.children.forEach(detach);
     this.children = [];
     let parent = this;
     for (const [, closing, tag, attributes, text] of markup.matchAll(TOKENS)) {
@@ -109,13 +113,16 @@ class Element {
     const { parent } = this;
     if (element === this) return;
     parent.children[parent.children.indexOf(this)] = element;
+    detach(this);
     element.parent = parent;
-    this.parent = null;
   }
 
   append(element) { element.parent = this; this.children.push(element); }
 
-  remove() { this.parent.children = this.parent.children.filter((child) => child !== this); }
+  remove() {
+    this.parent.children = this.parent.children.filter((child) => child !== this);
+    detach(this);
+  }
 
   setAttribute(name, value) { this.attributes[name] = value; }
 
@@ -139,11 +146,18 @@ class Element {
   click() { this.focus(); this.dispatch("click"); }
 }
 
+// A removed element loses the focus, and does not get it back when it returns.
+function detach(node) {
+  if (!(node instanceof Element)) return;
+  const { document } = globalThis;
+  if (node.contains(document.focused)) document.focused = null;
+  node.parent = null;
+}
+
 class Document extends Element {
   constructor() { super("#document"); }
 
-  // An element that a redraw removed no longer has the focus.
-  get activeElement() { return this.contains(this.focused) ? this.focused : null; }
+  get activeElement() { return this.focused ?? null; }
 
   createElement(tag) { return new Element(tag); }
 }
