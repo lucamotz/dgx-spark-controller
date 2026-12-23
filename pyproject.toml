@@ -53,6 +53,8 @@ controller = ["webui/*.html", "webui/*.css", "webui/*.js"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+# The integration tests share the helpers of the unit tests.
+pythonpath = ["tests/unit"]
 addopts = "-ra"
 
 [tool.ruff]

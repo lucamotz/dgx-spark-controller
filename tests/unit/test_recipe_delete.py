@@ -29,8 +29,8 @@ from controller.operations import (
 )
 from controller.persistence import OperationJournal
 from controller.projection import project_deployment
+from controller.recipes.fake import FakeRecipeNodeOps
 from controller.recipes.generated import read_profiles
-from controller.recipes.nodeops import FakeRecipeNodeOps
 
 UNREADABLE_FILES = (
     "recipes/r-0123456789ab.json",

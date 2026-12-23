@@ -16,7 +16,7 @@ from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
-from harness import wait_until
+from harness import raises_code, wait_until
 
 from controller.app import ApplicationError, ControllerApplication
 from controller.config import load_nodes, load_profiles
@@ -78,7 +78,6 @@ class ControllerApplicationTests(unittest.TestCase):
             journal=self.journal,
             transport=self.transport,
             start_reconciliation=False,
-            owns_journal=False,
         )
         self.addCleanup(self.journal.close)
         self.addCleanup(self.app.close)
@@ -203,12 +202,10 @@ class ControllerApplicationTests(unittest.TestCase):
         )
 
     def test_invalid_duplicate_placement_is_rejected_before_journaling(self) -> None:
-        with self.assertRaises(ApplicationError) as raised:
+        with raises_code(self, ApplicationError, "invalid_placement"):
             self.app.submit_load(
                 {**MIMO_LOAD, "node_ids": [FIRST, FIRST]}, idempotency_key="duplicate"
             )
-
-        self.assertEqual("invalid_placement", raised.exception.code)
         self.assertEqual([], self.journal.list_operations())
 
     def test_mimo_projection_assigns_worker_then_control_head(self) -> None:
@@ -222,12 +219,11 @@ class ControllerApplicationTests(unittest.TestCase):
         self.assertEqual(88883822114, spec.profile["required_memory_bytes"])
 
     def test_load_is_idempotent_durable_and_never_accepts_script_input(self) -> None:
-        with self.assertRaises(ApplicationError) as raised:
+        with raises_code(self, ApplicationError, "invalid_request"):
             self.app.submit_load(
                 {**MIMO_LOAD, "script_path": "/unreviewed.sh"},
                 idempotency_key="load-with-path",
             )
-        self.assertEqual("invalid_request", raised.exception.code)
         self.assertEqual([], self.journal.list_operations())
 
         loaded = self._load_mimo()
@@ -404,10 +400,8 @@ class ControllerApplicationTests(unittest.TestCase):
     def test_closed_application_cancels_what_it_cannot_run(self) -> None:
         self.app.close()
 
-        with self.assertRaises(ApplicationError) as raised:
+        with raises_code(self, ApplicationError, "controller_shutting_down"):
             self.app.submit_load(MIMO_LOAD, idempotency_key="late")
-
-        self.assertEqual("controller_shutting_down", raised.exception.code)
         (record,) = self.journal.list_operations()
         self.assertEqual("cancelled", record.state.value)
 
@@ -433,10 +427,9 @@ class ControllerApplicationTests(unittest.TestCase):
                     patch.object(
                         self.journal, "get_operation", read_before_the_worker_claims
                     ),
-                    self.assertRaises(ApplicationError) as raised,
+                    raises_code(self, ApplicationError, "operation_not_cancellable"),
                 ):
                     self.app.cancel_operation(operation.id, idempotency_key="cancel")
-                self.assertEqual("operation_not_cancellable", raised.exception.code)
                 self.assertIs(OperationState.RUNNING, read(operation.id).state)
 
     def test_a_cancelled_operation_never_runs_and_blocks_nothing(self) -> None:

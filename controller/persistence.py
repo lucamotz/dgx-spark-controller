@@ -323,6 +323,10 @@ class OperationJournal:
             ).fetchall()
         return [self._operation_from_row(row) for row in rows]
 
+    def active_operations(self) -> list[OperationRecord]:
+        """The queued and running operations, newest first."""
+        return self.list_operations([OperationState.QUEUED, OperationState.RUNNING])
+
     def events(self, operation_id: str) -> list[OperationEvent]:
         """The events of one operation in order."""
         with self._mutex:

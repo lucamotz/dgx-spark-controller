@@ -189,9 +189,9 @@ class OperationOrchestrator:
                 needs_attention=progress.mutated,
             )
 
-    def preflight(self, spec: DeploymentSpec) -> list[Mapping[str, str]]:
-        """Every failed read-only preflight check of a placement."""
-        return self._verifier.preflight(spec)
+    def require_preflight(self, specs: Sequence[DeploymentSpec]) -> None:
+        """Refuse to go on if a read-only preflight check of ``specs`` fails."""
+        self._verifier.require_preflight(specs)
 
     def maintenance_leases(
         self, operation_id: str, node_ids: Sequence[str], message: str
@@ -205,16 +205,6 @@ class OperationOrchestrator:
     def heartbeat(self, operation_id: str) -> None:
         """Renew the operation's leases during a long step."""
         self._leases.renew(operation_id)
-
-    def note(
-        self,
-        operation_id: str,
-        code: str,
-        message: str,
-        details: Mapping[str, Any] | None = None,
-    ) -> None:
-        """Journal an event at the operation's current phase."""
-        self.journal.advance(operation_id, code=code, message=message, details=details)
 
     def stop_for_maintenance(
         self, operation_id: str, records: Sequence[DeploymentRecord]
@@ -296,16 +286,16 @@ class OperationOrchestrator:
         """
         if not specs:
             return []
-        self.note(
+        self.journal.advance(
             operation_id,
-            "restore_preflight_started",
-            "Running the restored profiles' preflight checks.",
+            code="restore_preflight_started",
+            message="Running the restored profiles' preflight checks.",
         )
         try:
-            self._require_preflight(specs)
+            self.require_preflight(specs)
         except PreflightFailed:
             # One lost SSH answer must not leave the deployments down.
-            self._require_preflight(specs)
+            self.require_preflight(specs)
         placements = [(spec, require_canary_request(spec)) for spec in specs]
         started: list[_Rank] = []
         try:
@@ -407,7 +397,7 @@ class OperationOrchestrator:
             code="preflight_started",
             message="Running all read-only preflight checks.",
         )
-        self._require_preflight([spec])
+        self.require_preflight([spec])
         canary = require_canary_request(spec)
 
         if all(
@@ -971,11 +961,6 @@ class OperationOrchestrator:
             message="Reviewed placement is stopped and the node baseline is verified.",
             result={"recovered": True},
         )
-
-    def _require_preflight(self, specs: Sequence[DeploymentSpec]) -> None:
-        failures = [failure for spec in specs for failure in self.preflight(spec)]
-        if failures:
-            raise PreflightFailed(failures)
 
     def _observe_reachable(self, node_ids: Sequence[str]) -> dict[str, NodeObservation]:
         observations: dict[str, NodeObservation] = {}

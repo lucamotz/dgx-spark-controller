@@ -73,7 +73,8 @@ controller/                 the installable package
 │   ├── delete.py           the journaled delete-recipe run
 │   ├── artifacts.py        which weights and images a delete may remove
 │   ├── journaling.py       shared operation outcomes and prepare history
-│   ├── nodeops.py          prepare and removal steps over SSH, and a fake
+│   ├── nodeops.py          prepare and removal steps over SSH
+│   ├── fake.py             the same steps on in-memory nodes, for fake mode
 │   ├── removal_scripts.py  the fixed scripts that delete files on a node
 │   └── templates/vllm-release/   pinned prepare.sh, start.sh, stop.sh
 ├── updates/                scheduled system updates of the nodes

@@ -82,7 +82,6 @@ CONFIRM_SECONDS = 60.0
 REPORT_RETRY_SECONDS = 300.0
 _SERVING_OWNERS = frozenset({OperationAction.LOAD, OperationAction.UPDATE})
 _REPORTS = frozenset({OperationAction.CRASH_REPORT, OperationAction.QUALITY_REPORT})
-_ACTIVE = frozenset({OperationState.QUEUED, OperationState.RUNNING})
 _LEFT_NOTHING = frozenset({OperationState.FAILED, OperationState.CANCELLED})
 
 
@@ -199,7 +198,7 @@ class DeploymentWatchdog:
         if app is not None:
             busy = {
                 operation_deployment_id(operation)
-                for operation in app.journal.list_operations(states=list(_ACTIVE))
+                for operation in app.journal.active_operations()
             }
             for record in app.journal.list_deployments():
                 status = self._status(app, record)
@@ -296,7 +295,7 @@ class DeploymentWatchdog:
             owner is None
             or record.profile_id not in app.profiles
             or not set(record.node_ids).issubset(app.nodes)
-            or owner.state in _ACTIVE
+            or not owner.state.terminal
         ):
             return None
         if _left_serving(record, owner):

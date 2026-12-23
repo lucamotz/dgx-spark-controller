@@ -34,10 +34,11 @@ from controller.domain import (
 )
 from controller.paths import AppPaths
 from controller.persistence import OperationJournal
+from controller.projection import shared_deployment_id
 from controller.recipes.catalog_client import CatalogClient
+from controller.recipes.fake import FakeRecipeNodeOps
 from controller.recipes.local_images import LocalImageCatalog
 from controller.recipes.nodeops import (
-    FakeRecipeNodeOps,
     RecipeNodeOps,
     SSHRecipeNodeOps,
 )
@@ -243,7 +244,6 @@ class ServiceHost:
                 transport=transport,
                 start_reconciliation=start_reconciliation,
                 live_operations=self.recipes.live_operation_ids,
-                owns_journal=False,
                 update_ops=update_ops,
                 update_relay=self.update_relay,
                 update_settings=self.updates.settings,
@@ -373,8 +373,8 @@ def _script_unit_recipes(
     for profile in profiles:
         if profile.deployment_mode is not DeploymentMode.INDEPENDENT:
             continue
-        expected_hash = profile.runner.expected_sha256
-        if not expected_hash:
+        sha256 = profile.runner.expected_sha256
+        if not sha256:
             raise ValueError(
                 "live systemd runner requires a pinned script SHA-256 for "
                 f"{profile.profile_id!r}"
@@ -382,7 +382,7 @@ def _script_unit_recipes(
         recipe = ScriptUnitRecipe(
             id=profile.runner.script_id,
             script_path=profile.runner.script_path,
-            sha256=expected_hash.lower(),
+            sha256=sha256,
             timeout_stop_seconds=profile.safety.recovery_timeout_s,
         )
         existing = recipes.get(recipe.id)
@@ -409,7 +409,7 @@ def _cluster_recipe(
     runner = profile.runner
     return ClusterScriptRecipe(
         profile_id=profile.profile_id,
-        deployment_id="dep-" + profile.profile_id,
+        deployment_id=shared_deployment_id(profile.profile_id),
         node_ids=selected_node_ids,
         control_node_id=runner.control_node_id or "",
         start_script_path=runner.script_path,

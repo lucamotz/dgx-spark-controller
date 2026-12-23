@@ -11,7 +11,6 @@ import re
 import socket
 import tempfile
 import threading
-import time
 import unittest
 from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -19,6 +18,8 @@ from contextlib import closing, suppress
 from datetime import datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
+
+from harness import raises_code, wait_until
 
 from controller.app import ApplicationError
 from controller.config import load_nodes, load_profiles
@@ -132,14 +133,13 @@ class HTTPTestCase(unittest.TestCase):
         status, body = accepted
         self.assertEqual(202, status, body)
         path = f"/api/v1/operations/{body['operation']['id']}"
-        deadline = time.monotonic() + 10
-        while time.monotonic() < deadline:
+
+        def ended() -> dict | None:
             status, operation = self.request("GET", path)
             self.assertEqual(200, status, operation)
-            if operation["state"] not in {"queued", "running"}:
-                return operation
-            time.sleep(0.01)
-        self.fail(f"{path} did not reach a terminal state")
+            return None if operation["state"] in {"queued", "running"} else operation
+
+        return wait_until(self, ended, message=f"{path} did not end")
 
 
 class HTTPAPITests(HTTPTestCase):
@@ -485,12 +485,9 @@ class UpdateRoutesTests(HTTPTestCase):
         )
 
         service.start_check()
-        deadline = time.monotonic() + 5
-        while (updates := service.overview())["checking"]:
-            self.assertLess(time.monotonic(), deadline)
-            time.sleep(0.01)
+        wait_until(self, lambda: not service.overview()["checking"])
 
-        self.assertIsNone(updates["check_error"])
+        self.assertIsNone(service.overview()["check_error"])
 
     def test_helper_install_then_update_now_runs_to_success(self) -> None:
         status, installed = self.request(
@@ -561,9 +558,8 @@ class UpdateRoutesTests(HTTPTestCase):
         return request
 
     def assert_request_refused(self, code: str, request: Future) -> None:
-        with self.assertRaises(ApplicationError) as caught:
+        with raises_code(self, ApplicationError, code):
             request.result(timeout=5)
-        self.assertEqual(code, caught.exception.code)
 
     def request_while_queuing(
         self,
@@ -636,9 +632,8 @@ class UpdateRoutesTests(HTTPTestCase):
         install_helper = ops.install_helper
 
         def install_meanwhile(node_id: str, password: str) -> None:
-            with self.assertRaises(ApplicationError) as caught:
+            with raises_code(self, ApplicationError, "helper_install_running"):
                 service.submit_update({}, idempotency_key="update-now")
-            self.assertEqual("helper_install_running", caught.exception.code)
             service.tick()
             self.assertEqual([], self.journal.list_operations())
             install_helper(node_id, password)

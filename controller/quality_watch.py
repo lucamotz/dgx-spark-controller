@@ -163,7 +163,7 @@ class QualityMonitor:
             and now - windows.since < watch.window_s
         ):
             return None
-        lines = transport.metrics(_serving_node_id(spec), spec)
+        lines = transport.metrics(spec.serving_assignment.node_id, spec)
         counters = None if lines is None else _parse_counters(lines)
         if counters is None:
             # The window stays open until the counters can be read again.
@@ -229,7 +229,7 @@ class QualityMonitor:
                 copies.sent_at = now
                 copies.pending = self._probing = self._probes.submit(
                     transport.copy_probe,
-                    _serving_node_id(spec),
+                    spec.serving_assignment.node_id,
                     spec,
                     CanaryRequest(
                         probe.timeout_s,
@@ -327,10 +327,6 @@ def _close_window(
         }
     )
     return True
-
-
-def _serving_node_id(spec: DeploymentSpec) -> str:
-    return next(item.node_id for item in spec.assignments if not item.is_worker)
 
 
 def _parse_counters(lines: Sequence[str]) -> _Counters | None:

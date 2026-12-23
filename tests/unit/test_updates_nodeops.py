@@ -239,9 +239,10 @@ class ParserTests(unittest.TestCase):
         for key in ("PACKAGES", "FIRMWARE", "REBOOT_REQUIRED"):
             for damaged in ("", f"{key}=\n", f"{key}=x\n", f"{key}=1e3\n"):
                 with self.subTest(key, damaged=damaged):
-                    with self.assertRaises(UpdateNodeError) as caught:
+                    with raises_code(
+                        self, UpdateNodeError, "update_check_failed"
+                    ) as caught:
                         parse_check(text.replace(f"{key}=0\n", damaged))
-                    self.assertEqual("update_check_failed", caught.exception.code)
                     self.assertIn(key, caught.exception.message)
 
     def test_failed_check_carries_a_safe_error_code(self) -> None:
@@ -254,9 +255,8 @@ class ParserTests(unittest.TestCase):
                 parse_check(text)
 
     def test_a_check_during_an_earlier_run_says_that_the_helper_is_busy(self) -> None:
-        with self.assertRaises(UpdateNodeError) as caught:
+        with raises_code(self, UpdateNodeError, "update_running") as caught:
             parse_check("ERROR=update-running\n")
-        self.assertEqual("update_running", caught.exception.code)
         self.assertIn("still busy", caught.exception.message)
 
 
@@ -276,9 +276,8 @@ class HelperCallTests(unittest.TestCase):
     def test_a_lost_connection_is_not_an_unreadable_answer(self) -> None:
         lost = SSHExecution(255, "PACKAGES=3\n", "")
         ops = SSHUpdateNodeOps(RecordingExecutor(lost), {})
-        with self.assertRaises(UpdateNodeError) as caught:
+        with raises_code(self, UpdateNodeError, "node_unreachable") as caught:
             ops.check("spark-a")
-        self.assertEqual("node_unreachable", caught.exception.code)
         self.assertIn("SSH connection to spark-a failed", caught.exception.message)
 
     def test_a_scheduled_reboot_is_accepted_whatever_ends_the_connection(self) -> None:
@@ -383,11 +382,9 @@ class HelperCallTests(unittest.TestCase):
         with (
             patch("controller.updates.nodeops.subprocess.Popen", return_value=process),
             patch("controller.updates.nodeops.time", clock),
-            self.assertRaises(UpdateNodeError) as caught,
+            raises_code(self, UpdateNodeError, "relay_tunnel_failed") as caught,
         ):
             SSHUpdateNodeOps(executor, {}).open_relay(["spark-a"], RELAY)
-
-        self.assertEqual("relay_tunnel_failed", caught.exception.code)
         self.assertIn("relay. Another program may hold", caught.exception.message)
         self.assertTrue(process.terminated)
 

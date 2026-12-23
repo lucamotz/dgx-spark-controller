@@ -45,7 +45,12 @@ from controller.operations import (
 )
 from controller.orchestrator import OperationOrchestrator
 from controller.persistence import OperationJournal
-from controller.projection import ProjectionError, endpoint_url, project_deployment
+from controller.projection import (
+    ProjectionError,
+    endpoint_url,
+    project_deployment,
+    shared_deployment_id,
+)
 from controller.reconcile import Reconciler
 from controller.resources import (
     PUBLIC_ID_RE,
@@ -156,7 +161,6 @@ class ControllerApplication:
         transport: NodeTransport,
         start_reconciliation: bool = True,
         live_operations: Callable[[], Collection[str]] = frozenset,
-        owns_journal: bool = True,
         update_ops: UpdateNodeOps | None = None,
         update_relay: UpdateRelay | None = None,
         update_settings: Callable[[], UpdateSettings] = UpdateSettings,
@@ -197,7 +201,6 @@ class ControllerApplication:
             self.profiles,
             crash_reports_dir,
         )
-        self._owns_journal = owns_journal
         self._observations: dict[str, CachedObservation] = {}
         self._warnings: list[str] = []
         self._mutex = threading.RLock()
@@ -220,8 +223,6 @@ class ControllerApplication:
             self._closed = True
         self._workers.shutdown(wait=True)
         self._cancel_waiting("The controller was shutting down, so nothing started.")
-        if self._owns_journal:
-            self.journal.close()
 
     def close_if_idle(self) -> bool:
         """Close unless lifecycle work is queued or running; say whether it did."""
@@ -244,9 +245,7 @@ class ControllerApplication:
                 return True
         return any(
             record.action not in RECIPE_ACTIONS
-            for record in self.journal.list_operations(
-                states=[OperationState.QUEUED, OperationState.RUNNING]
-            )
+            for record in self.journal.active_operations()
         )
 
     def lifecycle_idle(self) -> bool:
@@ -510,9 +509,7 @@ class ControllerApplication:
                 "Run the controller in live or fake mode with configured nodes.",
                 status=409,
             )
-        for record in self.journal.list_operations(
-            states=[OperationState.QUEUED, OperationState.RUNNING]
-        ):
+        for record in self.journal.active_operations():
             if (
                 record.action is OperationAction.UPDATE
                 and record.idempotency_key != idempotency_key
@@ -699,7 +696,7 @@ class ControllerApplication:
         self, profile: ModelProfile, nodes: Sequence[NodeConfig]
     ) -> DeploymentSpec:
         if profile.deployment_mode is DeploymentMode.SHARED_VLLM:
-            deployment_id = "dep-" + profile.profile_id
+            deployment_id = shared_deployment_id(profile.profile_id)
         else:
             deployment_id = "dep-" + uuid.uuid4().hex
         try:

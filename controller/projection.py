@@ -122,6 +122,11 @@ def project_deployment(
     )
 
 
+def shared_deployment_id(profile_id: str) -> str:
+    """The id of a shared profile's only deployment, which labels its containers."""
+    return f"dep-{profile_id}"
+
+
 def endpoint_url(profile: ModelProfile, node: NodeConfig) -> str:
     """The profile's OpenAI-compatible base URL on ``node``."""
     endpoint = profile.endpoint

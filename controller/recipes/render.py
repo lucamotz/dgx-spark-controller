@@ -22,6 +22,7 @@ from typing import Any
 
 from controller.config import parse_profile_document
 from controller.domain import ModelProfile, NodeConfig
+from controller.projection import shared_deployment_id
 from controller.recipes.spec import RecipeDraft, RecipeError, RecipeRuntime
 from controller.transport.preflight_checks import RECIPE_COMMIT_FILE
 from controller.transport.vllm_identity import VLLM_EXECUTABLE
@@ -438,7 +439,7 @@ def _base_environment(
     return {
         "RECIPE_FORMAT": "1",
         "CONTAINER_NAME": container_name_for(profile_id),
-        "DEPLOYMENT_LABEL": f"dep-{profile_id}",
+        "DEPLOYMENT_LABEL": shared_deployment_id(profile_id),
         "VLLM_IMAGE": draft.runtime.image,
         "VLLM_HEAD_IMAGE_ID": head_image_id,
         "WORKER_VLLM_IMAGE_ID": worker_image_id,

@@ -31,7 +31,6 @@ from controller.operations import (
     OperationAction,
     OperationRecord,
     OperationState,
-    latest_node_progress,
 )
 from controller.persistence import OperationJournal
 from controller.recipes.catalog_client import CatalogClient
@@ -57,6 +56,7 @@ from controller.recipes.spec import (
     settings_from_mapping,
 )
 from controller.recipes.store import RecipeStore
+from controller.resources import latest_node_progress
 
 DRAFT_KEYS = frozenset(
     {
@@ -419,9 +419,7 @@ class RecipeService:
         # First, because a run resumed below settles its own draft while it ends.
         self._settle_busy_drafts()
         live = self.live_operation_ids()
-        stale = self.journal.list_operations(
-            states=[OperationState.QUEUED, OperationState.RUNNING]
-        )
+        stale = self.journal.active_operations()
         for record in sorted(stale, key=lambda item: item.created_at):
             if record.action not in RECIPE_ACTIONS or record.id in live:
                 continue
@@ -536,9 +534,7 @@ class RecipeService:
         """Refuse a prepare: the update reboots the nodes under any download."""
         if any(
             record.action is OperationAction.UPDATE
-            for record in self.journal.list_operations(
-                states=[OperationState.QUEUED, OperationState.RUNNING]
-            )
+            for record in self.journal.active_operations()
         ):
             raise RecipeError(
                 "update_in_progress",

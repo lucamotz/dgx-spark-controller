@@ -16,7 +16,7 @@ from unittest.mock import patch
 
 from catalog_fakes import QWEN_LINK, fixture_catalog
 from discovery_fakes import assert_discovery_error
-from harness import wait_until
+from harness import raises_code, wait_until
 
 from controller.app import ApplicationError
 from controller.config import load_nodes
@@ -448,9 +448,8 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
         }
 
     def _assert_removal_refused(self, draft_id: str, unreadable: str) -> None:
-        with self.assertRaises(RecipeError) as refused:
+        with raises_code(self, RecipeError, "invalid_recipe") as refused:
             self._delete_recipe(draft_id, remove_artifacts=True)
-        self.assertEqual("invalid_recipe", refused.exception.code)
         self.assertIn(unreadable, refused.exception.message)
 
     def test_weights_stay_while_a_new_reviewed_profile_is_half_saved(self) -> None:
@@ -569,9 +568,8 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
         close_updates = self.host.updates.close
 
         def submit_then_close() -> None:
-            with self.assertRaises(ApplicationError) as raised:
+            with raises_code(self, ApplicationError, "controller_shutting_down"):
                 app.submit_reconcile(idempotency_key="late")
-            self.assertEqual("controller_shutting_down", raised.exception.code)
             close_updates()
 
         with patch.object(self.host.updates, "close", submit_then_close):

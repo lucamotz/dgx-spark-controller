@@ -38,10 +38,10 @@ def wait_until(
 @contextlib.contextmanager
 def raises_code(
     test: unittest.TestCase, error: type[ControllerError], code: str
-) -> Iterator[None]:
-    """Expect the body to raise ``error`` with the stable ``code``."""
+) -> Iterator[Any]:
+    """Require the block to raise ``error`` with ``code``, like ``assertRaises``."""
     with test.assertRaises(error) as caught:
-        yield
+        yield caught
     test.assertEqual(code, caught.exception.code)
 
 

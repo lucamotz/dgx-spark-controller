@@ -36,11 +36,7 @@ from controller.operations import (
     OperationRecord,
     OperationState,
 )
-from controller.orchestrator import (
-    MaintenanceStopUndone,
-    OperationOrchestrator,
-    PreflightFailed,
-)
+from controller.orchestrator import MaintenanceStopUndone, OperationOrchestrator
 from controller.persistence import OperationJournal
 from controller.resources import (
     readable_lines,
@@ -282,15 +278,9 @@ class ClusterUpdateEngine:
                 f"The update helper is not ready on {', '.join(not_ready)}.",
                 "Install the update helper from the Updates page, then retry.",
             )
-        failures = [
-            failure
-            for record in serving
-            for failure in self.orchestrator.preflight(
-                DeploymentSpec.from_dict(record.spec)
-            )
-        ]
-        if failures:
-            raise PreflightFailed(failures)
+        self.orchestrator.require_preflight(
+            [DeploymentSpec.from_dict(record.spec) for record in serving]
+        )
 
     def _stop_serving(self, update: _Update) -> None:
         """Record what is serving, then stop it and prove its release."""
@@ -382,7 +372,9 @@ class ClusterUpdateEngine:
             f"{node_id} {check.packages} packages and {check.firmware} firmware"
             for node_id, check in checks.items()
         )
-        self.orchestrator.note(update.operation_id, "updates_found", f"{found}.")
+        self.journal.advance(
+            update.operation_id, code="updates_found", message=f"{found}."
+        )
         return any(check.pending or check.reboot_required for check in checks.values())
 
     def _run_on_nodes(self, update: _Update, mode: str) -> dict[str, RunStatus]:
@@ -399,11 +391,11 @@ class ClusterUpdateEngine:
         }
         for node_id, status in failed.items():
             if status.log_tail:
-                self.orchestrator.note(
+                self.journal.advance(
                     update.operation_id,
-                    f"update_{mode}_failed",
-                    _failure_note(mode, node_id, status),
-                    {"log_tail": list(status.log_tail)},
+                    code=f"update_{mode}_failed",
+                    message=_failure_note(mode, node_id, status),
+                    details={"log_tail": list(status.log_tail)},
                 )
         if mode == "download" and failed:
             raise OperationError(
@@ -420,10 +412,10 @@ class ClusterUpdateEngine:
         except UpdateNodeError as error:
             status = self._adopt_lost_start(node_id, mode)
             if status.state == "failed":
-                self.orchestrator.note(
+                self.journal.advance(
                     update.operation_id,
-                    f"update_{mode}_failed",
-                    f"{_RUN_LABELS[mode]} could not start on {node_id}: "
+                    code=f"update_{mode}_failed",
+                    message=f"{_RUN_LABELS[mode]} could not start on {node_id}: "
                     f"{error.message}",
                 )
         if status.mode != mode:
@@ -479,11 +471,11 @@ class ClusterUpdateEngine:
     def _note_run_progress(
         self, update: _Update, mode: str, statuses: Mapping[str, RunStatus]
     ) -> None:
-        self.orchestrator.note(
+        self.journal.advance(
             update.operation_id,
-            "update_progress",
-            f"{_RUN_LABELS[mode]} updates.",
-            {
+            code="update_progress",
+            message=f"{_RUN_LABELS[mode]} updates.",
+            details={
                 "progress_by_node": {
                     node_id: {
                         "state": status.state
@@ -537,18 +529,19 @@ class ClusterUpdateEngine:
                     if error.code != "node_unreachable":
                         del deadlines[node_id]
                         refused.append(node_id)
-                        self.orchestrator.note(
+                        self.journal.advance(
                             update.operation_id,
-                            "node_reboot_refused",
-                            f"{node_id} did not accept the reboot: {error.message}",
+                            code="node_reboot_refused",
+                            message=f"{node_id} did not accept the reboot: "
+                            f"{error.message}",
                         )
                     elif node_id not in unanswered:
                         unanswered.add(node_id)
-                        self.orchestrator.note(
+                        self.journal.advance(
                             update.operation_id,
-                            "reboot_answer_lost",
-                            f"{node_id} did not confirm its reboot request, so it "
-                            f"may still reboot. The request is repeated: "
+                            code="reboot_answer_lost",
+                            message=f"{node_id} did not confirm its reboot request, so "
+                            f"it may still reboot. The request is repeated: "
                             f"{error.message}",
                         )
                 else:
@@ -559,11 +552,12 @@ class ClusterUpdateEngine:
                 if facts.booted and facts.boot_id != old_boots[node_id]:
                     del deadlines[node_id]
                     update.after[node_id] = facts
-                    self.orchestrator.note(
+                    self.journal.advance(
                         update.operation_id,
-                        "node_back_online",
-                        f"{node_id} is back on kernel {facts.kernel or 'unknown'}, "
-                        f"driver {facts.driver or 'unknown'}.",
+                        code="node_back_online",
+                        message=f"{node_id} is back on kernel "
+                        f"{facts.kernel or 'unknown'}, driver "
+                        f"{facts.driver or 'unknown'}.",
                     )
             if not deadlines:
                 return refused

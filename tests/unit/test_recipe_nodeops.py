@@ -17,13 +17,13 @@ from unittest.mock import Mock
 from harness import BashExecutor
 from recipe_fakes import DIGEST, IMAGE_ID, stub_bin
 
-from controller.operations import bounded_node_progress
 from controller.recipes.nodeops import (
     SSHRecipeNodeOps,
     parse_linger,
     parse_status,
 )
 from controller.recipes.removal_scripts import parse_removal
+from controller.resources import bounded_node_progress
 from controller.transport.ssh import SSHExecution
 
 
