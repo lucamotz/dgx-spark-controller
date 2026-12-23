@@ -4,11 +4,13 @@
 import copy
 import ipaddress
 import json
+import os
 import tempfile
 import unittest
 from collections.abc import Iterator
 from dataclasses import MISSING, fields, is_dataclass
 from pathlib import Path
+from unittest.mock import patch
 
 from controller.config import (
     ConfigError,
@@ -144,6 +146,52 @@ class ConfigContractTests(unittest.TestCase):
             path = Path(directory) / "nodes.json"
             path.write_bytes(b"\xef\xbb\xbf" + NODES_PATH.read_bytes())
             self.assertEqual(load_nodes(NODES_PATH), load_nodes(path))
+
+    def test_a_file_nested_too_deeply_is_a_config_error_naming_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory, "nodes.json")
+            path.write_text("[" * 200_000)
+            with self.assertRaisesRegex(ConfigError, "nodes.json: .*nested"):
+                load_nodes(path)
+
+    def test_a_profile_deleted_after_the_listing_is_skipped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            for name in ("a", "b"):
+                document = _json(PROFILE_PATH) | {"profile_id": name}
+                Path(directory, f"{name}.json").write_text(json.dumps(document))
+
+            def delete_the_next_one(path: Path):
+                Path(directory, "b.json").unlink(missing_ok=True)
+                return load_profile(path)
+
+            with patch("controller.config.load_profile", delete_the_next_one):
+                profiles = load_profiles(directory)
+        self.assertEqual(["a"], [profile.profile_id for profile in profiles])
+
+    @unittest.skipIf(os.geteuid() == 0, "root has access to everything")
+    def test_a_profile_without_access_is_an_error(self):
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        Path(directory, "a.json").write_bytes(PROFILE_PATH.read_bytes())
+        self.addCleanup(os.chmod, directory, 0o700)
+        os.chmod(directory, 0o600)  # It can still be listed.
+        with self.assertRaisesRegex(ConfigError, "a.json: .*cannot be read"):
+            load_profiles(directory, allow_empty=True)
+
+    def test_a_profile_whose_folder_goes_away_after_the_listing_is_an_error(self):
+        with tempfile.TemporaryDirectory() as parent:
+            folder = Path(parent, "profiles")
+            folder.mkdir()
+            Path(folder, "a.json").write_bytes(PROFILE_PATH.read_bytes())
+
+            def lose_the_folder(path: Path):
+                folder.rename(Path(parent, "elsewhere"))
+                return load_profile(path)
+
+            with (
+                patch("controller.config.load_profile", lose_the_folder),
+                self.assertRaisesRegex(ConfigError, "a.json"),
+            ):
+                load_profiles(folder, allow_empty=True)
 
     def test_a_file_that_is_not_utf8_is_a_config_error_naming_the_file(self):
         with tempfile.TemporaryDirectory() as directory:

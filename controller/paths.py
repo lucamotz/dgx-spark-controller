@@ -106,6 +106,18 @@ def list_json_files(directory: Path) -> list[Path]:
     ]
 
 
+def is_listed(path: Path) -> bool:
+    """Whether ``path``, from ``list_json_files``, was not deleted since.
+
+    Also true for a link to a missing file and if the directory cannot be listed
+    any more, which ``Path.exists`` would call missing.
+    """
+    try:
+        return path in list_json_files(path.parent)
+    except OSError:
+        return True
+
+
 def write_private_file(path: Path, payload: str) -> None:
     """Atomically replace ``path`` with ``payload``, readable only by this user.
 

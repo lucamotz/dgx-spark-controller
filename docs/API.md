@@ -157,8 +157,9 @@ collections are empty. `setup` is the host status:
 ```
 
 `reload_pending` is true while a configuration change waits for a lifecycle
-operation to finish. `config_error` holds `{"code", "message"}` when
-`nodes.json` or a profile file fails validation.
+operation to finish, or for another try after an unexpected error.
+`config_error` holds `{"code", "message"}` when `nodes.json` or a profile file
+fails validation, or when the last reload failed (`internal_error`).
 
 ## Read resources
 
