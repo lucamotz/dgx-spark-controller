@@ -328,8 +328,8 @@ class HostFlowTests(SetupFlowMixin, unittest.TestCase):
         self.addCleanup(host.close)
         return host
 
-    def _wait(self, predicate, timeout: float = 5.0):
-        return wait_until(self, predicate, timeout=timeout)
+    def _wait(self, predicate):
+        return wait_until(self, predicate)
 
     @unittest.skipIf(os.geteuid() == 0, "root has access to everything")
     def test_a_configuration_without_access_is_reported_and_never_replaced(

@@ -623,7 +623,7 @@ class ControllerApplicationTests(unittest.TestCase):
         return self.app.get_operation(operation_id)
 
     def _wait_until(self, condition: Callable[[], bool]) -> None:
-        wait_until(self, condition, timeout=5)
+        wait_until(self, condition)
 
 
 if __name__ == "__main__":  # pragma: no cover
