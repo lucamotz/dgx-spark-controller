@@ -121,6 +121,17 @@ class ConfigContractTests(unittest.TestCase):
         data = {"schema_version": 1, "images": [image, image]}
         self.assert_rejected(parse_local_images_document, data, ErrorCode.DUPLICATE_ID)
 
+    def test_a_file_that_is_not_utf8_is_a_config_error_naming_the_file(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "local-images.json"
+            path.write_bytes('{"display_name": "Größe"}'.encode("latin-1"))
+            with self.assertRaises(ConfigError) as context:
+                load_local_images(path)
+        self.assertEqual(
+            str(context.exception),
+            f"{path}: must be saved as UTF-8 text (config-invalid-json)",
+        )
+
     def test_duplicate_node_ids_are_rejected(self):
         data = _json(NODES_PATH)
         data["nodes"].append(copy.deepcopy(data["nodes"][0]))

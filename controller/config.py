@@ -851,6 +851,10 @@ def _load_json(path: Path) -> Any:
         raise _file_error(path, "configuration file does not exist") from None
     except OSError as exc:
         raise _file_error(path, f"configuration file cannot be read: {exc}") from exc
+    except UnicodeDecodeError as exc:
+        raise ConfigError(
+            ErrorCode.CONFIG_INVALID_JSON, str(path), "must be saved as UTF-8 text"
+        ) from exc
     try:
         return json.loads(raw)
     except json.JSONDecodeError as exc:
