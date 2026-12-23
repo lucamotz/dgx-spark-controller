@@ -175,17 +175,17 @@ class ServiceHost:
         self.maybe_reload()
 
     def maybe_reload(self) -> None:
+        # Held for the whole rebuild, so a request waits for the new application
+        # instead of finding none.
         with self._mutex:
             if not self._reload_pending or self._closed:
                 return
-            if self._app is not None and self._app.has_active_lifecycle_operation():
+            # The old worker must be done before a new one may touch the nodes.
+            if self._app is not None and not self._app.close_if_idle():
                 return
             self._reload_pending = False
-            previous, self._app = self._app, None
-            self._node_ops = self._update_ops = None
-        if previous is not None:
-            previous.close()
-        self._build(start_reconciliation=False)
+            self._app = self._node_ops = self._update_ops = None
+            self._build(start_reconciliation=False)
 
     def close(self) -> None:
         """Stop local workers; remote deployments are intentionally left running."""

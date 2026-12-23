@@ -129,8 +129,10 @@ exists and parses:
   unload, recover, reconcile or update operation is queued or running; until then
   `setup.reload_pending` is true. A rebuild reloads `nodes.json` and every
   profile directory, does not run startup reconciliation again, and refreshes
-  node observations in the background. The journal, wizard state and the
-  prepare worker survive rebuilds.
+  node observations in the background. A request that arrives during a rebuild
+  waits for the new application. If the configuration is invalid by then, the
+  controller is in setup mode until the next successful rebuild. The journal,
+  wizard state and the prepare worker survive rebuilds.
 
 Profiles are loaded from the hand-reviewed directory (`<config>/profiles`) and
 the generated directory (`<data>/profiles`); see

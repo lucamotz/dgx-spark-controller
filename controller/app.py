@@ -201,11 +201,21 @@ class ControllerApplication:
         if self._owns_journal:
             self.journal.close()
 
+    def close_if_idle(self) -> bool:
+        """Close unless lifecycle work is queued or running; say whether it did."""
+        # One step for ``_schedule``: work it accepts is seen here, or refused there.
+        with self._mutex:
+            if self.has_active_lifecycle_operation():
+                return False
+            self.close()
+            return True
+
     def has_active_lifecycle_operation(self) -> bool:
         """Whether an operation other than a recipe's is queued or running.
 
-        The worker also counts as busy between the operations of one run, such
-        as a watchdog recovery and the load that follows it.
+        The worker counts as busy until a run has refreshed the nodes, also
+        between its operations, such as a watchdog recovery and the load that
+        follows it.
         """
         with self._mutex:
             if self._scheduled_runs:
@@ -733,11 +743,13 @@ class ControllerApplication:
                 "mutation.",
             )
         finally:
-            with self._mutex:
-                self._scheduled_runs -= 1
-            record = self.journal.get_operation(operation_id)
-            if record is not None:
-                self.refresh_observations(self._affected_node_ids(record))
+            try:
+                record = self.journal.get_operation(operation_id)
+                if record is not None:
+                    self.refresh_observations(self._affected_node_ids(record))
+            finally:
+                with self._mutex:
+                    self._scheduled_runs -= 1
 
     def _finish_cancelled(
         self, operation_id: str, code: str, message: str

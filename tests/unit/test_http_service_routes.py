@@ -12,6 +12,7 @@ import shutil
 import tempfile
 import threading
 import unittest
+from concurrent.futures import Future, ThreadPoolExecutor, wait
 from pathlib import Path
 from unittest.mock import patch
 
@@ -27,6 +28,7 @@ from test_setup_and_host import (
     temporary_paths,
 )
 
+from controller.config import load_nodes
 from controller.host import ServiceHost
 from controller.server import create_server
 
@@ -108,6 +110,39 @@ class ServiceRouteTests(SetupFlowMixin, unittest.TestCase):
         self.assertEqual(200, status, saved)
         status, nodes = self.request("GET", "/api/v1/nodes")
         self.assertEqual((200, 2), (status, len(nodes["items"])))
+
+    def test_requests_during_a_reload_wait_for_the_new_application(self) -> None:
+        self.onboard(self.host.setup)
+        nodes = sorted(self.host.current_nodes())
+        answers: list[Future] = []
+
+        def load_nodes_under_requests(path: Path):
+            for route in (
+                ("GET", "/api/health"),
+                ("GET", "/api/v1/nodes"),
+                ("GET", "/api/v1/operations"),
+                ("POST", "/api/v1/reconcile"),
+            ):
+                answers.append(clients.submit(self.request, *route))
+            answers.append(clients.submit(self.host.current_nodes))
+            # Ends early only if every request is answered in mid-reload.
+            wait(answers, timeout=0.5)
+            return load_nodes(path)
+
+        with (
+            ThreadPoolExecutor() as clients,
+            patch("controller.host.load_nodes", load_nodes_under_requests),
+        ):
+            self.host.request_reload()
+            health, listed, operations, reconcile, recipe_nodes = (
+                answer.result(timeout=5) for answer in answers
+            )
+        self.assertFalse(health[1]["setup_required"])
+        self.assertEqual(200, listed[0], listed)
+        self.assertEqual(nodes, sorted(node["id"] for node in listed[1]["items"]))
+        self.assertEqual(200, operations[0], operations)
+        self.assertEqual(202, reconcile[0], reconcile)
+        self.assertEqual(nodes, sorted(recipe_nodes))
 
     def test_service_errors_map_to_a_status_and_the_stable_envelope(self) -> None:
         for method, path, body, expected in (
