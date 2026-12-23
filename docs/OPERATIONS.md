@@ -262,6 +262,7 @@ retried:
 | --- | --- | --- |
 | a refusal in steps 1 to 4, or a relay or tunnel failure before the stop (`relay_tunnel_failed`, `relay_failed`) | untouched | `failed` |
 | a download that fails or cannot start on any node, or exceeds 4 hours | untouched | `failed`, `update_download_failed` or `update_timeout` |
+| an error before the first stop, such as a drain that fails | untouched | `failed` |
 | an error during the stop, expected or not; nothing is installed | restored at once if their nodes are proven idle, otherwise recorded `unknown` | `failed` if they serve again, otherwise `needs-attention` |
 | an install that fails, cannot start or ends without a readable result on a node | restored; that node is not rebooted, the others are | `needs-attention`, `update_install_failed` |
 | a node refuses its reboot | restored; the other nodes are rebooted | `needs-attention`, `node_reboot_refused` |

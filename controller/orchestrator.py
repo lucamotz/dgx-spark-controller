@@ -222,28 +222,28 @@ class OperationOrchestrator:
         """Drain and stop deployments, then prove their release on every node.
 
         They stay desired ``ready``, so an interruption before their restore
-        leaves the drift visible. If a stop fails, all of them are restored, and
-        ``MaintenanceStopUndone`` says that they serve again.
+        leaves the drift visible. If a stop fails, all of them are restored.
+        ``MaintenanceStopUndone`` says that they serve as before.
         """
         specs = [DeploymentSpec.from_dict(record.spec) for record in records]
         progress = _Progress(replaced=specs)
         ranks = _ranks_of(specs)
         if not ranks:
             return
-        self.journal.advance(
-            operation_id,
-            phase=OperationPhase.DRAINING,
-            code="draining_for_maintenance",
-            message="Draining the serving deployments before maintenance.",
-        )
-        self._drain_ranks(ranks, "Resolve the drain failure before maintenance.")
-        self.journal.advance(
-            operation_id,
-            phase=OperationPhase.STOPPING_CONFLICTS,
-            code="stopping_for_maintenance",
-            message="Stopping serving roles before worker roles.",
-        )
         try:
+            self.journal.advance(
+                operation_id,
+                phase=OperationPhase.DRAINING,
+                code="draining_for_maintenance",
+                message="Draining the serving deployments before maintenance.",
+            )
+            self._drain_ranks(ranks, "Resolve the drain failure before maintenance.")
+            self.journal.advance(
+                operation_id,
+                phase=OperationPhase.STOPPING_CONFLICTS,
+                code="stopping_for_maintenance",
+                message="Stopping serving roles before worker roles.",
+            )
             self._stop_ranks(operation_id, ranks, progress)
             self.journal.advance(
                 operation_id,
@@ -260,6 +260,12 @@ class OperationOrchestrator:
                 )
         except Exception as error:
             failure = _as_operation_error(error)
+            if not progress.mutated:
+                raise MaintenanceStopUndone(
+                    failure.code,
+                    f"{_sentences([failure.message])} Nothing was stopped.",
+                    failure.remediation,
+                ) from None
             problems, _ = self._roll_back(
                 operation_id, progress, "Restoring the deployments after a failed stop."
             )

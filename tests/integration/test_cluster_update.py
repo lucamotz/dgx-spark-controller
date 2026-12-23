@@ -509,6 +509,31 @@ class ClusterUpdateTests(LifecycleTestCase):
                 self.assertTrue(self.serving())
                 self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
 
+    def test_error_before_the_first_stop_changes_nothing(self) -> None:
+        advance = self.journal.advance
+
+        def refuse_the_stop(operation_id, **options):
+            if options["code"] == "stopping_for_maintenance":
+                raise sqlite3.OperationalError("database is locked")
+            return advance(operation_id, **options)
+
+        refused = CommandResult(False, "The drain failed.", "drain_failed")
+        for failure, code in (
+            (patch.object(self.transport, "drain", return_value=refused), refused.code),
+            (patch.object(self.journal, "advance", refuse_the_stop), "internal_error"),
+        ):
+            calls_before = len(self.transport.calls)
+            with self.subTest(code=code), failure:
+                operation = self.update()
+
+                self.assertEqual(OperationState.FAILED, operation.state)
+                self.assertEqual(code, operation.error_code)
+                self.assertIn("Nothing was stopped.", operation.error_message)
+                changes = {call[0] for call in self.changes_since(calls_before)}
+                self.assertLessEqual(changes, {"drain"})
+                self.assertTrue(self.serving())
+                self.assertEqual(("ready", "ready"), self.journaled_states("tp"))
+
     def test_failed_stop_that_cannot_be_undone_needs_attention(self) -> None:
         def lose_the_node(node_id, *_args, **_options):
             self.transport.node(node_id).reachable = False
