@@ -22,23 +22,27 @@ if [ 1 = 1 ]; then
 fi
 ask_docker() {
   answer=
+  format=$1
+  shift
   command -v docker >/dev/null 2>&1 || return 0
-  answer=$("$1") && return 0
-  [ $? = 1 ] && answer=$("$1")
+  for attempt in 1 2; do
+    ids=$(timeout 6 docker ps --quiet "$@" 2>/dev/null)
+    case $? in 0) ;; 1) return 2 ;; *) return 1 ;; esac
+    [ -n "$ids" ] || return 0
+    answer=$(timeout 6 docker inspect --format "$format" $ids \
+      2>/dev/null) && return 0
+    [ $? = 1 ] || return 1
+  done
+  return 1
 }
-container_details() {
-  id=$(timeout 6 docker ps --all --quiet \
-    --filter "name=^/$container\$" 2>/dev/null) || return
-  [ -z "$id" ] || timeout 6 docker inspect \
-    --format '{{.State.Running}}
+ask_docker '{{.State.Running}}
 {{.State.Status}}
 {{.State.ExitCode}}
 {{.Config.Image}}
 {{.Image}}
 {{json .Config.Cmd}}
-{{json .Config.Env}}' "$id" 2>/dev/null
-}
-ask_docker container_details || no_answer="$no_answer docker"
+{{json .Config.Env}}' --all \
+  --filter "name=^/$container\$" || no_answer="$no_answer docker"
 detail() { printf '%s\n' "$answer" | sed -n "$1p"; }
 if [ -z "$answer" ]; then
   printf '%s\n' 'CONTAINER_PRESENT=0' "OWNER=$owner" \
@@ -84,23 +88,27 @@ if [ 0 = 1 ]; then
 fi
 ask_docker() {
   answer=
+  format=$1
+  shift
   command -v docker >/dev/null 2>&1 || return 0
-  answer=$("$1") && return 0
-  [ $? = 1 ] && answer=$("$1")
+  for attempt in 1 2; do
+    ids=$(timeout 6 docker ps --quiet "$@" 2>/dev/null)
+    case $? in 0) ;; 1) return 2 ;; *) return 1 ;; esac
+    [ -n "$ids" ] || return 0
+    answer=$(timeout 6 docker inspect --format "$format" $ids \
+      2>/dev/null) && return 0
+    [ $? = 1 ] || return 1
+  done
+  return 1
 }
-container_details() {
-  id=$(timeout 6 docker ps --all --quiet \
-    --filter "name=^/$container\$" 2>/dev/null) || return
-  [ -z "$id" ] || timeout 6 docker inspect \
-    --format '{{.State.Running}}
+ask_docker '{{.State.Running}}
 {{.State.Status}}
 {{.State.ExitCode}}
 {{.Config.Image}}
 {{.Image}}
 {{json .Config.Cmd}}
-{{json .Config.Env}}' "$id" 2>/dev/null
-}
-ask_docker container_details || no_answer="$no_answer docker"
+{{json .Config.Env}}' --all \
+  --filter "name=^/$container\$" || no_answer="$no_answer docker"
 detail() { printf '%s\n' "$answer" | sed -n "$1p"; }
 if [ -z "$answer" ]; then
   printf '%s\n' 'CONTAINER_PRESENT=0' "OWNER=$owner" \

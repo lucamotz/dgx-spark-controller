@@ -42,7 +42,6 @@ from controller.transport.managed_ssh import (
     ManagedSSHNode,
     ManagedSSHTransport,
 )
-from controller.transport.observation import DOCKER_SOCKET
 from controller.transport.preflight_checks import USER_MANAGER_CHECK
 from controller.transport.script_output import parse_fields
 from controller.transport.ssh import SSHExecution, SSHExecutionError
@@ -328,7 +327,6 @@ def _observe_stubbed_node(
     *,
     recipes: Sequence[ClusterScriptRecipe] | None = None,
     prelude: str = "",
-    socket_mode: int = 0o600,
     swap: int = 8,
     calls: list[str] | None = None,
 ) -> NodeObservation:
@@ -343,12 +341,11 @@ def _observe_stubbed_node(
     ManagedSSHTransport(executor, StubRunner(), nodes, recipes).observe("spark-1")
     with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
-        meminfo, socket, log = root / "meminfo", root / "docker.sock", root / "log"
+        meminfo, log = root / "meminfo", root / "log"
         meminfo.write_text(
             "MemTotal: 125000000 kB\nMemAvailable: 120000000 kB\n"
             f"SwapTotal: {swap} kB\nSwapFree: {swap} kB\n"
         )
-        socket.touch(mode=socket_mode)
         tools = {
             "awk": f"""for arg in "$@"; do last=$arg; done
 if [ "$last" = /proc/meminfo ]; then
@@ -369,9 +366,7 @@ printf '%s\\n' ActiveState=inactive SubState=dead MainPID=0 Result=success""",
         for name in ("docker", "systemctl"):
             tools[name] = f'echo "{name} $*" >> {log}\n{tools[name]}'
         outputs = [
-            _run_with_stubs(
-                root, tools, prelude + script.replace(DOCKER_SOCKET, str(socket))
-            )
+            _run_with_stubs(root, tools, prelude + script)
             for script in executor.scripts
         ]
         if calls is not None:
@@ -1081,8 +1076,6 @@ esac""",
     ) -> None:
         unit = "echo 'dgx-model-production.service loaded active running x'"
         for name, tool, stub in (
-            ("docker is down", "docker", "exit 1"),
-            ("docker ps hangs", "docker", "exit 124"),
             ("inspect hangs", "docker", _docker_stub(inspect="exit 124")),
             ("inspect fails", "docker", _docker_stub(inspect="exit 1")),
             ("systemd is down", "systemd", "exit 1"),
@@ -1118,25 +1111,28 @@ esac""",
         self.assertTrue(observed.stopped_for("production", 1), observed)
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
-    @unittest.skipIf(os.geteuid() == 0, "root may write to every socket")
-    def test_a_user_without_access_to_docker_still_sees_gpu_containers(self) -> None:
-        in_container = {
-            "docker": "exit 1",
+    def test_a_docker_that_refuses_matters_only_to_a_vllm_profile(self) -> None:
+        gpu_container = {
             "nvidia-smi": "echo 4194301",
             "grep": 'case "$*" in *cgroup) exit 0 ;; esac\nexec /usr/bin/grep "$@"',
         }
-
-        idle = _observe_stubbed_node(
-            {"docker": "exit 1"}, socket_mode=0o400, recipes=()
-        )
-        busy = _observe_stubbed_node(in_container, socket_mode=0o400, recipes=())
-        cluster = _observe_stubbed_node({"docker": "exit 1"}, socket_mode=0o400)
-
-        self.assertTrue(idle.stopped_for("production", 1), idle)
-        self.assertEqual(("process",), busy.facts["foreign_gpu_processes"])
-        self.assertFalse(busy.stopped_for("production", 1))
-        # The recipe's container cannot be seen, so it is not proven absent.
-        self.assertIn("docker did not answer", cluster.message)
+        profile = (_identity_recipe(),)
+        for name, stub, recipes, observable in (
+            ("refuses, no profile", "exit 1", (), True),
+            ("refuses, a profile", "exit 1", profile, False),
+            ("hangs, no profile", "exit 124", (), False),
+            ("hangs, a profile", "exit 124", profile, False),
+        ):
+            with self.subTest(name):
+                idle = _observe_stubbed_node({"docker": stub}, recipes=recipes)
+                busy = _observe_stubbed_node(
+                    {"docker": stub, **gpu_container}, recipes=recipes
+                )
+                self.assertEqual(observable, idle.stopped_for("production", 1), idle)
+                self.assertEqual(observable, busy.reachable)
+                self.assertFalse(busy.stopped_for("production", 1))
+                if observable:
+                    self.assertEqual(("process",), busy.facts["foreign_gpu_processes"])
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")
     def test_a_container_that_ends_during_the_probe_is_not_an_outage(self) -> None:
@@ -1184,7 +1180,7 @@ esac"""
                 calls = [call for call in calls if call.startswith("docker")]
                 self.assertEqual(expected, [call.split()[1] for call in calls])
                 self.assertIn(
-                    "docker ps --all --quiet --filter name=^/cluster-vllm-1$", calls
+                    "docker ps --quiet --all --filter name=^/cluster-vllm-1$", calls
                 )
 
     @unittest.skipUnless(shutil.which("bash"), "bash is required")

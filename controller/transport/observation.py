@@ -43,18 +43,27 @@ from controller.transport.vllm_identity import (
 # seconds of its SSH session, and a tool that hangs is named instead of using
 # them up.
 TOOL_TIMEOUT_SECONDS = 6
-DOCKER_SOCKET = "/var/run/docker.sock"
 
-# Runs a query of two docker calls and keeps its output in $answer; fails unless
-# docker answered. A container that ends between the calls fails the second one
-# (status 1), so the query runs again. A call that timed out (124) does not.
-_ASK_DOCKER = """ask_docker() {
+# ask_docker FORMAT PS_ARGUMENT... describes the listed containers in $answer.
+# Status 1 means that docker did not answer, 2 that it refused at once: there is
+# no daemon, or this user may not use it. A container that ends between the two
+# calls fails the second one, so the query runs again. A timeout (124) does not.
+_ASK_DOCKER = f"""ask_docker() {{
   answer=
+  format=$1
+  shift
   command -v docker >/dev/null 2>&1 || return 0
-  answer=$("$1") && return 0
-  [ $? = 1 ] && answer=$("$1")
-}"""
-# One line per container for `running_containers`.
+  for attempt in 1 2; do
+    ids=$(timeout {TOOL_TIMEOUT_SECONDS} docker ps --quiet "$@" 2>/dev/null)
+    case $? in 0) ;; 1) return 2 ;; *) return 1 ;; esac
+    [ -n "$ids" ] || return 0
+    answer=$(timeout {TOOL_TIMEOUT_SECONDS} docker inspect --format "$format" $ids \\
+      2>/dev/null) && return 0
+    [ $? = 1 ] || return 1
+  done
+  return 1
+}}"""
+# One line per container, to find those with a GPU.
 _GPU_FORMAT = "|".join(
     [
         "{{.Name}}",
@@ -62,7 +71,7 @@ _GPU_FORMAT = "|".join(
         "{{json .HostConfig.Devices}}",
     ]
 )
-# One value per line, in the order in which `container_details` is read.
+# One value per line, in the order in which `detail` reads them.
 _DETAILS_FORMAT = "\n".join(
     [
         "{{.State.Running}}",
@@ -126,20 +135,13 @@ models_b64=$(printf '%s' "$models" | base64 -w0)
 # owns, and host GPU processes outside any container when no unit is observed.
 known_containers={shlex.quote(known_containers)}
 {_ASK_DOCKER}
-running_containers() {{
-  ids=$(timeout {TOOL_TIMEOUT_SECONDS} docker ps -q 2>/dev/null) || return
-  [ -z "$ids" ] || timeout {TOOL_TIMEOUT_SECONDS} docker inspect \\
-    --format {shlex.quote(_GPU_FORMAT)} $ids 2>/dev/null
-}}
-docker_denied=
-if ! ask_docker running_containers; then
-  # A node user without access to docker can still run llama.cpp.
-  if [ -e {DOCKER_SOCKET} ] && [ ! -w {DOCKER_SOCKET} ]; then
-    docker_denied=1
-  else
-    no_answer="$no_answer docker"
-  fi
-fi
+docker_status=0
+ask_docker {shlex.quote(_GPU_FORMAT)} || docker_status=$?
+# A node without a vLLM profile can run llama.cpp although docker refuses.
+case "$docker_status$known_containers" in
+  0*|2) ;;
+  *) no_answer="$no_answer docker" ;;
+esac
 foreign_containers=$(printf '%s\\n' "$answer" | awk -v known=" $known_containers " '
   /"gpu"|nvidia\\.com\\/gpu|\\/dev\\/nvidia/ {{
     name = $0; sub(/\\|.*/, "", name); sub(/^\\//, "", name)
@@ -150,8 +152,8 @@ if [ "$observed_pid" = 0 ] && command -v nvidia-smi >/dev/null 2>&1; then
   for gpid in $(nvidia-smi --query-compute-apps=pid --format=csv,noheader \\
       2>/dev/null | head -16); do
     case "$gpid" in ''|*[!0-9]*) continue ;; esac
-    # A container was judged above, unless docker does not let this user see it.
-    if [ -z "$docker_denied" ] \\
+    # A container was judged above, unless docker refused to describe it.
+    if [ "$docker_status" = 0 ] \\
       && grep -qsE 'docker|containerd|libpod' "/proc/$gpid/cgroup"; then continue; fi
     comm=$(tr -cd 'A-Za-z0-9._:-' < "/proc/$gpid/comm" 2>/dev/null || true)
     host_gpu="$host_gpu ${{comm:-process}}:$gpid"
@@ -351,13 +353,8 @@ if [ {"1" if reads_launcher else "0"} = 1 ]; then
   launcher_result=$(printf '%s\\n' "$launcher" | sed -n 's/^Result=//p')
 fi
 {_ASK_DOCKER}
-container_details() {{
-  id=$(timeout {TOOL_TIMEOUT_SECONDS} docker ps --all --quiet \\
-    --filter "name=^/$container\\$" 2>/dev/null) || return
-  [ -z "$id" ] || timeout {TOOL_TIMEOUT_SECONDS} docker inspect \\
-    --format {shlex.quote(_DETAILS_FORMAT)} "$id" 2>/dev/null
-}}
-ask_docker container_details || no_answer="$no_answer docker"
+ask_docker {shlex.quote(_DETAILS_FORMAT)} --all \\
+  --filter "name=^/$container\\$" || no_answer="$no_answer docker"
 detail() {{ printf '%s\\n' "$answer" | sed -n "$1p"; }}
 if [ -z "$answer" ]; then
   printf '%s\\n' 'CONTAINER_PRESENT=0' "OWNER=$owner" \\

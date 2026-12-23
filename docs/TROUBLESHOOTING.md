@@ -64,7 +64,8 @@ Set `DGX_CONTROLLER_HOME` to that absolute path and start the launcher again.
 
 - **Docker is not usable by this user.** Until it is, a node that a vLLM
   profile uses stays `offline`, because the controller cannot see its
-  containers. Add the user to the `docker` group, then start a new login
+  containers. The same holds while the Docker daemon is stopped. A node that
+  only runs llama.cpp works in both cases. Add the user to the `docker` group, then start a new login
   session:
 
     ```bash
