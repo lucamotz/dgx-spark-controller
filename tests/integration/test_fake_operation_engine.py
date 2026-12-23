@@ -591,6 +591,27 @@ class ReconciliationTests(LifecycleTestCase):
         self.assertEqual(("old",), report.uncertain_deployments)
         self.assertEqual(("node-a",), report.unmanaged_nodes)
 
+    def test_every_trace_that_refuses_a_load_is_reported_unmanaged(self) -> None:
+        idle = NodeObservation("node-a", True, 32, unit_state=UnitState.STOPPED)
+        for trace in (
+            {"unit_state": UnitState.RUNNING},
+            {"endpoint_healthy": True},
+            {"active_alias": "foreign"},
+            {"served_aliases": ("foreign",)},
+            {"deployment_id": "unknown", "managed": True},
+        ):
+            with (
+                self.subTest(trace=trace),
+                patch.object(
+                    self.transport, "observe", return_value=replace(idle, **trace)
+                ),
+            ):
+                self.assertEqual(("node-a",), self.reconcile().unmanaged_nodes)
+                self.assertIn(
+                    self.load(spec("wanted")).error_code,
+                    {"unmanaged_conflict", "unknown_managed_conflict"},
+                )
+
     def test_known_replacement_settles_a_stale_ready_intent(self) -> None:
         self.load_ready(spec("old"), spec("new"))
         # Journals written before switches recorded replaced deployments as

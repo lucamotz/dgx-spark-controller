@@ -383,7 +383,8 @@ and compares process or container identity, endpoint health, alias and profile
 revision with the journal:
 
 - A matching managed deployment is adopted as observed state.
-- A process that does not match is reported as `unmanaged` and never stopped.
+- A process, endpoint, alias or owner that does not match is reported as
+  `unmanaged` and never stopped. A load refuses the same evidence.
 - A known managed replacement proves an older placement stopped and records
   its desired state as stopped, which also settles journals written before
   switches did so. A deployment that stopped without a replacement keeps its

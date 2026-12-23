@@ -299,11 +299,7 @@ def _unmanaged_nodes(
         node_id
         for node_id, observation in observations.items()
         if observation is not None
-        and (
-            observation.is_process_running
-            or observation.endpoint_healthy
-            or observation.active_alias
-        )
+        and observation.shows_workload
         and (
             not observation.managed
             or not observation.deployment_id
