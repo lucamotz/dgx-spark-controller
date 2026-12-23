@@ -3,15 +3,11 @@
 
 """Minimal, best-effort multicast-DNS service browser (RFC 6762 / RFC 6763).
 
-Safety boundary: ``browse`` sends one small PTR query (plus at most
-``MAX_FOLLOWUP_QUERIES`` follow-ups for SRV/A records the first answers
-omitted) to the link-local mDNS group 224.0.0.251:5353 from an ephemeral port.
-Per RFC 6762 section 6.7 that is a "legacy unicast" query: responders answer by
-unicast to this socket only and nothing is multicast back onto the LAN. The
-browser never registers, announces, or probes names. Responses are untrusted:
-the parser is bounds-checked, refuses compression loops, caps sizes, and
-drops a malformed packet instead of raising. Sandboxed or
-multicast-less environments simply yield no services.
+Safety boundary: ``browse`` sends one PTR query, plus at most
+``MAX_FOLLOWUP_QUERIES`` follow-ups, from an ephemeral port. Per RFC 6762 section
+6.7 that is a "legacy unicast" query: responders answer to this socket only and
+nothing is multicast back onto the LAN. Responses are untrusted: the parser is
+bounds-checked and drops a malformed packet instead of raising.
 """
 
 from __future__ import annotations
@@ -23,13 +19,12 @@ import socket
 import struct
 import time
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
-from .network import DiscoveryError
+from controller.discovery.network import DiscoveryError
 
-MDNS_GROUP = "224.0.0.251"
-MDNS_PORT = 5353
+MDNS_DESTINATION = ("224.0.0.251", 5353)
 
 TYPE_A = 1
 TYPE_PTR = 12
@@ -51,6 +46,7 @@ MAX_PACKET_BYTES = 9000
 MAX_RESPONSES = 256
 MAX_TIMEOUT_SECONDS = 10.0
 MAX_FOLLOWUP_QUERIES = 2
+MAX_FOLLOWUP_QUESTIONS = 16
 _MAX_QUESTIONS = 32
 _MAX_NAME_BYTES = 255
 _MAX_POINTER_JUMPS = 64
@@ -69,41 +65,22 @@ class DnsRecord:
 
     Names use DNS presentation form with a trailing dot; a literal ``.`` or
     ``\`` inside a label is escaped as ``\.`` or ``\\``.
-
-    Attributes:
-        name: Owner name, e.g. ``_ssh._tcp.local.``.
-        rtype: Record type number.
-        rclass: Record class with the mDNS cache-flush bit removed.
-        ttl: Time to live in seconds.
-        data: Decoded payload: PTR ``str``; SRV ``(priority, weight, port,
-            target)``; A/AAAA ``str``; other ``bytes``.
-
     """
 
     name: str
     rtype: int
-    rclass: int
+    rclass: int  # without the mDNS cache-flush bit
     ttl: int
-    data: Any = field(hash=False)
+    data: Any  # PTR, A, AAAA: str; SRV: (priority, weight, port, target); else bytes
 
 
 @dataclass(frozen=True)
 class MdnsService:
-    """A service instance joined from PTR, SRV, and A/AAAA records.
+    """A service instance joined from PTR, SRV, and A/AAAA records."""
 
-    Attributes:
-        instance: Raw instance name, e.g.
-            ``spark-1a2b [aa:bb:cc:dd:ee:ff]._workstation._tcp.local.``.
-        service: Service type, e.g. ``_workstation._tcp.local.``.
-        host: SRV target such as ``spark-1a2b.local.``, if known.
-        port: SRV port, if known.
-        addresses: A/AAAA addresses of ``host`` from the same responses.
-
-    """
-
-    instance: str
-    service: str
-    host: str | None
+    instance: str  # spark-1a2b [aa:bb:cc:dd:ee:ff]._workstation._tcp.local.
+    service: str  # _workstation._tcp.local.
+    host: str | None  # spark-1a2b.local.
     port: int | None
     addresses: tuple[str, ...]
 
@@ -146,6 +123,7 @@ def _encode_name(name: str) -> bytes:
 
 
 def _encode_questions(questions: Sequence[tuple[str, int]], *, query_id: int) -> bytes:
+    """Encode ``(name, type)`` questions with the RFC 6762 "QU" (unicast) bit set."""
     if not 0 <= query_id <= 0xFFFF:
         raise DiscoveryError("invalid_mdns_query", "DNS query ids are 16 bits.")
     if not 1 <= len(questions) <= _MAX_QUESTIONS:
@@ -161,21 +139,7 @@ def _encode_questions(questions: Sequence[tuple[str, int]], *, query_id: int) ->
 
 
 def encode_query(names: Sequence[str], *, query_id: int = 0) -> bytes:
-    """Encode a DNS query message with one PTR question per name.
-
-    Every question carries the RFC 6762 "QU" (unicast response) bit.
-
-    Args:
-        names: Names to query, e.g. ``["_ssh._tcp.local."]``.
-        query_id: 16-bit DNS message id.
-
-    Returns:
-        The wire-format query.
-
-    Raises:
-        DiscoveryError: ``invalid_mdns_name`` or ``invalid_mdns_query``.
-
-    """
+    """Encode a query with one PTR question per name."""
     return _encode_questions([(name, TYPE_PTR) for name in names], query_id=query_id)
 
 
@@ -185,14 +149,10 @@ def _label_text(label: bytes) -> str:
 
 
 def _read_name(data: bytes, offset: int) -> tuple[str, int]:
-    """Read a possibly compressed name.
+    """Read a possibly compressed name; return it and the offset just past it.
 
     Every compression pointer must target an offset strictly lower than the
     lowest offset visited so far for this name, so decoding always terminates.
-
-    Returns:
-        The presentation-form name and the offset just past it.
-
     """
     labels: list[str] = []
     position = lowest = offset
@@ -255,20 +215,26 @@ def _parse_rdata(data: bytes, rtype: int, start: int, end: int) -> Any:
     return bytes(rdata)
 
 
-def parse_packet(data: bytes) -> tuple[int, int, list[DnsRecord]] | None:
-    """Decode the header and the answer, authority and additional records.
+def _read_record(message: bytes, offset: int) -> tuple[DnsRecord, int]:
+    """Read one resource record; return it and the offset just past it."""
+    name, position = _read_name(message, offset)
+    if position + 10 > len(message):
+        raise _Malformed("truncated record header")
+    rtype, rclass, ttl, rdlength = struct.unpack_from("!HHIH", message, position)
+    start = position + 10
+    end = start + rdlength
+    if end > len(message):
+        raise _Malformed("rdata runs past end of message")
+    data = _parse_rdata(message, rtype, start, end)
+    return DnsRecord(name, rtype, rclass & ~_CACHE_FLUSH_BIT, ttl, data), end
 
-    Args:
-        data: Untrusted wire-format message.
 
-    Returns:
-        ``(id, flags, records)`` with the records in message order, or ``None``
-        if the message is malformed (truncation, bad lengths, compression
-        loops, oversized names). Never raises for bad input.
+def parse_packet(message: bytes) -> tuple[int, int, list[DnsRecord]] | None:
+    """Decode an untrusted message into ``(id, flags, records)``, None if malformed.
 
+    The records are the answer, authority and additional ones in message order.
     """
     try:
-        message = bytes(data)
         if len(message) < 12:
             return None
         query_id, flags, qdcount, ancount, nscount, arcount = struct.unpack_from(
@@ -282,26 +248,8 @@ def parse_packet(data: bytes) -> tuple[int, int, list[DnsRecord]] | None:
                 return None
         records: list[DnsRecord] = []
         for _ in range(ancount + nscount + arcount):
-            name, position = _read_name(message, position)
-            if position + 10 > len(message):
-                return None
-            rtype, rclass, ttl, rdlength = struct.unpack_from(
-                "!HHIH", message, position
-            )
-            position += 10
-            end = position + rdlength
-            if end > len(message):
-                return None
-            records.append(
-                DnsRecord(
-                    name=name,
-                    rtype=rtype,
-                    rclass=rclass & ~_CACHE_FLUSH_BIT,
-                    ttl=ttl,
-                    data=_parse_rdata(message, rtype, position, end),
-                )
-            )
-            position = end
+            record, position = _read_record(message, position)
+            records.append(record)
         return query_id, flags, records
     except (_Malformed, ValueError, IndexError, struct.error):
         return None
@@ -349,8 +297,8 @@ class _Collector:
                 if record.data not in known and len(known) < _MAX_ADDRESSES_PER_HOST:
                     known.append(record.data)
 
-    def pending_questions(self, limit: int = 16) -> list[tuple[str, int]]:
-        """Return questions for SRV/A data the responders did not volunteer."""
+    def pending_questions(self) -> list[tuple[str, int]]:
+        """Return unasked questions for SRV/A data the responders did not volunteer."""
         wanted: list[tuple[str, int]] = []
         for instances in self._instances.values():
             for key, instance in instances.items():
@@ -361,12 +309,14 @@ class _Collector:
                 wanted.append((target, TYPE_A))
         questions: list[tuple[str, int]] = []
         for name, qtype in wanted:
-            if (name.lower(), qtype) in self._asked or len(questions) >= limit:
+            if len(questions) >= MAX_FOLLOWUP_QUESTIONS:
+                break
+            if (name.lower(), qtype) in self._asked:
                 continue
             try:
                 _encode_name(name)
             except DiscoveryError:
-                continue
+                continue  # replaced bytes can grow a label past its 63-byte limit
             self._asked.add((name.lower(), qtype))
             questions.append((name, qtype))
         return questions
@@ -391,13 +341,12 @@ class _Collector:
         return result
 
 
-def _default_socket() -> socket.socket:
+def _open_udp_socket() -> socket.socket:
     return socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
 
 
 def _collect(sock: Any, collector: _Collector, query_id: int, timeout: float) -> None:
     """Receive responses until the deadline; stop quietly on any socket error."""
-    destination = (MDNS_GROUP, MDNS_PORT)
     deadline = time.monotonic() + timeout
     followups = 0
     for _ in range(MAX_RESPONSES):
@@ -416,14 +365,14 @@ def _collect(sock: Any, collector: _Collector, query_id: int, timeout: float) ->
         if not flags & _FLAG_RESPONSE or response_id != query_id:
             continue
         collector.add(records)
-        questions = (
-            collector.pending_questions() if followups < MAX_FOLLOWUP_QUERIES else []
-        )
+        if followups >= MAX_FOLLOWUP_QUERIES:
+            continue
+        questions = collector.pending_questions()
         if questions:
             followups += 1
             packet = _encode_questions(questions, query_id=query_id)
             try:
-                sock.sendto(packet, destination)
+                sock.sendto(packet, MDNS_DESTINATION)
             except OSError:
                 followups = MAX_FOLLOWUP_QUERIES
 
@@ -432,29 +381,12 @@ def browse(
     service_types: Sequence[str] = DEFAULT_SERVICE_TYPES,
     *,
     timeout: float = 2.0,
-    socket_factory: SocketFactory | None = None,
+    socket_factory: SocketFactory = _open_udp_socket,
 ) -> list[MdnsService]:
     """Browse mDNS service types for ``timeout`` seconds (best effort).
 
-    One legacy-unicast PTR query is sent from an ephemeral port; responders
-    reply by unicast with the same query id, which filters unrelated traffic.
-    When answers omit the SRV/A records needed to join an instance to an
-    address, up to ``MAX_FOLLOWUP_QUERIES`` follow-ups ask for exactly those.
-
-    Args:
-        service_types: Service types such as ``_ssh._tcp.local.``.
-        timeout: Collection time in seconds, in ``(0, MAX_TIMEOUT_SECONDS]``.
-        socket_factory: Returns a UDP socket-like object; injectable for tests.
-
-    Returns:
-        Joined services sorted by service type and instance. ``[]`` if the
-        socket cannot be created or the query cannot be sent (for example in a
-        sandbox); a receive error ends collection early.
-
-    Raises:
-        DiscoveryError: For invalid service types or timeout (programming
-            errors); never for network failures.
-
+    A network failure never raises: without multicast (for example in a sandbox)
+    the result is empty, and a receive error ends the collection early.
     """
     requested = list(dict.fromkeys(_normalize_service_type(t) for t in service_types))
     if not requested:
@@ -464,11 +396,11 @@ def browse(
             "invalid_mdns_timeout",
             f"mDNS timeout must be in (0, {MAX_TIMEOUT_SECONDS:g}] seconds.",
         )
+    # Responders echo the query id, which filters unrelated traffic.
     query_id = 1 + secrets.randbelow(0xFFFF)
     collector = _Collector(requested)
-    factory = _default_socket if socket_factory is None else socket_factory
     try:
-        sock = factory()
+        sock = socket_factory()
     except OSError:
         return []
     try:
@@ -476,9 +408,7 @@ def browse(
         with contextlib.suppress(OSError):
             sock.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, bytes([255]))
         try:
-            sock.sendto(
-                encode_query(requested, query_id=query_id), (MDNS_GROUP, MDNS_PORT)
-            )
+            sock.sendto(encode_query(requested, query_id=query_id), MDNS_DESTINATION)
         except OSError:
             return []
         _collect(sock, collector, query_id, float(timeout))

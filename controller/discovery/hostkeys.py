@@ -3,23 +3,14 @@
 
 """SSH host-key discovery and the controller's trusted ``known_hosts`` store.
 
-Safety boundary: the onboarding wizard shows the operator a node's host-key
-fingerprints (``SHA256:...`` exactly as ``ssh-keygen -lf`` prints them) and only
-an explicit approval calls ``KnownHostsStore.trust``. ``scan_host_keys`` runs
-``ssh-keyscan`` as an argv list with a validated host and a bounded timeout; it
-never authenticates and never edits ``~/.ssh``. Every later SSH invocation uses
-``ssh_known_hosts_options``, so host keys are checked strictly against the
-operator's ``~/.ssh/known_hosts`` plus the controller store, and an unknown or
-changed key fails closed instead of being accepted on first use.
+Safety boundary: only the operator's explicit approval of a fingerprint leads to
+``KnownHostsStore.trust``. Every later SSH call uses ``ssh_known_hosts_options``,
+so an unknown or changed key fails closed instead of being accepted on first use.
+The operator's own ``~/.ssh/known_hosts`` is read, never written.
 
-Host names are validated before they reach argv or a ``known_hosts`` line, so
+``validate_host`` runs before a host reaches argv or a ``known_hosts`` line, so
 neither option injection (a leading ``-``) nor line injection (whitespace,
 newlines, or ``,``) is possible.
-
-``user_known_host_keys`` only reads the operator's own ``~/.ssh/known_hosts``
-with ``ssh-keygen -F`` (which also matches hashed host names) so the wizard can
-say whether a scanned key matches what the operator's ssh already trusts; the
-controller never writes that file.
 """
 
 from __future__ import annotations
@@ -32,14 +23,13 @@ import re
 import struct
 import subprocess
 import threading
-from collections.abc import Iterable, Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
+from controller.discovery.commands import Runner, run_captured
+from controller.discovery.network import DiscoveryError
 from controller.paths import write_private_file
-
-from .commands import Runner, run_captured
-from .network import DiscoveryError
 
 SUPPORTED_HOST_KEY_TYPES: tuple[str, ...] = (
     "ssh-ed25519",
@@ -54,6 +44,7 @@ MAX_KEY_BLOB_BYTES = 16 * 1024
 MAX_KNOWN_HOSTS_BYTES = 1024 * 1024
 MAX_KEYSCAN_TIMEOUT_SECONDS = 60
 MAX_KNOWN_HOSTS_LOOKUP_BYTES = 256 * 1024
+KNOWN_HOSTS_LOOKUP_TIMEOUT_SECONDS = 5
 USER_KNOWN_HOSTS_FILE = "~/.ssh/known_hosts"
 
 _LABEL_RE = re.compile(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
@@ -72,21 +63,10 @@ def _invalid_host(message: str) -> DiscoveryError:
 
 
 def validate_host(value: str) -> str:
-    """Validate and canonicalize an SSH host.
+    """Return the canonical form of an IP literal or RFC 1123 host name.
 
-    Args:
-        value: IPv4/IPv6 literal (IPv6 optionally in brackets) or an RFC 1123
-            host name with an optional trailing dot.
-
-    Returns:
-        The compressed IP literal, or the lowercase name without trailing dot.
-
-    Raises:
-        DiscoveryError: ``invalid_host`` for empty values, whitespace, ``@``,
-            ``:`` or ``_`` in names, a leading ``-``, labels outside 1-63
-            letters/digits/inner hyphens, names over 253 characters, a numeric
-            final label, or IPv6 zone identifiers.
-
+    IPv6 may be written in brackets, and a name may end with a dot. The result is
+    a compressed IP literal or a lowercase name without the trailing dot.
     """
     if not isinstance(value, str) or not value:
         raise _invalid_host("Host must not be empty.")
@@ -97,16 +77,24 @@ def validate_host(value: str) -> str:
     bracketed = value.startswith("[") and value.endswith("]")
     literal = value[1:-1] if bracketed else value
     if ":" in literal or "%" in literal or _DOTTED_NUMERIC_RE.fullmatch(literal):
-        try:
-            address = ipaddress.ip_address(literal)
-        except ValueError as exc:
-            raise _invalid_host("Host is not a valid IP address.") from exc
-        if isinstance(address, ipaddress.IPv6Address) and address.scope_id:
-            raise _invalid_host("IPv6 zone identifiers are not supported.")
-        return str(address)
+        return _canonical_ip_address(literal)
     if bracketed:
         raise _invalid_host("Only IPv6 addresses may be written in brackets.")
-    name = (value[:-1] if value.endswith(".") else value).lower()
+    return _canonical_host_name(value)
+
+
+def _canonical_ip_address(literal: str) -> str:
+    try:
+        address = ipaddress.ip_address(literal)
+    except ValueError as exc:
+        raise _invalid_host("Host is not a valid IP address.") from exc
+    if isinstance(address, ipaddress.IPv6Address) and address.scope_id:
+        raise _invalid_host("IPv6 zone identifiers are not supported.")
+    return str(address)
+
+
+def _canonical_host_name(value: str) -> str:
+    name = value.removesuffix(".").lower()
     if not name or len(name) > 253:
         raise _invalid_host("Host names must be 1-253 characters.")
     labels = name.split(".")
@@ -118,12 +106,7 @@ def validate_host(value: str) -> str:
 
 
 def validate_port(port: int) -> int:
-    """Return ``port`` unchanged if it is an integer from 1 to 65535.
-
-    Raises:
-        DiscoveryError: ``invalid_port`` otherwise.
-
-    """
+    """Return ``port`` if it is an integer from 1 to 65535."""
     if type(port) is not int or not 1 <= port <= 65535:
         raise DiscoveryError(
             "invalid_port", "The SSH port must be an integer from 1 to 65535."
@@ -132,16 +115,7 @@ def validate_port(port: int) -> int:
 
 
 def known_hosts_host(host: str, port: int = DEFAULT_SSH_PORT) -> str:
-    """Return the ``known_hosts`` host token OpenSSH uses for ``host:port``.
-
-    Args:
-        host: Host to canonicalize with ``validate_host``.
-        port: SSH port.
-
-    Returns:
-        ``host`` for port 22, otherwise ``[host]:port``.
-
-    """
+    """Return OpenSSH's ``known_hosts`` token; a port other than 22 is part of it."""
     canonical = validate_host(host)
     if validate_port(port) == DEFAULT_SSH_PORT:
         return canonical
@@ -151,20 +125,9 @@ def known_hosts_host(host: str, port: int = DEFAULT_SSH_PORT) -> str:
 def decode_public_key_blob(
     public_key_b64: str, expected_type: str | None = None
 ) -> bytes:
-    """Strictly decode an OpenSSH public-key blob.
+    """Strictly decode the base64 key blob of a ``known_hosts`` or ``.pub`` line.
 
-    Args:
-        public_key_b64: Base64 blob as written in ``known_hosts`` or ``.pub``.
-        expected_type: If given, the key type name embedded in the blob must
-            equal it.
-
-    Returns:
-        The decoded blob.
-
-    Raises:
-        DiscoveryError: ``invalid_host_key`` for bad base64, a truncated blob,
-            or a mismatched embedded type.
-
+    The blob embeds its own key type, which must equal ``expected_type`` if given.
     """
     max_chars = (MAX_KEY_BLOB_BYTES * 4) // 3 + 4
     if (
@@ -187,17 +150,9 @@ def decode_public_key_blob(
 
 
 def fingerprint(public_key_b64: str) -> str:
-    """Return ``SHA256:<unpadded base64>`` exactly as ``ssh-keygen -lf`` prints.
+    """Return ``SHA256:<unpadded base64>`` exactly as ``ssh-keygen -lf`` prints it.
 
-    Args:
-        public_key_b64: Base64 public-key blob.
-
-    Returns:
-        The SHA-256 fingerprint string.
-
-    Raises:
-        DiscoveryError: ``invalid_host_key`` if the blob cannot be decoded.
-
+    The operator compares it with the output on the node's console.
     """
     digest = hashlib.sha256(decode_public_key_blob(public_key_b64)).digest()
     return "SHA256:" + base64.b64encode(digest).decode("ascii").rstrip("=")
@@ -205,25 +160,15 @@ def fingerprint(public_key_b64: str) -> str:
 
 @dataclass(frozen=True)
 class HostKey:
-    """One validated SSH host public key for ``host:port``.
-
-    Attributes:
-        host: Host canonicalized with ``validate_host``.
-        port: SSH port.
-        key_type: One of ``SUPPORTED_HOST_KEY_TYPES``; matches the blob.
-        public_key: Base64 key blob.
-        fingerprint_sha256: ``SHA256:...``; must match ``public_key``.
-
-    """
+    """One SSH host public key of ``host:port``, validated and self-consistent."""
 
     host: str
     port: int
     key_type: str
-    public_key: str
+    public_key: str  # base64 blob
     fingerprint_sha256: str
 
     def __post_init__(self) -> None:
-        """Canonicalize the host and reject inconsistent key data."""
         object.__setattr__(self, "host", validate_host(self.host))
         validate_port(self.port)
         if self.key_type not in SUPPORTED_HOST_KEY_TYPES:
@@ -234,72 +179,55 @@ class HostKey:
 
     @classmethod
     def create(cls, host: str, port: int, key_type: str, public_key: str) -> HostKey:
-        """Build a key and compute its fingerprint."""
         return cls(host, port, key_type, public_key, fingerprint(public_key))
 
     def known_hosts_line(self) -> str:
-        """Return ``host type blob`` or ``[host]:port type blob``."""
         token = known_hosts_host(self.host, self.port)
         return f"{token} {self.key_type} {self.public_key}"
 
 
-def parse_keyscan_output(text: str, host: str, port: int) -> list[HostKey]:
-    """Parse ``ssh-keyscan`` stdout into keys for ``host:port``.
+def _host_key_entry(fields: Sequence[str]) -> tuple[str, str, str] | None:
+    """Return ``(hosts, key type, blob)`` of one split ``known_hosts`` line.
 
-    The host field printed by ssh-keyscan is ignored: keys are attributed to the
-    validated ``host``/``port`` the caller asked about.
-
-    Args:
-        text: ssh-keyscan standard output.
-        host: Host that was scanned.
-        port: Port that was scanned.
-
-    Returns:
-        Deduplicated keys ordered ed25519, ECDSA, RSA. Comments, blank lines,
-        unsupported types, and undecodable blobs are skipped.
-
+    None for a comment, an ``@`` marker, an unsupported type or a bad blob.
     """
-    canonical = validate_host(host)
-    validate_port(port)
+    if len(fields) < 3 or fields[0].startswith(("#", "@")):
+        return None
+    hosts, key_type, blob = fields[:3]
+    if key_type not in SUPPORTED_HOST_KEY_TYPES:
+        return None
+    try:
+        decode_public_key_blob(blob, key_type)
+    except DiscoveryError:
+        return None
+    return hosts, key_type, blob
+
+
+def parse_keyscan_output(text: str, host: str, port: int) -> list[HostKey]:
+    """Return the distinct keys in ``ssh-keyscan`` output: ed25519, ECDSA, then RSA.
+
+    The printed host field is ignored: the keys belong to the validated
+    ``host:port`` the caller asked about.
+    """
     keys: list[HostKey] = []
     for line in text.splitlines():
-        fields = line.split()
-        if len(fields) < 3 or fields[0].startswith("#"):
-            continue
-        if fields[1] not in SUPPORTED_HOST_KEY_TYPES:
-            continue
-        try:
-            key = HostKey.create(canonical, port, fields[1], fields[2])
-        except DiscoveryError:
-            continue
-        if key not in keys:
-            keys.append(key)
-    keys.sort(key=lambda key: SUPPORTED_HOST_KEY_TYPES.index(key.key_type))
-    return keys
+        entry = _host_key_entry(line.split())
+        if entry is not None:
+            _hosts, key_type, blob = entry
+            keys.append(HostKey.create(host, port, key_type, blob))
+    return sorted(
+        dict.fromkeys(keys),
+        key=lambda key: SUPPORTED_HOST_KEY_TYPES.index(key.key_type),
+    )
 
 
 def keyscan_command(
     host: str, *, port: int = DEFAULT_SSH_PORT, timeout: int = 5
 ) -> list[str]:
-    """Return the exact ``ssh-keyscan`` argv for a validated host.
+    """Return the ``ssh-keyscan`` argv for a validated host.
 
-    OpenSSH's ssh-keyscan parses options with ``getopt(3)``, which ends option
-    parsing at ``--``: with OpenSSH_10.3p1, ``ssh-keyscan -T 1 --`` prints usage
-    rather than scanning a host named ``--``. ``--`` is defense in depth on top
-    of ``validate_host`` refusing a leading ``-``.
-
-    Args:
-        host: Host to scan.
-        port: SSH port.
-        timeout: ssh-keyscan ``-T`` seconds, 1-60.
-
-    Returns:
-        The argv list.
-
-    Raises:
-        DiscoveryError: ``invalid_host``, ``invalid_port``, or
-            ``invalid_scan_options``.
-
+    ``--`` ends option parsing (checked with OpenSSH_10.3p1): defense in depth on
+    top of ``validate_host`` refusing a leading ``-``.
     """
     canonical = validate_host(host)
     validate_port(port)
@@ -321,6 +249,10 @@ def keyscan_command(
     ]
 
 
+def _scan_failed(message: str, remediation: str) -> DiscoveryError:
+    return DiscoveryError("host_key_scan_failed", message, remediation)
+
+
 def scan_host_keys(
     host: str,
     *,
@@ -328,52 +260,33 @@ def scan_host_keys(
     timeout: int = 5,
     runner: Runner = subprocess.run,
 ) -> list[HostKey]:
-    """Fetch a node's SSH host keys with ``ssh-keyscan``.
+    """Fetch at least one SSH host key of a node with ``ssh-keyscan``.
 
-    Args:
-        host: Host to scan; validated before anything runs.
-        port: SSH port.
-        timeout: ssh-keyscan ``-T`` seconds; the subprocess gets a larger cap
-            because ssh-keyscan opens one connection per key type.
-        runner: ``subprocess.run`` compatible callable, injectable for tests.
-
-    Returns:
-        At least one key, ordered ed25519, ECDSA, RSA.
-
-    Raises:
-        DiscoveryError: ``host_key_scan_failed`` for a missing binary, a
-            timeout, or no supported key in the output (command output is not
-            copied into the error); validation codes for bad arguments.
-
+    Errors never quote the command output, which the remote host controls.
     """
     argv = keyscan_command(host, port=port, timeout=timeout)
-    canonical = argv[-1]
-    target = known_hosts_host(canonical, port)
+    target = known_hosts_host(host, port)
     try:
+        # ssh-keyscan opens one connection per key type, so its cap exceeds -T.
         completed = run_captured(runner, argv, timeout=timeout * 4 + 5)
     except FileNotFoundError as exc:
-        raise DiscoveryError(
-            "host_key_scan_failed",
+        raise _scan_failed(
             "The ssh-keyscan tool was not found on this computer.",
             "Install the OpenSSH client tools and try again.",
         ) from exc
     except subprocess.TimeoutExpired as exc:
-        raise DiscoveryError(
-            "host_key_scan_failed",
+        raise _scan_failed(
             f"Timed out reading SSH host keys from {target}.",
             "Check that the node is powered on and reachable, then retry.",
         ) from exc
     except OSError as exc:
-        raise DiscoveryError(
-            "host_key_scan_failed",
+        raise _scan_failed(
             "The ssh-keyscan tool could not be started.",
             "Check the local OpenSSH installation and try again.",
         ) from exc
-    stdout = completed.stdout if isinstance(completed.stdout, str) else ""
-    keys = parse_keyscan_output(stdout, canonical, port)
+    keys = parse_keyscan_output(completed.stdout, host, port)
     if not keys:
-        raise DiscoveryError(
-            "host_key_scan_failed",
+        raise _scan_failed(
             f"No supported SSH host keys were received from {target}.",
             f"Check that the node is reachable and sshd listens on port {port}.",
         )
@@ -382,14 +295,7 @@ def scan_host_keys(
 
 @dataclass(frozen=True)
 class KnownHostEntry:
-    """One key recorded for a host in the operator's own ``known_hosts``.
-
-    Attributes:
-        key_type: One of ``SUPPORTED_HOST_KEY_TYPES``.
-        fingerprint_sha256: ``SHA256:...`` of the recorded key.
-        revoked: The line carries the ``@revoked`` marker.
-
-    """
+    """One key recorded for a host in the operator's own ``known_hosts``."""
 
     key_type: str
     fingerprint_sha256: str
@@ -399,57 +305,29 @@ class KnownHostEntry:
 def known_hosts_lookup_command(
     host: str, port: int, known_hosts_path: Path
 ) -> list[str]:
-    """Return the read-only ``ssh-keygen -F`` argv for a validated host.
-
-    The host token is the single argument of ``-F`` (``validate_host`` already
-    refuses a leading ``-``), and nothing passes through a shell.
-
-    Args:
-        host: Host to look up.
-        port: SSH port; non-22 ports use the ``[host]:port`` token.
-        known_hosts_path: Absolute path of the file to search.
-
-    Returns:
-        The argv list.
-
-    Raises:
-        DiscoveryError: ``invalid_host``, ``invalid_port`` or
-            ``invalid_known_hosts_path``.
-
-    """
-    path = Path(known_hosts_path)
-    if not path.is_absolute():
+    """Return the read-only ``ssh-keygen -F`` argv, which also matches hashed names."""
+    if not known_hosts_path.is_absolute():
         raise DiscoveryError(
             "invalid_known_hosts_path", "The known_hosts path must be absolute."
         )
-    return ["ssh-keygen", "-F", known_hosts_host(host, port), "-f", str(path)]
+    token = known_hosts_host(host, port)
+    return ["ssh-keygen", "-F", token, "-f", str(known_hosts_path)]
 
 
 def parse_known_hosts_lookup(text: str) -> list[KnownHostEntry]:
-    """Parse ``ssh-keygen -F`` output into recorded keys.
+    """Return the distinct keys in ``ssh-keygen -F`` output.
 
-    Comment lines, ``@cert-authority`` entries, unsupported types and
-    undecodable blobs are skipped; the host field (possibly hashed) is ignored
-    because ``ssh-keygen`` already matched it.
+    The host field, possibly hashed, is ignored: ``ssh-keygen`` matched it.
     """
     entries: list[KnownHostEntry] = []
     for line in text.splitlines():
         fields = line.split()
-        revoked = bool(fields) and fields[0] == "@revoked"
-        if revoked:
-            fields = fields[1:]
-        if len(fields) < 3 or fields[0].startswith(("#", "@")):
-            continue
-        if fields[1] not in SUPPORTED_HOST_KEY_TYPES:
-            continue
-        try:
-            decode_public_key_blob(fields[2], fields[1])
-        except DiscoveryError:
-            continue
-        entry = KnownHostEntry(fields[1], fingerprint(fields[2]), revoked)
-        if entry not in entries:
-            entries.append(entry)
-    return entries
+        revoked = fields[:1] == ["@revoked"]
+        entry = _host_key_entry(fields[1:] if revoked else fields)
+        if entry is not None:
+            _hosts, key_type, blob = entry
+            entries.append(KnownHostEntry(key_type, fingerprint(blob), revoked))
+    return list(dict.fromkeys(entries))
 
 
 def user_known_host_keys(
@@ -458,36 +336,23 @@ def user_known_host_keys(
     *,
     known_hosts_path: Path,
     runner: Runner = subprocess.run,
-    timeout: int = 5,
 ) -> list[KnownHostEntry] | None:
     """Read the keys the operator's ``known_hosts`` records for ``host:port``.
 
-    Args:
-        host: Host to look up; validated before anything runs.
-        port: SSH port.
-        known_hosts_path: The operator's ``known_hosts`` (normally
-            ``~/.ssh/known_hosts``); it is only read.
-        runner: ``subprocess.run`` compatible callable, injectable for tests.
-        timeout: Seconds before the lookup is abandoned.
-
-    Returns:
-        The recorded keys (empty when the file or host is absent), or None when
-        the lookup could not run, for example without ``ssh-keygen``.
-
-    Raises:
-        DiscoveryError: Validation codes for bad arguments.
-
+    Empty when the file or the host is absent, None when the lookup could not run.
     """
     argv = known_hosts_lookup_command(host, port, known_hosts_path)
-    if not Path(known_hosts_path).is_file():
+    if not known_hosts_path.is_file():
         return []
     try:
-        completed = run_captured(runner, argv, timeout=timeout)
+        completed = run_captured(
+            runner, argv, timeout=KNOWN_HOSTS_LOOKUP_TIMEOUT_SECONDS
+        )
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if completed.returncode == 1:
+    if completed.returncode == 1:  # host not found
         return []
-    if completed.returncode != 0 or not isinstance(completed.stdout, str):
+    if completed.returncode != 0:
         return None
     return parse_known_hosts_lookup(completed.stdout[:MAX_KNOWN_HOSTS_LOOKUP_BYTES])
 
@@ -495,12 +360,8 @@ def user_known_host_keys(
 def known_hosts_status(key: HostKey, recorded: Sequence[KnownHostEntry] | None) -> str:
     """Compare a scanned key with the operator's recorded keys for that host.
 
-    Returns:
-        ``match`` when the same key is recorded, ``mismatch`` when a different
-        key of the same type is recorded, ``revoked`` when the key is marked
-        ``@revoked``, ``absent`` when no key of that type is recorded, and
-        ``unknown`` when the file could not be read.
-
+    ``mismatch`` means a different key of the same type is recorded, ``absent``
+    that none of that type is, and ``unknown`` that the file could not be read.
     """
     if recorded is None:
         return "unknown"
@@ -519,27 +380,25 @@ def known_hosts_status(key: HostKey, recorded: Sequence[KnownHostEntry] | None) 
     return "mismatch" if same_type else "absent"
 
 
-def _entry_fields(line: str) -> tuple[list[str], str, str] | None:
-    """Return ``(host patterns, key type, blob)`` for a plain entry."""
-    fields = line.split()
-    if len(fields) < 3 or fields[0].startswith(("#", "@", "|")):
-        return None
-    if fields[1] not in SUPPORTED_HOST_KEY_TYPES:
-        return None
-    return fields[0].split(","), fields[1], fields[2]
+def _iter_stored_keys(lines: Iterable[str]) -> Iterator[tuple[str, str, str]]:
+    """Yield ``(host token, key type, blob)`` for every host of every plain entry."""
+    for line in lines:
+        entry = _host_key_entry(line.split())
+        if entry is not None:
+            hosts, key_type, blob = entry
+            for host in hosts.lower().split(","):
+                yield host, key_type, blob
 
 
 class KnownHostsStore:
-    """A controller-owned OpenSSH ``known_hosts`` file of approved host keys.
+    """The controller's own ``known_hosts`` file of approved host keys.
 
-    Writes are atomic (temporary file + ``os.replace``), produce mode 0600, and
-    create a missing parent directory with mode 0700. Lines this class does not
-    understand are preserved. A process-wide lock serializes read-modify-write.
+    Lines this class does not understand are preserved. A process-wide lock
+    serializes read-modify-write.
     """
 
     def __init__(self, path: Path) -> None:
-        """Bind the store to ``path``; nothing is read or created yet."""
-        self.path = Path(path)
+        self.path = path
 
     def _read_lines(self) -> list[str]:
         try:
@@ -556,30 +415,14 @@ class KnownHostsStore:
         return data.splitlines()
 
     def trust(self, keys: Iterable[HostKey]) -> None:
-        """Append every key that is not already stored; never duplicates.
-
-        Args:
-            keys: Keys the operator explicitly approved.
-
-        """
-        pending = list(keys)
-        if not pending:
+        """Append the keys, which the operator explicitly approved, once each."""
+        approved = dict.fromkeys(key.known_hosts_line() for key in keys)
+        if not approved:
             return
         with _STORE_LOCK:
             lines = self._read_lines()
-            present: set[tuple[str, str, str]] = set()
-            for line in lines:
-                fields = _entry_fields(line)
-                if fields is not None:
-                    patterns, key_type, blob = fields
-                    present.update((p.lower(), key_type, blob) for p in patterns)
-            additions: list[str] = []
-            for key in pending:
-                token = known_hosts_host(key.host, key.port).lower()
-                identity = (token, key.key_type, key.public_key)
-                if identity not in present:
-                    present.add(identity)
-                    additions.append(key.known_hosts_line())
+            stored = set(_iter_stored_keys(lines))
+            additions = [line for line in approved if tuple(line.split()) not in stored]
             if additions:
                 write_private_file(
                     self.path,
@@ -588,25 +431,17 @@ class KnownHostsStore:
 
     def trusted_keys(self, host: str, port: int = DEFAULT_SSH_PORT) -> list[HostKey]:
         """Return the stored keys whose host token exactly matches ``host:port``."""
-        canonical = validate_host(host)
-        token = known_hosts_host(canonical, port).lower()
+        token = known_hosts_host(host, port)
         with _STORE_LOCK:
             lines = self._read_lines()
-        keys: list[HostKey] = []
-        for line in lines:
-            fields = _entry_fields(line)
-            if fields is None or token not in (p.lower() for p in fields[0]):
-                continue
-            try:
-                key = HostKey.create(canonical, port, fields[1], fields[2])
-            except DiscoveryError:
-                continue
-            if key not in keys:
-                keys.append(key)
-        return keys
+        keys = [
+            HostKey.create(host, port, key_type, blob)
+            for stored_host, key_type, blob in _iter_stored_keys(lines)
+            if stored_host == token
+        ]
+        return list(dict.fromkeys(keys))
 
     def is_trusted(self, key: HostKey) -> bool:
-        """Return whether exactly this key is stored for its host and port."""
         return key in self.trusted_keys(key.host, key.port)
 
 
@@ -616,25 +451,13 @@ def ssh_config_path_value(path: str) -> str:
     Verified with OpenSSH_10.3p1 via ``ssh -G`` (which never connects):
 
     * ``UserKnownHostsFile`` splits on unquoted whitespace, so a path such as
-      ``.../Application Support/...`` must be double-quoted. Twenty quoted
-      ``"/a b/N"`` entries are accepted, while the same entries unquoted exceed
-      the 32-file limit (``too many userknownhostsfile entries``).
+      ``.../Application Support/...`` must be double-quoted.
     * Inside double quotes, ``\"`` and ``\\`` are escapes; ``#`` and ``'`` are
       literal.
     * ``%`` starts a TOKENS expansion and must be written ``%%``; an unknown
       ``%x`` aborts ssh.
-    * ``${NAME}`` is always expanded from the environment and has no escape.
-
-    Args:
-        path: Absolute file path.
-
-    Returns:
-        The path, double-quoted and escaped when needed.
-
-    Raises:
-        DiscoveryError: ``invalid_known_hosts_path`` for paths containing
-            ``${`` or control characters, which cannot be passed safely.
-
+    * ``${NAME}`` is always expanded from the environment and has no escape, so
+      such a path is refused.
     """
     if not path or "${" in path or any(ord(c) < 0x20 or ord(c) == 0x7F for c in path):
         raise DiscoveryError(
@@ -651,32 +474,18 @@ def ssh_config_path_value(path: str) -> str:
 def ssh_known_hosts_options(store_path: Path) -> tuple[str, ...]:
     """Return ssh ``-o`` argv pairs for strict checking against approved keys.
 
-    On macOS the second item looks like ``UserKnownHostsFile=~/.ssh/known_hosts
-    "/Users/me/Library/Application Support/.../known_hosts"``. With
-    ``StrictHostKeyChecking=yes`` ssh never adds or accepts an unknown or
+    With ``StrictHostKeyChecking=yes`` ssh never adds or accepts an unknown or
     changed key; overriding ``UserKnownHostsFile`` also disables OpenSSH's
     automatic ``UpdateHostKeys``.
-
-    Args:
-        store_path: Absolute path of the controller ``known_hosts`` store.
-
-    Returns:
-        ``("-o", "UserKnownHostsFile=...", "-o", "StrictHostKeyChecking=yes")``.
-
-    Raises:
-        DiscoveryError: ``invalid_known_hosts_path`` for a relative or
-            unrepresentable path.
-
     """
-    path = Path(store_path)
-    if not path.is_absolute():
+    if not store_path.is_absolute():
         raise DiscoveryError(
             "invalid_known_hosts_path", "The known_hosts store path must be absolute."
         )
     return (
         "-o",
         f"UserKnownHostsFile={USER_KNOWN_HOSTS_FILE} "
-        + ssh_config_path_value(str(path)),
+        + ssh_config_path_value(str(store_path)),
         "-o",
         "StrictHostKeyChecking=yes",
     )

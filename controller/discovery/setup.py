@@ -3,9 +3,8 @@
 
 """Onboarding wizard backend: scan, trust, identify, and save Spark nodes.
 
-The wizard only ever reads from the network and the nodes: it scans private
-subnets, fetches SSH host keys for the operator to confirm, and runs a fixed
-read-only probe with a key the operator selected. The single write is the local
+The wizard only reads from the network and the nodes. It writes the local
+``known_hosts`` with keys the operator confirmed, a new SSH key pair on request, and
 ``nodes.json``, built exclusively from nodes identified in this session.
 """
 
@@ -34,11 +33,12 @@ from controller.discovery.identify import (
     probe_identity,
 )
 from controller.discovery.network import DiscoveryError
-from controller.domain import ID_RE as NODE_ID_RE
+from controller.domain import ID_RE
 from controller.paths import AppPaths, write_private_json
 
 MODEL_ROOT_RE = re.compile(r"/[A-Za-z0-9._/-]{1,200}\Z")
 IDENTITY_TTL_SECONDS = 30 * 60
+SCAN_RETENTION_SECONDS = 60 * 60
 SAVE_NODE_KEYS = frozenset(
     {
         "host",
@@ -67,45 +67,36 @@ class DiscoveryBackend(Protocol):
         cancel: threading.Event,
     ) -> list[scanner.Candidate]: ...
 
-    def host_keys(self, host: str, port: int) -> list[hostkeys.HostKey]: ...
+    def host_keys(self, host: str, *, port: int) -> list[hostkeys.HostKey]: ...
 
     def user_known_hosts(
         self, host: str, port: int
     ) -> list[hostkeys.KnownHostEntry] | None: ...
 
     def identify(
-        self, target: SSHTarget, known_hosts_options: Sequence[str]
+        self, target: SSHTarget, *, known_hosts_options: Sequence[str]
     ) -> NodeIdentity: ...
 
     def cluster_links(
         self,
         target: SSHTarget,
-        known_hosts_options: Sequence[str],
         peers: Sequence[str],
+        *,
+        known_hosts_options: Sequence[str],
     ) -> dict[str, bool]: ...
 
 
 class RealDiscoveryBackend:
     """Discovery against the real local network and nodes."""
 
+    local_networks = staticmethod(network.local_ipv4_networks)
+    scan = staticmethod(scanner.scan)
+    host_keys = staticmethod(hostkeys.scan_host_keys)
+    identify = staticmethod(probe_identity)
+    cluster_links = staticmethod(check_cluster_links)
+
     def __init__(self, *, user_known_hosts_path: Path | None = None) -> None:
         self._user_known_hosts_path = user_known_hosts_path
-
-    def local_networks(self) -> list[network.LocalNetwork]:
-        return network.local_ipv4_networks()
-
-    def scan(
-        self,
-        targets: Sequence[ipaddress.IPv4Network],
-        *,
-        exclude: Sequence[str],
-        progress: Callable[[int, int], None],
-        cancel: threading.Event,
-    ) -> list[scanner.Candidate]:
-        return scanner.scan(targets, exclude=exclude, progress=progress, cancel=cancel)
-
-    def host_keys(self, host: str, port: int) -> list[hostkeys.HostKey]:
-        return hostkeys.scan_host_keys(host, port=port)
 
     def user_known_hosts(
         self, host: str, port: int
@@ -116,21 +107,6 @@ class RealDiscoveryBackend:
             return hostkeys.user_known_host_keys(host, port, known_hosts_path=path)
         except (DiscoveryError, RuntimeError):
             return None
-
-    def identify(
-        self, target: SSHTarget, known_hosts_options: Sequence[str]
-    ) -> NodeIdentity:
-        return probe_identity(target, known_hosts_options=known_hosts_options)
-
-    def cluster_links(
-        self,
-        target: SSHTarget,
-        known_hosts_options: Sequence[str],
-        peers: Sequence[str],
-    ) -> dict[str, bool]:
-        return check_cluster_links(
-            target, peers, known_hosts_options=known_hosts_options
-        )
 
 
 @dataclass
@@ -159,7 +135,6 @@ class ScanJob:
 @dataclass(frozen=True)
 class _IdentifiedNode:
     target: SSHTarget
-    key_id: str
     identity: NodeIdentity
     identified_at: float
 
@@ -188,10 +163,7 @@ class SetupService:
 
     def overview(self) -> dict[str, Any]:
         """Local facts the wizard needs before the first scan."""
-        try:
-            networks = self.backend.local_networks()
-        except OSError:
-            networks = []
+        networks = self.backend.local_networks()
         return {
             "networks": [item.to_dict() for item in networks],
             "default_targets": [
@@ -203,12 +175,7 @@ class SetupService:
         }
 
     def ssh_keys(self) -> list[dict[str, Any]]:
-        return [
-            candidate.to_dict()
-            for candidate in sshkeys.find_key_candidates(
-                controller_key_dir=self.paths.ssh_dir
-            )
-        ]
+        return [candidate.to_dict() for candidate in self._key_candidates()]
 
     def generate_key(self) -> dict[str, Any]:
         candidate = sshkeys.generate_key(self.paths.ssh_dir)
@@ -219,24 +186,9 @@ class SetupService:
 
     def start_scan(self, body: Mapping[str, Any]) -> dict[str, Any]:
         _require_keys(body, {"targets"})
-        raw_targets = body.get("targets")
-        if raw_targets is None:
-            targets = network.default_scan_targets(self.backend.local_networks())
-        elif isinstance(raw_targets, list) and all(
-            isinstance(item, str) for item in raw_targets
-        ):
-            targets = [network.validate_scan_target(item) for item in raw_targets[:8]]
-        else:
-            raise DiscoveryError(
-                "invalid_scan_target", "targets must be a list of CIDR strings."
-            )
-        if not targets:
-            raise DiscoveryError(
-                "no_scan_target",
-                "No private local network was found to scan.",
-                "Enter the subnet your Sparks are on, for example 192.168.1.0/24.",
-            )
-        exclude = [item.address for item in self.backend.local_networks()]
+        local_networks = self.backend.local_networks()
+        targets = _scan_targets(body.get("targets"), local_networks)
+        exclude = [item.address for item in local_networks]
         job = ScanJob(
             job_id="scan-" + secrets.token_hex(6),
             targets=tuple(str(target) for target in targets),
@@ -252,7 +204,7 @@ class SetupService:
             self._jobs = {
                 key: value
                 for key, value in self._jobs.items()
-                if self._clock() - value.started_at < 3600
+                if self._clock() - value.started_at < SCAN_RETENTION_SECONDS
             }
             self._jobs[job.job_id] = job
         thread = threading.Thread(
@@ -287,25 +239,25 @@ class SetupService:
             job.state = "failed"
 
     def get_scan(self, job_id: str) -> dict[str, Any]:
-        with self._mutex:
-            job = self._jobs.get(job_id)
-        if job is None:
-            raise DiscoveryError("scan_not_found", "The scan does not exist.")
-        return job.resource()
+        return self._scan_job(job_id).resource()
 
     def cancel_scan(self, job_id: str) -> dict[str, Any]:
-        with self._mutex:
-            job = self._jobs.get(job_id)
-        if job is None:
-            raise DiscoveryError("scan_not_found", "The scan does not exist.")
+        job = self._scan_job(job_id)
         job.cancel.set()
         return job.resource()
 
+    def _scan_job(self, job_id: str) -> ScanJob:
+        with self._mutex:
+            job = self._jobs.get(job_id)
+        if job is None:
+            raise DiscoveryError("scan_not_found", "The scan does not exist.")
+        return job
+
     def host_keys(self, body: Mapping[str, Any]) -> dict[str, Any]:
         _require_keys(body, {"host", "port"})
-        host, port = _host(body), _port(body)
+        host, port = _request_host(body), _request_port(body)
         store = hostkeys.KnownHostsStore(self.paths.known_hosts_file)
-        keys = self.backend.host_keys(host, port)
+        keys = self.backend.host_keys(host, port=port)
         recorded = self.backend.user_known_hosts(host, port)
         return {
             "host": host,
@@ -329,7 +281,7 @@ class SetupService:
         confirmation is never trusted.
         """
         _require_keys(body, {"host", "port", "fingerprints"})
-        host, port = _host(body), _port(body)
+        host, port = _request_host(body), _request_port(body)
         fingerprints = body.get("fingerprints")
         if not isinstance(fingerprints, list) or not fingerprints:
             raise DiscoveryError(
@@ -338,7 +290,7 @@ class SetupService:
         confirmed = {item for item in fingerprints if isinstance(item, str)}
         keys = [
             key
-            for key in self.backend.host_keys(host, port)
+            for key in self.backend.host_keys(host, port=port)
             if key.fingerprint_sha256 in confirmed
         ]
         if not keys:
@@ -352,19 +304,21 @@ class SetupService:
 
     def identify(self, body: Mapping[str, Any]) -> dict[str, Any]:
         _require_keys(body, {"host", "user", "key_id", "port"})
-        host = _host(body)
-        user = sshkeys.validate_username(_text(body.get("user"), "user"))
-        port = _port(body)
-        key = self._key(_text(body.get("key_id"), "key_id"))
+        host = _request_host(body)
+        user = sshkeys.validate_username(_required_text(body, "user"))
+        port = _request_port(body)
+        key = self._selected_key(body)
         target = SSHTarget(host=host, user=user, key_path=key.path, port=port)
-        identity = self.backend.identify(target, self.known_hosts_options())
+        identity = self.backend.identify(
+            target, known_hosts_options=self.known_hosts_options()
+        )
         result = identity.to_dict()
         if identity.ok:
             with self._mutex:
                 self._identified[(host, port)] = _IdentifiedNode(
-                    target, key.id, identity, self._clock()
+                    target, identity, self._clock()
                 )
-            result["suggested"] = self._suggested_node(identity, target, key)
+            result["suggested"] = _suggested_node(identity, target, key)
         elif identity.error_code == "auth_failed":
             result["copy_id_command"] = sshkeys.copy_id_command(
                 user, host, Path(key.path), port=port
@@ -374,17 +328,17 @@ class SetupService:
     def check_links(self, body: Mapping[str, Any]) -> dict[str, Any]:
         """Ping every other identified node's cluster addresses from one node."""
         _require_keys(body, {"host", "port"})
-        host, port = _host(body), _port(body)
+        host, port = _request_host(body), _request_port(body)
         with self._mutex:
             source = self._fresh_identity(host, port)
             peers = [
                 address
-                for (other_host, other_port), node in self._identified.items()
-                if (other_host, other_port) != (host, port)
+                for other, node in self._identified.items()
+                if other != (host, port)
                 for address in node.identity.cluster_addresses
             ]
         results = self.backend.cluster_links(
-            source.target, self.known_hosts_options(), peers
+            source.target, peers, known_hosts_options=self.known_hosts_options()
         )
         return {"host": host, "links": results}
 
@@ -401,27 +355,7 @@ class SetupService:
         if not isinstance(replace, bool):
             raise DiscoveryError("invalid_request", "'replace' must be true or false.")
         new_entries = [self._node_entry(item) for item in raw_nodes]
-        existing: list[dict[str, Any]] = []
-        if not replace and self.paths.nodes_file.exists():
-            try:
-                document = json.loads(self.paths.nodes_file.read_text(encoding="utf-8"))
-                existing = list(document.get("nodes", []))
-            except (OSError, json.JSONDecodeError, AttributeError) as error:
-                raise DiscoveryError(
-                    "nodes_file_unreadable",
-                    "The existing nodes.json cannot be merged.",
-                    "Save with 'replace' to start a fresh configuration.",
-                ) from error
-        new_ids = {entry["id"] for entry in new_entries}
-        new_addresses = {entry["management_address"] for entry in new_entries}
-        merged = [
-            entry
-            for entry in existing
-            if entry.get("id") not in new_ids
-            and entry.get("management_address") not in new_addresses
-        ] + new_entries
-        if len({entry["id"] for entry in merged}) != len(merged):
-            raise DiscoveryError("duplicate_node_id", "Node ids must be unique.")
+        merged = _merge_nodes([] if replace else self._saved_nodes(), new_entries)
         document = {"schema_version": 1, "nodes": merged}
         try:
             parse_nodes_document(document)
@@ -434,88 +368,61 @@ class SetupService:
         self._on_nodes_saved()
         return {"nodes": merged, "path": str(self.paths.nodes_file)}
 
+    def _saved_nodes(self) -> list[dict[str, Any]]:
+        if not self.paths.nodes_file.exists():
+            return []
+        try:
+            document = json.loads(self.paths.nodes_file.read_text(encoding="utf-8"))
+            return list(document.get("nodes", []))
+        except (OSError, json.JSONDecodeError, AttributeError) as error:
+            raise DiscoveryError(
+                "nodes_file_unreadable",
+                "The existing nodes.json cannot be merged.",
+                "Save with 'replace' to start a fresh configuration.",
+            ) from error
+
     def _node_entry(self, raw: Any) -> dict[str, Any]:
+        """Build one ``nodes.json`` entry: the suggested one with valid overrides."""
         if not isinstance(raw, Mapping) or set(raw) - SAVE_NODE_KEYS:
             raise DiscoveryError(
                 "invalid_request", "A node entry has unsupported fields."
             )
-        host, port = _host(raw), _port(raw)
+        host, port = _request_host(raw), _request_port(raw)
         with self._mutex:
             identified = self._fresh_identity(host, port)
         identity = identified.identity
-        key = self._key(_text(raw.get("key_id"), "key_id"))
-        suggested = self._suggested_node(identity, identified.target, key)
-        node_id = raw.get("node_id") or suggested["id"]
-        if not isinstance(node_id, str) or not NODE_ID_RE.fullmatch(node_id):
+        entry = _suggested_node(identity, identified.target, self._selected_key(raw))
+        node_id = raw.get("node_id") or entry["id"]
+        if not isinstance(node_id, str) or not ID_RE.fullmatch(node_id):
             raise DiscoveryError(
                 "invalid_node_id",
                 "Node ids use lowercase letters, digits, '.', '_' and '-'.",
             )
-        display_name = raw.get("display_name") or suggested["display_name"]
+        display_name = raw.get("display_name") or entry["display_name"]
         if not isinstance(display_name, str) or not 1 <= len(display_name) <= 80:
             raise DiscoveryError(
                 "invalid_display_name", "Display names are 1-80 characters."
             )
-        model_root = raw.get("model_root") or suggested["model_roots"][0]
+        model_root = raw.get("model_root") or entry["model_roots"][0]
         if not isinstance(model_root, str) or not MODEL_ROOT_RE.fullmatch(model_root):
             raise DiscoveryError(
                 "invalid_model_root", "The model root must be an absolute plain path."
             )
-        allowed_cluster = set(identity.cluster_addresses) | {
-            address.split("/")[0]
-            for interface in identity.interfaces
-            for address in interface.addresses
-        }
-        cluster_addresses = raw.get("cluster_addresses", suggested["cluster_addresses"])
-        if not isinstance(cluster_addresses, list) or not set(cluster_addresses) <= (
-            allowed_cluster
+        cluster_addresses = raw.get("cluster_addresses", entry["cluster_addresses"])
+        if not isinstance(cluster_addresses, list) or not (
+            set(cluster_addresses) <= _reported_addresses(identity)
         ):
             raise DiscoveryError(
                 "invalid_cluster_address",
                 "Cluster addresses must be addresses the node itself reported.",
             )
-        entry = dict(suggested)
         entry.update(
             id=node_id,
             display_name=display_name.strip(),
             model_roots=[model_root],
-            cluster_addresses=list(cluster_addresses),
+            cluster_addresses=cluster_addresses,
         )
-        entry["ssh"] = dict(suggested["ssh"], key_path=key.display_path)
         return entry
-
-    def _suggested_node(
-        self, identity: NodeIdentity, target: SSHTarget, key: sshkeys.KeyCandidate
-    ) -> dict[str, Any]:
-        hostname = identity.hostname or target.host
-        node_id = re.sub(r"[^a-z0-9-]+", "-", hostname.lower()).strip("-") or "spark"
-        capabilities = ["openai-compatible-http"]
-        if identity.gpus:
-            capabilities.append("cuda")
-        if identity.docker_version:
-            capabilities.append("docker")
-            if identity.gpus:
-                capabilities.append("vllm")
-        if identity.rdma_devices:
-            capabilities.append("roce")
-        labels = ["spark", "gb10"] if identity.is_dgx_spark else ["linux-gpu"]
-        home = identity.home_dir if identity.home_dir.startswith("/") else "/home"
-        return {
-            "id": node_id[:63],
-            "display_name": hostname[:80],
-            "ssh": {
-                "address": target.host,
-                "user": target.user,
-                "key_path": key.display_path,
-                "connect_timeout_s": 10,
-            },
-            "management_address": target.host,
-            "cluster_addresses": list(identity.cluster_addresses),
-            "labels": labels,
-            "capabilities": sorted(capabilities),
-            "model_roots": [f"{home.rstrip('/')}/models"],
-            "endpoint_ports": {"start": 8000, "end": 8999},
-        }
 
     def _fresh_identity(self, host: str, port: int) -> _IdentifiedNode:
         identified = self._identified.get((host, port))
@@ -529,10 +436,12 @@ class SetupService:
             )
         return identified
 
-    def _key(self, key_id: str) -> sshkeys.KeyCandidate:
-        for candidate in sshkeys.find_key_candidates(
-            controller_key_dir=self.paths.ssh_dir
-        ):
+    def _key_candidates(self) -> list[sshkeys.KeyCandidate]:
+        return sshkeys.find_key_candidates(controller_key_dir=self.paths.ssh_dir)
+
+    def _selected_key(self, body: Mapping[str, Any]) -> sshkeys.KeyCandidate:
+        key_id = _required_text(body, "key_id")
+        for candidate in self._key_candidates():
             if candidate.id == key_id:
                 return candidate
         raise DiscoveryError(
@@ -548,6 +457,88 @@ class SetupService:
             backup.write_bytes(target.read_bytes())
             os.chmod(backup, 0o600)
         write_private_json(target, document)
+
+
+def _scan_targets(
+    requested: Any, local_networks: Sequence[network.LocalNetwork]
+) -> list[ipaddress.IPv4Network]:
+    """Validate the requested CIDRs, or choose the private local networks."""
+    if requested is None:
+        targets = network.default_scan_targets(local_networks)
+    elif isinstance(requested, list) and all(
+        isinstance(item, str) for item in requested
+    ):
+        targets = [network.validate_scan_target(item) for item in requested[:8]]
+    else:
+        raise DiscoveryError(
+            "invalid_scan_target", "targets must be a list of CIDR strings."
+        )
+    if not targets:
+        raise DiscoveryError(
+            "no_scan_target",
+            "No private local network was found to scan.",
+            "Enter the subnet your Sparks are on, for example 192.168.1.0/24.",
+        )
+    return targets
+
+
+def _suggested_node(
+    identity: NodeIdentity, target: SSHTarget, key: sshkeys.KeyCandidate
+) -> dict[str, Any]:
+    """Return the ``nodes.json`` entry the wizard proposes for an identified node."""
+    hostname = identity.hostname or target.host
+    node_id = re.sub(r"[^a-z0-9-]+", "-", hostname.lower()).strip("-") or "spark"
+    capabilities = ["openai-compatible-http"]
+    if identity.gpus:
+        capabilities.append("cuda")
+    if identity.docker_version:
+        capabilities.append("docker")
+        if identity.gpus:
+            capabilities.append("vllm")
+    if identity.rdma_devices:
+        capabilities.append("roce")
+    home = identity.home_dir if identity.home_dir.startswith("/") else "/home"
+    return {
+        "id": node_id[:63],
+        "display_name": hostname[:80],
+        "ssh": {
+            "address": target.host,
+            "user": target.user,
+            "key_path": key.display_path,
+            "connect_timeout_s": 10,
+        },
+        "management_address": target.host,
+        "cluster_addresses": list(identity.cluster_addresses),
+        "labels": ["spark", "gb10"] if identity.is_dgx_spark else ["linux-gpu"],
+        "capabilities": sorted(capabilities),
+        "model_roots": [f"{home.rstrip('/')}/models"],
+        "endpoint_ports": {"start": 8000, "end": 8999},
+    }
+
+
+def _reported_addresses(identity: NodeIdentity) -> set[str]:
+    return set(identity.cluster_addresses) | {
+        cidr.split("/")[0]
+        for interface in identity.interfaces
+        for cidr in interface.addresses
+    }
+
+
+def _merge_nodes(
+    saved: list[dict[str, Any]], new: list[dict[str, Any]]
+) -> list[dict[str, Any]]:
+    """Append the new entries; each replaces a saved one with its id or address."""
+    new_ids = {entry["id"] for entry in new}
+    new_addresses = {entry["management_address"] for entry in new}
+    merged = [
+        entry
+        for entry in saved
+        if entry.get("id") not in new_ids
+        and entry.get("management_address") not in new_addresses
+    ] + new
+    if len({entry["id"] for entry in merged}) != len(merged):
+        raise DiscoveryError("duplicate_node_id", "Node ids must be unique.")
+    return merged
 
 
 class FakeDiscoveryBackend:
@@ -594,17 +585,9 @@ class FakeDiscoveryBackend:
             )
         return results
 
-    def host_keys(self, host: str, port: int) -> list[hostkeys.HostKey]:
+    def host_keys(self, host: str, *, port: int) -> list[hostkeys.HostKey]:
         blob = "AAAAC3NzaC1lZDI1NTE5AAAAI" + "A" * 43
-        return [
-            hostkeys.HostKey(
-                host=host,
-                port=port,
-                key_type="ssh-ed25519",
-                public_key=blob,
-                fingerprint_sha256=hostkeys.fingerprint(blob),
-            )
-        ]
+        return [hostkeys.HostKey.create(host, port, "ssh-ed25519", blob)]
 
     def user_known_hosts(
         self, host: str, port: int
@@ -612,7 +595,7 @@ class FakeDiscoveryBackend:
         return self._user_known_hosts.get(host, [])
 
     def identify(
-        self, target: SSHTarget, known_hosts_options: Sequence[str]
+        self, target: SSHTarget, *, known_hosts_options: Sequence[str]
     ) -> NodeIdentity:
         hostname, cluster = self.NODES.get(target.host, ("", ""))
         if not hostname:
@@ -651,24 +634,18 @@ class FakeDiscoveryBackend:
     def cluster_links(
         self,
         target: SSHTarget,
-        known_hosts_options: Sequence[str],
         peers: Sequence[str],
+        *,
+        known_hosts_options: Sequence[str],
     ) -> dict[str, bool]:
-        return {peer: True for peer in peers}
+        return dict.fromkeys(peers, True)
 
 
 def local_user_name() -> str:
-    """The controller host's login name, offered as the default SSH user.
-
-    Returns an empty string when it is unknown or not a valid node user name.
-    """
+    """Return the local login name as the default SSH user, empty if unusable."""
     try:
-        name = getpass.getuser()
-    except (OSError, KeyError):
-        return ""
-    try:
-        return sshkeys.validate_username(name)
-    except DiscoveryError:
+        return sshkeys.validate_username(getpass.getuser())
+    except (OSError, KeyError, DiscoveryError):
         return ""
 
 
@@ -682,16 +659,16 @@ def _require_keys(body: Mapping[str, Any], allowed: set[str]) -> None:
         raise DiscoveryError("invalid_request", f"Unsupported field {unknown[0]!r}.")
 
 
-def _text(value: Any, name: str) -> str:
+def _required_text(body: Mapping[str, Any], name: str) -> str:
+    value = body.get(name)
     if not isinstance(value, str) or not value.strip() or len(value) > 300:
         raise DiscoveryError("invalid_request", f"'{name}' is required.")
     return value.strip()
 
 
-def _host(body: Mapping[str, Any]) -> str:
-    return hostkeys.validate_host(_text(body.get("host"), "host"))
+def _request_host(body: Mapping[str, Any]) -> str:
+    return hostkeys.validate_host(_required_text(body, "host"))
 
 
-def _port(body: Mapping[str, Any]) -> int:
-    """The optional SSH ``port`` of a request body, 22 when absent."""
-    return hostkeys.validate_port(body.get("port", 22))
+def _request_port(body: Mapping[str, Any]) -> int:
+    return hostkeys.validate_port(body.get("port", hostkeys.DEFAULT_SSH_PORT))

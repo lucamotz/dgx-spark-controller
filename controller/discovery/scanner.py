@@ -4,57 +4,40 @@
 r"""Bounded, read-only LAN probing that ranks likely DGX Spark nodes.
 
 Safety boundary: every target is re-validated with
-``network.validate_scan_target`` (private IPv4 only, at most a /22 each) and the
-whole scan is capped at ``MAX_TOTAL_HOSTS`` addresses. Probes are plain TCP
-connects, one SSH identification-banner read (no key exchange, no
-authentication, nothing written), reverse DNS, and an unauthenticated
-``GET /v1/models`` on the well-known inference ports of hosts that already
-answered on port 22. Every probe has a hard deadline and a byte cap, HTTP
-requests ignore proxy settings, and everything a remote host returns is treated
-as untrusted text: it is stripped of control characters and truncated before it
-appears in a ``Candidate``.
-
-Classification heuristics (``classify``):
-
-* Strong hostname evidence (case-insensitive, any reverse-DNS or mDNS name):
-  ``^spark-[0-9a-f]{4}\b`` (DGX Spark factory hostname), ``^gx10-`` (ASUS
-  Ascent GX10), ``gb10`` (the GB10 platform), ``ascent`` (ASUS), and
-  ``promax`` (Dell Pro Max with GB10).
-* Medium hostname evidence: a generic ``dgx`` or ``spark`` in the name.
-* Weak evidence: an SSH banner containing ``Ubuntu`` (DGX OS is Ubuntu-based)
-  and a model listed by ``/v1/models`` on a vLLM/llama.cpp/Ollama port.
-* SSH reachability is required for any positive result.
-
-``high`` = strong hostname + SSH; ``medium`` = generic hostname + SSH, or
-Ubuntu banner + served model + SSH; ``low`` otherwise. ``likely_spark`` is true
-exactly for ``high`` and ``medium``.
+``network.validate_scan_target`` and a scan covers at most ``MAX_TOTAL_HOSTS``
+addresses. Probes are plain TCP connects, one SSH banner read (no key exchange,
+nothing written), reverse DNS, and an unauthenticated ``GET /v1/models`` on the
+inference ports of hosts that already answered on port 22. Every probe has a hard
+deadline and a byte cap. Whatever a remote host returns is untrusted text: it is
+stripped of control characters and truncated before it reaches a ``Candidate``.
 """
 
 from __future__ import annotations
 
-import concurrent.futures
+import contextlib
 import ipaddress
 import json
 import re
+import resource
 import socket
 import threading
 import time
 import unicodedata
 from collections.abc import Callable, Collection, Iterable, Sequence
-from dataclasses import dataclass, field
+from concurrent.futures import Future, ThreadPoolExecutor, as_completed
+from dataclasses import asdict, dataclass, field
 from typing import Any
 from urllib.parse import urlsplit
 
-from . import mdns as _mdns
-from .network import MAX_SCAN_HOSTS, DiscoveryError, validate_scan_target
-
-try:
-    import resource as _resource
-except ImportError:  # pragma: no cover - non-POSIX platforms
-    _resource = None  # type: ignore[assignment]
+from controller.discovery import mdns
+from controller.discovery.network import (
+    MAX_SCAN_HOSTS,
+    DiscoveryError,
+    validate_scan_target,
+)
 
 SSH_PORT = 22
-MODEL_PORTS = (8000, 8888, 11434)
+MODEL_PORTS = (8000, 8888, 11434)  # usual vLLM, llama.cpp and Ollama ports
 MAX_TOTAL_HOSTS = MAX_SCAN_HOSTS * 4
 MAX_WORKERS = 256
 MAX_CONNECT_TIMEOUT_SECONDS = 5.0
@@ -70,6 +53,7 @@ MDNS_WAIT_SECONDS = 3.0
 MAX_REASON_TEXT = 120
 MAX_MODEL_ID_CHARS = 200
 MAX_MODELS_PER_PORT = 32
+MAX_HOSTNAME_CHARS = 253
 _RESERVED_DESCRIPTORS = 64
 
 CONFIDENCE_HIGH = "high"
@@ -78,23 +62,19 @@ CONFIDENCE_LOW = "low"
 
 _STRONG = 2
 _GENERIC = 1
-
-_STRONG_HOSTNAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+# (strength, case-insensitive pattern, reason), strongest first.
+_HOSTNAME_PATTERNS = (
     (
-        re.compile(r"^spark-[0-9a-f]{4}\b", re.IGNORECASE),
+        _STRONG,
+        r"^spark-[0-9a-f]{4}\b",
         "the DGX Spark factory hostname pattern 'spark-xxxx'",
     ),
-    (
-        re.compile(r"^gx10-", re.IGNORECASE),
-        "the ASUS Ascent GX10 hostname pattern 'gx10-'",
-    ),
-    (re.compile(r"gb10", re.IGNORECASE), "the NVIDIA GB10 platform name"),
-    (re.compile(r"ascent", re.IGNORECASE), "the ASUS Ascent product name"),
-    (re.compile(r"promax", re.IGNORECASE), "the Dell Pro Max (GB10) product name"),
-)
-_GENERIC_HOSTNAME_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"dgx", re.IGNORECASE), "the generic name 'dgx'"),
-    (re.compile(r"spark", re.IGNORECASE), "the generic name 'spark'"),
+    (_STRONG, r"^gx10-", "the ASUS Ascent GX10 hostname pattern 'gx10-'"),
+    (_STRONG, r"gb10", "the NVIDIA GB10 platform name"),
+    (_STRONG, r"ascent", "the ASUS Ascent product name"),
+    (_STRONG, r"promax", "the Dell Pro Max (GB10) product name"),
+    (_GENERIC, r"dgx", "the generic name 'dgx'"),
+    (_GENERIC, r"spark", "the generic name 'spark'"),
 )
 _STATUS_LINE_RE = re.compile(rb"HTTP/1\.[01] (\d{3})(?: [^\r\n]*)?")
 
@@ -102,26 +82,13 @@ ConnectFn = Callable[[str, int, float], bool]
 BannerFn = Callable[[str, int, float], str | bytes | None]
 ReverseDnsFn = Callable[[str], str | None]
 HttpGetJsonFn = Callable[[str, float], Any]
-MdnsBrowseFn = Callable[[], list[_mdns.MdnsService]]
-Executor = concurrent.futures.ThreadPoolExecutor
+MdnsBrowseFn = Callable[[], list[mdns.MdnsService]]
+ProgressFn = Callable[[int, int], None]
 
 
 @dataclass(frozen=True)
 class Candidate:
-    """One host that answered on TCP port 22, with sanitized evidence.
-
-    Attributes:
-        address: IPv4 address.
-        hostname: Reverse-DNS or mDNS name without the trailing dot.
-        ssh_open: Whether TCP port 22 accepted a connection.
-        ssh_banner: First SSH identification line, printable ASCII, <= 255 chars.
-        open_ports: Open ports among 22 and ``MODEL_PORTS``.
-        served_models: Model ids from ``/v1/models`` on open model ports.
-        likely_spark: True for ``high`` and ``medium`` confidence.
-        confidence: ``"high"``, ``"medium"``, or ``"low"``.
-        reasons: Short human-readable evidence strings.
-
-    """
+    """One host that answered on TCP port 22, with sanitized evidence."""
 
     address: str
     hostname: str | None
@@ -134,54 +101,32 @@ class Candidate:
     reasons: tuple[str, ...]
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-ready mapping."""
         return {
-            "address": self.address,
-            "hostname": self.hostname,
-            "ssh_open": self.ssh_open,
-            "ssh_banner": self.ssh_banner,
-            "open_ports": list(self.open_ports),
-            "served_models": list(self.served_models),
-            "likely_spark": self.likely_spark,
-            "confidence": self.confidence,
-            "reasons": list(self.reasons),
+            key: list(value) if isinstance(value, tuple) else value
+            for key, value in asdict(self).items()
         }
 
 
-def safe_text(value: str, limit: int = MAX_REASON_TEXT) -> str:
-    """Strip control/format characters and truncate untrusted text.
-
-    Args:
-        value: Untrusted text from a remote host.
-        limit: Maximum length of the result, including a ``...`` marker.
-
-    Returns:
-        Cleaned text of at most ``limit`` characters.
-
-    """
+def _strip_control_characters(value: str) -> str:
     kept = (char for char in value if not unicodedata.category(char).startswith("C"))
-    cleaned = "".join(kept).strip()
-    if len(cleaned) <= limit:
-        return cleaned
-    return cleaned[: max(0, limit - 3)] + "..."
+    return "".join(kept).strip()
+
+
+def safe_text(value: str, limit: int = MAX_REASON_TEXT) -> str:
+    """Strip control characters from untrusted text; mark a truncation with ``...``."""
+    cleaned = _strip_control_characters(value)
+    return cleaned if len(cleaned) <= limit else cleaned[: limit - 3] + "..."
 
 
 def sanitize_banner(raw: str | bytes | None) -> str | None:
-    """Return the SSH identification line from raw banner bytes.
+    """Return the SSH identification line as printable ASCII.
 
-    RFC 4253 lets a server send other lines before ``SSH-``; the first such line
-    wins, otherwise the first non-empty line is used.
-
-    Args:
-        raw: Bytes or text read from port 22.
-
-    Returns:
-        Printable ASCII of at most ``BANNER_MAX_CHARS`` characters, or ``None``.
-
+    RFC 4253 lets a server send other lines before ``SSH-``; without an ``SSH-``
+    line the first non-empty line is used.
     """
     if raw is None:
         return None
-    text = raw.decode("latin-1") if isinstance(raw, bytes | bytearray) else str(raw)
+    text = raw.decode("latin-1") if isinstance(raw, bytes) else raw
     lines = [line.strip("\r") for line in text[: BANNER_MAX_BYTES * 4].split("\n")]
     chosen = next((line for line in lines if line.startswith("SSH-")), None)
     if chosen is None:
@@ -190,36 +135,36 @@ def sanitize_banner(raw: str | bytes | None) -> str | None:
     return printable.strip()[:BANNER_MAX_CHARS] or None
 
 
-def _clean_names(values: Iterable[object]) -> list[str]:
-    names: list[str] = []
-    seen: set[str] = set()
+def _clean_hostnames(values: Iterable[str]) -> list[str]:
+    """Return the plausible names without trailing dots, once each ignoring case."""
+    names: dict[str, str] = {}
     for value in values:
-        if not isinstance(value, str):
-            continue
-        cleaned = safe_text(value.strip().rstrip("."), 10_000)
-        if cleaned and len(cleaned) <= 253 and cleaned.lower() not in seen:
-            seen.add(cleaned.lower())
-            names.append(cleaned)
-    return names
+        cleaned = _strip_control_characters(value.strip().rstrip("."))
+        if cleaned and len(cleaned) <= MAX_HOSTNAME_CHARS:
+            names.setdefault(cleaned.lower(), cleaned)
+    return list(names.values())
 
 
-def _clean_models(values: Iterable[object]) -> tuple[str, ...]:
-    models: list[str] = []
-    for value in values:
-        cleaned = safe_text(value, MAX_MODEL_ID_CHARS) if isinstance(value, str) else ""
-        if cleaned and cleaned not in models:
-            models.append(cleaned)
-    return tuple(models)
+def _clean_model_ids(values: Iterable[object]) -> tuple[str, ...]:
+    cleaned = (safe_text(v, MAX_MODEL_ID_CHARS) for v in values if isinstance(v, str))
+    return tuple(dict.fromkeys(model_id for model_id in cleaned if model_id))
 
 
 def _match_hostname(name: str) -> tuple[int, str] | None:
-    for pattern, label in _STRONG_HOSTNAME_PATTERNS:
-        if pattern.search(name):
-            return _STRONG, label
-    for pattern, label in _GENERIC_HOSTNAME_PATTERNS:
-        if pattern.search(name):
-            return _GENERIC, label
+    """Return the strength and the reason of the strongest matching pattern."""
+    for strength, pattern, reason in _HOSTNAME_PATTERNS:
+        if re.search(pattern, name, re.IGNORECASE):
+            return strength, reason
     return None
+
+
+def _confidence(ssh_open: bool, hostname_strength: int, ubuntu_with_model: bool) -> str:
+    """Rate a host; onboarding needs SSH, so nothing counts without it."""
+    if ssh_open and hostname_strength == _STRONG:
+        return CONFIDENCE_HIGH
+    if ssh_open and (hostname_strength == _GENERIC or ubuntu_with_model):
+        return CONFIDENCE_MEDIUM
+    return CONFIDENCE_LOW
 
 
 def classify(
@@ -232,37 +177,22 @@ def classify(
     mdns_names: Iterable[str] = (),
     ssh_open: bool | None = None,
 ) -> Candidate:
-    """Score one host from already-collected evidence; performs no I/O.
+    """Score one host from already-collected raw evidence; performs no I/O.
 
-    Args:
-        address: IPv4 address of the host.
-        hostname: Reverse-DNS name, if any.
-        ssh_banner: Raw SSH banner; sanitized here.
-        open_ports: Ports that accepted a TCP connection.
-        served_models: Model ids reported by ``/v1/models``.
-        mdns_names: Host names learned from mDNS for this address.
-        ssh_open: Override for SSH reachability; by default port 22 must be in
-            ``open_ports`` or a banner must have been read.
-
-    Returns:
-        The candidate. ``hostname`` is the name with the strongest pattern
-        match, else the reverse-DNS name, else the first mDNS name.
-
-    Raises:
-        ValueError: If ``address`` is not an IPv4 address.
-
+    ``hostname`` is the reverse-DNS name. The candidate gets the name with the
+    strongest pattern match, else the reverse-DNS name, else the first mDNS name.
     """
     ip = ipaddress.IPv4Address(str(address).strip())
     ports = tuple(sorted({p for p in open_ports if type(p) is int and 0 < p < 65536}))
     banner = sanitize_banner(ssh_banner)
     if ssh_open is None:
         ssh_open = SSH_PORT in ports or banner is not None
-    models = _clean_models(served_models)
-    names = _clean_names([hostname, *mdns_names])
+    models = _clean_model_ids(served_models)
+    names = _clean_hostnames([hostname or "", *mdns_names])
 
     reasons: list[str] = []
     strength = 0
-    best_name: str | None = None
+    best_name = names[0] if names else None
     for name in names:
         match = _match_hostname(name)
         if match is None:
@@ -281,31 +211,21 @@ def classify(
         listed = safe_text(", ".join(models))
         reasons.append(f"serves model(s) {listed} on an inference port")
 
-    if not ssh_open:
-        confidence = CONFIDENCE_LOW
-    elif strength == _STRONG:
-        confidence = CONFIDENCE_HIGH
-    elif strength == _GENERIC or (ubuntu and models):
-        confidence = CONFIDENCE_MEDIUM
-    else:
-        confidence = CONFIDENCE_LOW
-    if best_name is None and names:
-        best_name = names[0]
+    confidence = _confidence(ssh_open, strength, ubuntu and bool(models))
     return Candidate(
         address=str(ip),
         hostname=best_name,
-        ssh_open=bool(ssh_open),
+        ssh_open=ssh_open,
         ssh_banner=banner,
         open_ports=ports,
         served_models=models,
-        likely_spark=confidence in (CONFIDENCE_HIGH, CONFIDENCE_MEDIUM),
+        likely_spark=confidence != CONFIDENCE_LOW,
         confidence=confidence,
         reasons=tuple(reasons),
     )
 
 
 def tcp_connect(address: str, port: int, timeout: float) -> bool:
-    """Return whether a TCP handshake to ``address:port`` completes in time."""
     try:
         with socket.create_connection((address, port), timeout=timeout):
             return True
@@ -314,18 +234,9 @@ def tcp_connect(address: str, port: int, timeout: float) -> bool:
 
 
 def read_ssh_banner(address: str, port: int, timeout: float) -> str | None:
-    """Read at most 256 bytes or one line of the SSH identification.
+    """Read one line or ``BANNER_MAX_BYTES`` of the raw SSH identification.
 
     Nothing is sent; the connection is closed before key exchange.
-
-    Args:
-        address: Host address.
-        port: SSH port.
-        timeout: Overall deadline in seconds.
-
-    Returns:
-        The raw text read (Latin-1 decoded), or ``None`` if nothing arrived.
-
     """
     deadline = time.monotonic() + timeout
     buffer = b""
@@ -346,7 +257,7 @@ def read_ssh_banner(address: str, port: int, timeout: float) -> str | None:
 
 
 def reverse_dns_lookup(address: str) -> str | None:
-    """Return the PTR name for ``address`` via the system resolver, or ``None``."""
+    """Return the PTR name from the system resolver, None without one."""
     try:
         name = socket.gethostbyaddr(address)[0]
     except (OSError, UnicodeError):
@@ -373,7 +284,7 @@ def _response_complete(buffer: bytes) -> bool:
     return b"chunked" in encoding.lower() and body.endswith(b"0\r\n\r\n")
 
 
-def _dechunk(body: bytes) -> bytes | None:
+def _decode_chunked(body: bytes) -> bytes | None:
     result = bytearray()
     position = 0
     while True:
@@ -422,7 +333,7 @@ def _read_response(host: str, port: int, target: str, timeout: float) -> bytes:
     return bytes(buffer)
 
 
-def _http_get(host: str, port: int, target: str, timeout: float) -> bytes | None:
+def _http_get_body(host: str, port: int, target: str, timeout: float) -> bytes | None:
     """Return the body of a 200 response from a bounded HTTP/1.0 GET.
 
     A raw socket is used instead of ``urllib`` so proxy environment variables
@@ -442,11 +353,8 @@ def _http_get(host: str, port: int, target: str, timeout: float) -> bytes | None
     encoding = _header_value(head, b"transfer-encoding") or b""
     length = _header_value(head, b"content-length")
     if b"chunked" in encoding.lower():
-        decoded = _dechunk(body)
-        if decoded is None:
-            return None
-        body = decoded
-    elif length is not None:
+        return _decode_chunked(body)
+    if length is not None:
         if not length.isdigit() or len(body) < int(length):
             return None
         body = body[: int(length)]
@@ -454,17 +362,9 @@ def _http_get(host: str, port: int, target: str, timeout: float) -> bytes | None
 
 
 def fetch_json(url: str, timeout: float) -> Any:
-    """GET ``http://<IP literal>:<port>/<path>`` and parse a JSON 200 response.
+    """Return the JSON document at ``http://<IP literal>:<port>/<path>``, or None.
 
     Host names are refused so the probe never triggers a DNS lookup.
-
-    Args:
-        url: Absolute ``http`` URL with an IP literal and explicit port.
-        timeout: Overall deadline in seconds.
-
-    Returns:
-        Parsed JSON, or ``None`` on any failure or non-200 status.
-
     """
     parts = urlsplit(url)
     try:
@@ -477,7 +377,7 @@ def fetch_json(url: str, timeout: float) -> Any:
     target = (parts.path or "/") + (f"?{parts.query}" if parts.query else "")
     if any(not 0x21 <= ord(char) <= 0x7E for char in target):
         return None
-    body = _http_get(parts.hostname, port, target, timeout)
+    body = _http_get_body(parts.hostname, port, target, timeout)
     if body is None:
         return None
     try:
@@ -490,68 +390,38 @@ def fetch_json(url: str, timeout: float) -> Any:
 
 def model_ids(document: Any) -> tuple[str, ...]:
     """Extract sanitized ``data[].id`` values from a ``/v1/models`` document."""
-    if not isinstance(document, dict) or not isinstance(document.get("data"), list):
+    entries = document.get("data") if isinstance(document, dict) else None
+    if not isinstance(entries, list):
         return ()
-    ids = [
-        entry["id"]
-        for entry in document["data"][:MAX_MODELS_PER_PORT]
-        if isinstance(entry, dict) and isinstance(entry.get("id"), str)
-    ]
-    return _clean_models(ids)
+    return _clean_model_ids(
+        entry.get("id")
+        for entry in entries[:MAX_MODELS_PER_PORT]
+        if isinstance(entry, dict)
+    )
 
 
 def expand_targets(
     targets: Sequence[ipaddress.IPv4Network | str], exclude: Collection[str] = ()
 ) -> list[str]:
-    """Validate every target and list the unique host addresses to probe.
-
-    Args:
-        targets: Networks (or CIDR strings) to scan.
-        exclude: Addresses to skip, e.g. this computer's own addresses.
-
-    Returns:
-        Host addresses in target order; network and broadcast addresses are
-        skipped for prefixes shorter than /31.
-
-    Raises:
-        DiscoveryError: From ``validate_scan_target``, or
-            ``scan_target_too_large`` above ``MAX_TOTAL_HOSTS`` addresses.
-
-    """
-    excluded: set[ipaddress.IPv4Address] = set()
-    for item in exclude:
-        try:
-            excluded.add(ipaddress.IPv4Address(str(item).strip()))
-        except ValueError:
-            continue  # e.g. a local IPv6 address
-    seen: set[ipaddress.IPv4Address] = set()
-    hosts: list[str] = []
+    """Validate every target and list the unique host addresses in target order."""
+    hosts: dict[str, None] = {}  # an ordered set
     for target in targets:
-        network = validate_scan_target(str(target))
-        for ip in network if network.prefixlen >= 31 else network.hosts():
-            if ip in excluded or ip in seen:
-                continue
-            seen.add(ip)
-            hosts.append(str(ip))
-            if len(hosts) > MAX_TOTAL_HOSTS:
-                raise DiscoveryError(
-                    "scan_target_too_large",
-                    f"The selected networks exceed {MAX_TOTAL_HOSTS} addresses.",
-                    "Scan fewer networks, or enter the DGX Spark address directly.",
-                )
-    return hosts
+        addresses = (str(ip) for ip in validate_scan_target(str(target)).hosts())
+        hosts.update((address, None) for address in addresses if address not in exclude)
+        if len(hosts) > MAX_TOTAL_HOSTS:
+            raise DiscoveryError(
+                "scan_target_too_large",
+                f"The selected networks exceed {MAX_TOTAL_HOSTS} addresses.",
+                "Scan fewer networks, or enter the DGX Spark address directly.",
+            )
+    return list(hosts)
 
 
 def _worker_limit(requested: int) -> int:
     """Cap workers so concurrent sockets stay below the descriptor limit."""
-    limit = max(1, min(requested, MAX_WORKERS))
-    if _resource is None:
-        return limit
-    try:
-        soft, _hard = _resource.getrlimit(_resource.RLIMIT_NOFILE)
-    except (OSError, ValueError):
-        return limit
-    if soft == _resource.RLIM_INFINITY or soft <= 0:
+    limit = min(requested, MAX_WORKERS)
+    soft, _hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    if soft == resource.RLIM_INFINITY:
         return limit
     return max(1, min(limit, (soft - _RESERVED_DESCRIPTORS) // 2))
 
@@ -560,10 +430,6 @@ def _served_models(http_get: HttpGetJsonFn, address: str, port: int) -> tuple[st
     return model_ids(
         http_get(f"http://{address}:{port}/v1/models", HTTP_TIMEOUT_SECONDS)
     )
-
-
-def _cancelled(cancel: threading.Event | None) -> bool:
-    return cancel is not None and cancel.is_set()
 
 
 @dataclass
@@ -583,37 +449,37 @@ class _Probes:
     timeout: float
 
 
-def _probe_ssh(
-    pool: Executor,
+def _find_ssh_hosts(
+    pool: ThreadPoolExecutor,
     hosts: Sequence[str],
     probes: _Probes,
-    progress: Callable[[int, int], None] | None,
-    cancel: threading.Event | None,
+    progress: ProgressFn,
+    cancel: threading.Event,
 ) -> list[str]:
+    """Return the hosts with an open port 22; a cancel drops the queued probes."""
     futures = {
         pool.submit(probes.connect, host, SSH_PORT, probes.timeout): host
         for host in hosts
     }
     responders: list[str] = []
-    completed = concurrent.futures.as_completed(futures)
-    for done, future in enumerate(completed, start=1):
+    for done, future in enumerate(as_completed(futures), start=1):
         if future.result():
             responders.append(futures[future])
-        if progress is not None:
-            progress(done, len(hosts))
-        if _cancelled(cancel):
+        progress(done, len(hosts))
+        if cancel.is_set():
             break
     return sorted(responders, key=ipaddress.IPv4Address)
 
 
-def _probe_details(
-    pool: Executor,
+def _collect_evidence(
+    pool: ThreadPoolExecutor,
     responders: Sequence[str],
     probes: _Probes,
-    cancel: threading.Event | None,
+    cancel: threading.Event,
 ) -> dict[str, _Evidence]:
+    """Read banner, PTR name, open model ports and served models of each responder."""
     evidence = {host: _Evidence() for host in responders}
-    rdns_pool = Executor(
+    rdns_pool = ThreadPoolExecutor(
         max_workers=min(REVERSE_DNS_WORKERS, len(responders)),
         thread_name_prefix="discovery-rdns",
     )
@@ -633,105 +499,46 @@ def _probe_details(
         for (host, port), port_open in ports.items():
             if port_open.result():
                 evidence[host].model_ports.append(port)
-        if not _cancelled(cancel):
-            models = {
-                (host, port): pool.submit(
-                    _served_models, probes.http_get_json, host, port
-                )
+        if not cancel.is_set():
+            listings = [
+                (host, pool.submit(_served_models, probes.http_get_json, host, port))
                 for host in responders
                 for port in evidence[host].model_ports
-            }
-            for (host, _port), listed in models.items():
-                found = evidence[host].models
-                found.extend(m for m in listed.result() if m not in found)
+            ]
+            for host, listing in listings:
+                evidence[host].models.extend(listing.result())
         for host, banner in banners.items():
             evidence[host].banner = banner.result()
         deadline = time.monotonic() + REVERSE_DNS_TIMEOUT_SECONDS
         for host, name in rdns.items():
             remaining = max(0.0, deadline - time.monotonic())
-            try:
+            with contextlib.suppress(TimeoutError):
                 evidence[host].reverse_name = name.result(timeout=remaining)
-            except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
-                evidence[host].reverse_name = None
     finally:
         # A stuck resolver call must never hold the scan open.
         rdns_pool.shutdown(wait=False, cancel_futures=True)
     return evidence
 
 
-def _mdns_names(
-    services: Iterable[_mdns.MdnsService], hosts: Collection[str]
+def _start_mdns_browse(browse: MdnsBrowseFn) -> Future[list[mdns.MdnsService]]:
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="discovery-mdns")
+    services = pool.submit(browse)
+    pool.shutdown(wait=False)
+    return services
+
+
+def _mdns_names_by_address(
+    services: Iterable[mdns.MdnsService],
 ) -> dict[str, list[str]]:
     names: dict[str, list[str]] = {}
     for service in services:
-        host = service.host
-        if not host or not host.strip(". "):
-            continue
-        for address in service.addresses:
-            try:
-                normalized = str(ipaddress.IPv4Address(address))
-            except ValueError:
-                continue
-            bucket = names.setdefault(normalized, []) if normalized in hosts else None
-            if bucket is not None and host not in bucket:
-                bucket.append(host)
+        if service.host and service.host.strip(". "):
+            for address in service.addresses:
+                names.setdefault(address, []).append(service.host)
     return names
 
 
-def _await_mdns(
-    future: concurrent.futures.Future[list[_mdns.MdnsService]], started: float
-) -> list[_mdns.MdnsService]:
-    remaining = max(0.0, started + MDNS_WAIT_SECONDS - time.monotonic())
-    try:
-        return future.result(timeout=remaining)
-    except (concurrent.futures.TimeoutError, concurrent.futures.CancelledError):
-        return []
-
-
-def scan(
-    targets: Sequence[ipaddress.IPv4Network],
-    *,
-    exclude: Collection[str] = (),
-    timeout: float = 0.4,
-    workers: int = 128,
-    connect: ConnectFn | None = None,
-    read_banner: BannerFn | None = None,
-    reverse_dns: ReverseDnsFn | None = None,
-    http_get_json: HttpGetJsonFn | None = None,
-    mdns_browse: MdnsBrowseFn | None = None,
-    progress: Callable[[int, int], None] | None = None,
-    cancel: threading.Event | None = None,
-) -> list[Candidate]:
-    """Probe private targets for SSH responders and return ranked candidates.
-
-    Phase 0 browses mDNS concurrently. Phase 1 TCP-connects to port 22 on every
-    host address and reports ``progress(done, total)`` from the calling thread.
-    Phase 2, only for responders, reads the SSH banner, resolves reverse DNS in
-    a separate pool with a bounded wait, probes ``MODEL_PORTS``, and fetches
-    ``/v1/models`` from open ones. mDNS host names are merged by address;
-    mDNS-only hosts are not returned. Per-host failures never raise.
-
-    Args:
-        targets: Private IPv4 networks; each is re-validated.
-        exclude: Addresses never probed (e.g. this computer's own).
-        timeout: TCP connect timeout in seconds, in ``(0, 5]``.
-        workers: Maximum concurrent probes (also capped by the fd limit).
-        connect: ``(address, port, timeout) -> bool``.
-        read_banner: ``(address, port, timeout) -> str | bytes | None``.
-        reverse_dns: ``(address) -> str | None``.
-        http_get_json: ``(url, timeout) -> parsed JSON | None``.
-        mdns_browse: ``() -> list[MdnsService]``.
-        progress: Called with ``(done, total)`` after each port-22 probe.
-        cancel: When set, probing stops promptly and the candidates learned so
-            far (possibly none) are returned.
-
-    Returns:
-        Candidates sorted by ``(not likely_spark, address)``.
-
-    Raises:
-        DiscoveryError: For invalid targets or options, before any probe.
-
-    """
+def _validate_scan_options(timeout: float, workers: int) -> None:
     if (
         type(timeout) not in (int, float)
         or not 0 < timeout <= MAX_CONNECT_TIMEOUT_SECONDS
@@ -742,39 +549,54 @@ def scan(
         )
     if type(workers) is not int or workers < 1:
         raise DiscoveryError("invalid_scan_options", "Workers must be positive.")
-    hosts = expand_targets(targets, exclude)
-    if progress is not None:
-        progress(0, len(hosts))
-    if not hosts or _cancelled(cancel):
-        return []
-    probes = _Probes(
-        connect=tcp_connect if connect is None else connect,
-        read_banner=read_ssh_banner if read_banner is None else read_banner,
-        reverse_dns=reverse_dns_lookup if reverse_dns is None else reverse_dns,
-        http_get_json=fetch_json if http_get_json is None else http_get_json,
-        timeout=float(timeout),
-    )
-    started = time.monotonic()
-    mdns_pool = Executor(max_workers=1, thread_name_prefix="discovery-mdns")
-    mdns_future = mdns_pool.submit(_mdns.browse if mdns_browse is None else mdns_browse)
-    mdns_pool.shutdown(wait=False)
 
-    evidence: dict[str, _Evidence] = {}
-    pool = Executor(_worker_limit(workers), thread_name_prefix="discovery-scan")
+
+def scan(
+    targets: Sequence[ipaddress.IPv4Network],
+    *,
+    exclude: Collection[str] = (),
+    timeout: float = 0.4,
+    workers: int = 128,
+    connect: ConnectFn = tcp_connect,
+    read_banner: BannerFn = read_ssh_banner,
+    reverse_dns: ReverseDnsFn = reverse_dns_lookup,
+    http_get_json: HttpGetJsonFn = fetch_json,
+    mdns_browse: MdnsBrowseFn = mdns.browse,
+    progress: ProgressFn = lambda done, total: None,
+    cancel: threading.Event | None = None,
+) -> list[Candidate]:
+    """Probe private targets for SSH responders and return ranked candidates.
+
+    Hosts with an open port 22 are probed further; mDNS only adds names to them.
+    ``progress`` is called from the calling thread after each port-22 probe. After
+    a cancel the candidates learned so far are returned.
+    """
+    _validate_scan_options(timeout, workers)
+    cancel = cancel or threading.Event()
+    hosts = expand_targets(targets, exclude)
+    progress(0, len(hosts))
+    if not hosts or cancel.is_set():
+        return []
+    probes = _Probes(connect, read_banner, reverse_dns, http_get_json, float(timeout))
+    mdns_deadline = time.monotonic() + MDNS_WAIT_SECONDS
+    mdns_services = _start_mdns_browse(mdns_browse)
+
+    pool = ThreadPoolExecutor(
+        _worker_limit(workers), thread_name_prefix="discovery-scan"
+    )
     try:
-        responders = _probe_ssh(pool, hosts, probes, progress, cancel)
+        responders = _find_ssh_hosts(pool, hosts, probes, progress, cancel)
         evidence = {host: _Evidence() for host in responders}
-        if responders and not _cancelled(cancel):
-            evidence = _probe_details(pool, responders, probes, cancel)
+        if responders and not cancel.is_set():
+            evidence = _collect_evidence(pool, responders, probes, cancel)
     finally:
         pool.shutdown(wait=True, cancel_futures=True)
 
-    services: list[_mdns.MdnsService] = []
-    if evidence and not _cancelled(cancel):
-        services = _await_mdns(mdns_future, started)
-    else:
-        mdns_future.cancel()
-    names = _mdns_names(services, evidence.keys())
+    names: dict[str, list[str]] = {}
+    if evidence and not cancel.is_set():
+        remaining = max(0.0, mdns_deadline - time.monotonic())
+        with contextlib.suppress(TimeoutError):
+            names = _mdns_names_by_address(mdns_services.result(timeout=remaining))
     candidates = [
         classify(
             host,

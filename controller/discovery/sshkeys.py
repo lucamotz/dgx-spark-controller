@@ -3,13 +3,10 @@
 
 """Locate, validate, or generate the SSH client key used to reach a node.
 
-Safety boundary: this module never opens, reads, copies, or returns private key
-contents. It inspects private keys only through ``stat`` (type and mode) and
-reads the sibling ``.pub`` file, which is public by definition. Key generation
-delegates to ``ssh-keygen`` with an argv
-list, never overwrites an existing file, and verifies mode 0600. Passwords stay
-with the human: authorizing a key on a node is done by the operator running the
-``ssh-copy-id`` command from ``copy_id_command`` in their own terminal.
+Safety boundary: this module never opens a private key. It inspects private keys
+only through ``stat`` and reads the sibling ``.pub`` file. Passwords stay with the
+human: the operator authorizes a key on a node by running ``copy_id_command`` in
+their own terminal.
 """
 
 from __future__ import annotations
@@ -23,15 +20,19 @@ import stat
 import subprocess
 import sys
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
+from controller.discovery.commands import Runner, run_captured
+from controller.discovery.hostkeys import (
+    DEFAULT_SSH_PORT,
+    decode_public_key_blob,
+    validate_host,
+    validate_port,
+)
+from controller.discovery.network import DiscoveryError
 from controller.paths import xdg_base_dir
-
-from .commands import Runner, run_captured
-from .hostkeys import decode_public_key_blob, validate_host, validate_port
-from .network import DiscoveryError
 
 NVIDIA_SYNC_KEY_NAME = "nvsync.key"
 CONTROLLER_KEY_NAME = "id_ed25519"
@@ -63,19 +64,7 @@ class KeyCandidate:
     key_type: str | None
 
     def to_dict(self) -> dict[str, Any]:
-        """Return a JSON-ready mapping for the onboarding API."""
-        return {
-            "id": self.id,
-            "path": self.path,
-            "display_path": self.display_path,
-            "source": self.source,
-            "has_public_key": self.has_public_key,
-            "key_type": self.key_type,
-        }
-
-
-def _home(home: Path | None) -> Path:
-    return Path.home() if home is None else Path(home)
+        return asdict(self)
 
 
 def _display_path(path: Path, home: Path) -> str:
@@ -84,8 +73,6 @@ def _display_path(path: Path, home: Path) -> str:
     with contextlib.suppress(OSError, RuntimeError):
         pairs.append((path.resolve(), home.resolve()))
     for candidate, base in pairs:
-        if candidate == base:
-            return "~"
         if candidate.is_relative_to(base):
             return "~/" + candidate.relative_to(base).as_posix()
     return str(path)
@@ -139,41 +126,31 @@ def nvidia_sync_key_paths(
     platform: str | None = None,
     env: Mapping[str, str] | None = None,
 ) -> list[Path]:
-    """Return every plausible NVIDIA Sync ``nvsync.key`` location.
+    """Return where NVIDIA Sync may keep the key it generates when it pairs a Spark.
 
-    NVIDIA Sync generates a key pair named ``nvsync.key`` when it pairs with a
-    DGX Spark. The caller checks which of these paths exist.
-
-    Args:
-        home: Home directory; defaults to ``Path.home()``.
-        platform: ``sys.platform`` value; defaults to the running platform.
-        env: Environment used for ``XDG_CONFIG_HOME``/``XDG_DATA_HOME``.
-
-    Returns:
-        Candidate paths in preference order, without duplicates.
-
+    The paths are in preference order and need not exist.
     """
-    user_home = _home(home)
+    user_home = home or Path.home()
     system = sys.platform if platform is None else platform
     environment = os.environ if env is None else env
     suffix = Path("NVIDIA", "Sync", "config", NVIDIA_SYNC_KEY_NAME)
     if system == "darwin":
         return [user_home / "Library" / "Application Support" / suffix]
 
-    candidates = [
+    bases = [
         xdg_base_dir(environment, "XDG_CONFIG_HOME"),
         user_home / ".config",
         xdg_base_dir(environment, "XDG_DATA_HOME"),
         user_home / ".local" / "share",
     ]
-    paths: list[Path] = []
-    for base in candidates:
-        if base is not None and base / suffix not in paths:
-            paths.append(base / suffix)
-    return paths
+    return [base / suffix for base in dict.fromkeys(bases) if base is not None]
 
 
 def _ssh_dir_keys(ssh_dir: Path, home_resolved: Path) -> list[Path]:
+    """Return the files in ``ssh_dir`` that have a ``.pub`` sibling, by name.
+
+    A symlink that leaves the home directory is skipped.
+    """
     try:
         names = sorted(os.listdir(ssh_dir))
     except OSError:
@@ -211,23 +188,9 @@ def find_key_candidates(
 ) -> list[KeyCandidate]:
     """List selectable private keys without reading any private key contents.
 
-    Order: existing NVIDIA Sync keys, then ``~/.ssh`` files that have a sibling
-    ``<name>.pub`` (sorted by name; ``known_hosts*``, ``authorized_keys*``,
-    ``config``, ``*.pub``, non-regular files, and symlinks leaving the home
-    directory are skipped), then ``controller_key_dir/id_ed25519``.
-
-    Args:
-        home: Home directory; defaults to ``Path.home()``.
-        platform: ``sys.platform`` value; defaults to the running platform.
-        env: Environment used for XDG lookups.
-        controller_key_dir: Directory holding a controller-generated key.
-
-    Returns:
-        Candidates deduplicated by resolved path; ``path`` is the absolute
-        location as found, so a symlinked key keeps its own ``.pub`` sibling.
-
+    NVIDIA Sync keys come first, then ``~/.ssh``, then the controller's own key.
     """
-    user_home = _home(home)
+    user_home = home or Path.home()
     try:
         home_resolved = user_home.resolve()
     except (OSError, RuntimeError):
@@ -241,20 +204,18 @@ def find_key_candidates(
         for path in _ssh_dir_keys(user_home / ".ssh", home_resolved)
     ]
     if controller_key_dir is not None:
-        sources.append(
-            (Path(controller_key_dir) / CONTROLLER_KEY_NAME, SOURCE_CONTROLLER)
-        )
-    candidates: list[KeyCandidate] = []
-    seen: set[Path] = set()
+        sources.append((controller_key_dir / CONTROLLER_KEY_NAME, SOURCE_CONTROLLER))
+    found: dict[str, KeyCandidate] = {}
     for path, source in sources:
         candidate = _key_candidate(path, source, user_home)
-        if candidate is None:
-            continue
-        resolved = Path(candidate.path).resolve()
-        if resolved not in seen:
-            seen.add(resolved)
-            candidates.append(candidate)
-    return candidates
+        if candidate is not None:
+            # The id hashes the resolved path, so one file is listed once.
+            found.setdefault(candidate.id, candidate)
+    return list(found.values())
+
+
+def _generation_failed(message: str, remediation: str = "") -> DiscoveryError:
+    return DiscoveryError("ssh_key_generation_failed", message, remediation)
 
 
 def _run_keygen(runner: Runner, private_path: Path) -> None:
@@ -264,19 +225,31 @@ def _run_keygen(runner: Runner, private_path: Path) -> None:
         # With stdin at EOF, ssh-keygen answers "no" to any overwrite prompt.
         completed = run_captured(runner, argv, timeout=KEYGEN_TIMEOUT_SECONDS)
     except FileNotFoundError as exc:
-        raise DiscoveryError(
-            "ssh_key_generation_failed",
+        raise _generation_failed(
             "The ssh-keygen tool was not found on this computer.",
             "Install the OpenSSH client tools and try again.",
         ) from exc
     except (OSError, subprocess.SubprocessError) as exc:
-        raise DiscoveryError(
-            "ssh_key_generation_failed", "The ssh-keygen tool did not complete."
-        ) from exc
+        raise _generation_failed("The ssh-keygen tool did not complete.") from exc
     if completed.returncode != 0:
+        raise _generation_failed(
+            f"The ssh-keygen tool exited with status {completed.returncode}."
+        )
+
+
+def _check_generated_pair(private_path: Path) -> None:
+    """Require both key files, and mode 0600 on the private one."""
+    try:
+        status = os.lstat(private_path)
+    except OSError as exc:
+        raise _generation_failed("The ssh-keygen tool did not create the key.") from exc
+    if not stat.S_ISREG(status.st_mode) or not _public_key_path(private_path).is_file():
+        raise _generation_failed("The ssh-keygen tool did not create the key pair.")
+    if stat.S_IMODE(status.st_mode) != 0o600:
         raise DiscoveryError(
-            "ssh_key_generation_failed",
-            f"The ssh-keygen tool exited with status {completed.returncode}.",
+            "ssh_key_permissions",
+            f"{private_path} was created with unexpected permissions.",
+            f"Run: chmod 600 {shlex.quote(str(private_path))}",
         )
 
 
@@ -286,88 +259,37 @@ def generate_key(
     runner: Runner = subprocess.run,
     home: Path | None = None,
 ) -> KeyCandidate:
-    """Create a new passphrase-less ed25519 key pair with ``ssh-keygen``.
+    """Create a passphrase-less ed25519 key pair; an existing file is never replaced.
 
-    The private key is ``CONTROLLER_KEY_NAME`` in ``directory`` and the public
-    key sits beside it with a ``.pub`` suffix.
-
-    Args:
-        directory: Absolute directory for the key; created with mode 0700.
-        runner: ``subprocess.run`` compatible callable, injectable for tests.
-        home: Home directory used only for ``display_path``.
-
-    Returns:
-        The new key as a ``controller`` candidate.
-
-    Raises:
-        DiscoveryError: ``ssh_key_exists`` if either file already exists,
-            ``ssh_key_generation_failed`` if ``ssh-keygen`` fails, or
-            ``ssh_key_permissions`` if the private key is not mode 0600.
-
+    ``home`` only shortens the ``display_path``.
     """
-    target_dir = Path(directory)
-    if not target_dir.is_absolute():
+    if not directory.is_absolute():
         raise DiscoveryError(
             "invalid_ssh_key_path", "The key directory must be absolute."
         )
-    private_path = target_dir / CONTROLLER_KEY_NAME
-    public_path = _public_key_path(private_path)
-    if os.path.lexists(private_path) or os.path.lexists(public_path):
+    private_path = directory / CONTROLLER_KEY_NAME
+    if os.path.lexists(private_path) or os.path.lexists(_public_key_path(private_path)):
         raise DiscoveryError(
             "ssh_key_exists",
             f"{private_path} already exists and will not be overwritten.",
             "Select the existing key instead.",
         )
-    if not target_dir.exists():
-        target_dir.mkdir(mode=0o700, parents=True)
-        os.chmod(target_dir, 0o700)
-    elif not target_dir.is_dir():
-        raise DiscoveryError(
-            "invalid_ssh_key_path", f"{target_dir} is not a directory."
-        )
+    if not directory.exists():
+        directory.mkdir(mode=0o700, parents=True)
+        os.chmod(directory, 0o700)
+    elif not directory.is_dir():
+        raise DiscoveryError("invalid_ssh_key_path", f"{directory} is not a directory.")
     _run_keygen(runner, private_path)
-    try:
-        status = os.lstat(private_path)
-    except OSError as exc:
-        raise DiscoveryError(
-            "ssh_key_generation_failed", "The ssh-keygen tool did not create the key."
-        ) from exc
-    if not stat.S_ISREG(status.st_mode) or not public_path.is_file():
-        raise DiscoveryError(
-            "ssh_key_generation_failed",
-            "The ssh-keygen tool did not create the key pair.",
-        )
-    if stat.S_IMODE(status.st_mode) != 0o600:
-        raise DiscoveryError(
-            "ssh_key_permissions",
-            f"{private_path} was created with unexpected permissions.",
-            f"Run: chmod 600 {shlex.quote(str(private_path))}",
-        )
-    candidate = _key_candidate(private_path, SOURCE_CONTROLLER, _home(home))
+    _check_generated_pair(private_path)
+    candidate = _key_candidate(private_path, SOURCE_CONTROLLER, home or Path.home())
     if candidate is None:
-        raise DiscoveryError(
-            "ssh_key_generation_failed", "The generated key cannot be inspected."
-        )
+        raise _generation_failed("The generated key cannot be inspected.")
     return candidate
 
 
 def public_key_text(private_key_path: Path) -> str:
-    """Return the validated one-line public key stored next to a private key.
-
-    Only ``<private_key_path>.pub`` is read.
-
-    Args:
-        private_key_path: Path of the private key (not the ``.pub`` file).
-
-    Returns:
-        ``"<type> <base64> [comment]"`` without surrounding whitespace.
-
-    Raises:
-        DiscoveryError: ``public_key_missing`` if the file is absent or not a
-            regular file; ``public_key_invalid`` if it is not a single valid key.
-
-    """
-    public_path = _public_key_path(Path(private_key_path))
+    """Return the validated line in ``<private_key_path>.pub``, the only file read."""
+    public_path = _public_key_path(private_key_path)
     try:
         status = public_path.stat()
     except OSError as exc:
@@ -401,19 +323,7 @@ def public_key_text(private_key_path: Path) -> str:
 
 
 def validate_username(value: str) -> str:
-    """Validate a POSIX-style login name for the node account.
-
-    Args:
-        value: Candidate user name.
-
-    Returns:
-        The unchanged user name.
-
-    Raises:
-        DiscoveryError: ``invalid_ssh_user`` unless it matches
-            ``[a-z_][a-z0-9_-]{0,31}``.
-
-    """
+    """Return ``value`` if it is a POSIX-style login name."""
     if not isinstance(value, str) or not _USERNAME_RE.fullmatch(value):
         raise DiscoveryError(
             "invalid_ssh_user",
@@ -423,27 +333,16 @@ def validate_username(value: str) -> str:
 
 
 def copy_id_command(
-    user: str, host: str, private_key_path: Path, *, port: int = 22
+    user: str, host: str, private_key_path: Path, *, port: int = DEFAULT_SSH_PORT
 ) -> str:
-    """Build the ``ssh-copy-id`` command the operator runs in their own terminal.
+    """Return the shell-quoted ``ssh-copy-id`` command for the operator to run.
 
-    The controller never runs it: ``ssh-copy-id`` asks for the account
-    password, and that interaction stays with the human.
-
-    Args:
-        user: Login name on the node.
-        host: Node address or host name.
-        private_key_path: Private key whose ``.pub`` file is installed.
-        port: SSH port; ``-p`` is added only when it is not 22.
-
-    Returns:
-        A shell-quoted command line.
-
+    The controller never runs it, because it asks for the account password.
     """
     login = validate_username(user)
     target = validate_host(host)
-    argv = ["ssh-copy-id", "-i", str(_public_key_path(Path(private_key_path)))]
-    if validate_port(port) != 22:
+    argv = ["ssh-copy-id", "-i", str(_public_key_path(private_key_path))]
+    if validate_port(port) != DEFAULT_SSH_PORT:
         argv += ["-p", str(port)]
     argv.append(f"{login}@{target}")
     return shlex.join(argv)

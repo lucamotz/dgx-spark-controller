@@ -482,9 +482,9 @@ class ScanTests(unittest.TestCase):
         """Workers are clamped to the maximum and the descriptor budget."""
         self.assertEqual(scanner._worker_limit(1), 1)
         self.assertLessEqual(scanner._worker_limit(10_000), scanner.MAX_WORKERS)
-        if scanner._resource is not None:
+        if scanner.resource is not None:
             with mock.patch.object(
-                scanner._resource, "getrlimit", return_value=(256, 1024)
+                scanner.resource, "getrlimit", return_value=(256, 1024)
             ):
                 self.assertEqual(scanner._worker_limit(128), 96)
 
