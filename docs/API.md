@@ -615,11 +615,13 @@ it answers `409 recipe_prepared`.
 for a draft without profiles, for example to remove the weights a failed
 prepare left behind. It answers `409 profile_in_use` while a deployment
 of one of the draft's profiles is not stopped or a load, unload or recovery
-for one of them is queued or running. Phases are `validating`, `deleting` and
-`complete`. Events: `delete_started`, `profile_deleted`, `profile_kept`,
-`delete_node_skipped`, `artifact_removed`, `artifact_absent`,
-`artifact_in_use`, `artifact_refused`, `artifact_failed`, then
-`delete_succeeded` or `delete_failed`. On success the draft is gone and
+for one of them is queued or running, and `400 invalid_recipe` to
+`remove_artifacts` while a recipe, a profile or the record of a deployment that
+may need the same weights cannot be read.
+Phases are `validating`, `deleting` and `complete`. Events: `delete_started`,
+`profile_deleted`, `profile_kept`, `delete_node_skipped`, `artifact_removed`,
+`artifact_absent`, `artifact_in_use`, `artifact_refused`, `artifact_failed`,
+then `delete_succeeded` or `delete_failed`. On success the draft is gone and
 `result` is:
 
 ```json
@@ -635,8 +637,8 @@ for one of them is queued or running. Phases are `validating`, `deleting` and
 ```
 
 `artifacts` is empty without `remove_artifacts`. `kind` is `weights`, `image`
-or `cache-volume`; `state` is `removed`, `absent`, `in-use` (another profile
-or recipe on that node still needs it), `refused` or `failed`. A profile whose
+or `cache-volume`; `state` is `removed`, `absent`, `in-use` (another profile,
+recipe or deployment on that node still needs it), `refused` or `failed`. A profile whose
 node directory could not be removed is kept, and the operation fails with
 `recipe_delete_incomplete`; run the delete again once the cause is fixed.
 What a delete may remove is described in [Recipes](RECIPES.md#5-delete).

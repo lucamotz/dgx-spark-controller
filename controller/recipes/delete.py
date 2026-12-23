@@ -20,9 +20,11 @@ import contextlib
 import threading
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass
+from functools import partial
+from pathlib import Path
 from typing import Any
 
-from controller.domain import ModelProfile, NodeConfig
+from controller.domain import ModelProfile, NodeConfig, ProfileOrigin
 from controller.operations import (
     LockConflict,
     OperationAction,
@@ -31,8 +33,17 @@ from controller.operations import (
     OperationState,
 )
 from controller.persistence import OperationJournal
-from controller.recipes.artifacts import artifact_candidates, artifact_references
-from controller.recipes.generated import GeneratedProfile, GeneratedProfileStore
+from controller.recipes.artifacts import (
+    ArtifactReference,
+    artifact_candidates,
+    artifact_references,
+    deployment_reference,
+)
+from controller.recipes.generated import (
+    GeneratedProfile,
+    GeneratedProfileStore,
+    read_profiles,
+)
 from controller.recipes.journaling import (
     UnregisteredPrepare,
     finish_cancelled,
@@ -61,11 +72,20 @@ _ARTIFACT_LABELS = {
     "image": "runtime image",
     "cache-volume": "cache volume",
 }
+_REPAIR = (
+    "Repair or remove each file, restore each folder and unload each deployment that "
+    "is named here"
+)
 _ARTIFACT_OUTCOMES = {
     "removed": "removed",
     "absent": "already absent",
-    "in-use": "kept: another recipe or profile on this node uses it",
+    "in-use": "kept: another recipe, profile or deployment on this node uses it",
 }
+
+
+def _short_name(path: Path) -> str:
+    """The end of a path, enough to tell the config from the data directory."""
+    return str(Path(*path.parts[-4 if path.suffix else -3 :]))
 
 
 def delete_options(body: Mapping[str, Any]) -> bool:
@@ -100,6 +120,16 @@ class _DeleteRun:
         return sorted(node_ids & self.nodes.keys())
 
 
+@dataclass(frozen=True)
+class _PossibleUsers:
+    """Everything that may need weights or an image at this moment."""
+
+    profiles: list[ModelProfile]
+    drafts: list[RecipeDraft]
+    deployments: list[ArtifactReference]
+    unreadable: str  # names what may need them too, but cannot be read
+
+
 @dataclass(frozen=True, kw_only=True)
 class DeleteRunner:
     """Runs delete-recipe operations on the recipe worker thread."""
@@ -110,7 +140,7 @@ class DeleteRunner:
     nodes: Callable[[], Mapping[str, NodeConfig]]
     node_ops: Callable[[], RecipeNodeOps]
     stopping: threading.Event
-    reviewed_profiles: Callable[[], Mapping[str, ModelProfile]]
+    profile_dirs: tuple[Path, ...]
     on_profiles_removed: Callable[[list[str]], None]
 
     def run(self, operation_id: str) -> None:
@@ -141,10 +171,13 @@ class DeleteRunner:
             # Checked again under the node leases: a lifecycle operation that
             # was queued after the request was accepted cannot slip through.
             self.require_not_in_use(run.profiles)
+            remove_artifacts = record.request.get("remove_artifacts") is True
+            if remove_artifacts:
+                self.require_readable_files()
             deleted, kept = self._delete_profiles(run)
             kept_directories = self._delete_unregistered_directories(run)
             artifacts: list[dict[str, str]] = []
-            if record.request.get("remove_artifacts") is True:
+            if remove_artifacts:
                 artifacts = self._delete_artifacts(run, deleted)
             result = {
                 "draft_id": run.draft.draft_id,
@@ -175,11 +208,21 @@ class DeleteRunner:
 
     def _plan(self, record: OperationRecord) -> _DeleteRun:
         draft = self.store.get(str(record.request.get("draft_id", "")))
+        ops = self.node_ops()
+        nodes = self.nodes()
+        # After a failed reload there are no nodes. Every reload brings new node
+        # operations, so the same ones mean there was none in between.
+        if self.node_ops() is not ops:
+            raise RecipeError(
+                "setup_required",
+                "The configuration was reloaded while the delete started.",
+                "Delete the recipe again.",
+            )
         return _DeleteRun(
             operation_id=record.id,
             draft=draft,
-            ops=self.node_ops(),
-            nodes=self.nodes(),
+            ops=ops,
+            nodes=nodes,
             profiles=self.generated.for_draft(draft),
             leftovers=unregistered_prepares(
                 self.journal, self.generated, draft.draft_id
@@ -265,6 +308,38 @@ class DeleteRunner:
                 "Unload the deployment and let its operations finish, then delete "
                 "the recipe.",
             )
+
+    def require_readable_files(self) -> None:
+        """Refuse to remove weights that something unreadable may need."""
+        unreadable = self._possible_users().unreadable
+        if unreadable:
+            raise RecipeError(
+                "invalid_recipe",
+                f"{unreadable} cannot be read and may need the same weights or image.",
+                f"{_REPAIR}, or delete this recipe without its weights.",
+            )
+
+    def _possible_users(self) -> _PossibleUsers:
+        """Read all recipes, profiles and loaded deployments.
+
+        The files come from disk, because the host may not have loaded the latest
+        ones. A deployment counts by itself: its profile file may be edited or gone.
+        """
+        drafts, unreadable = self.store.scan()
+        profiles: list[ModelProfile] = []
+        for directory in self.profile_dirs:
+            found, failed = read_profiles(directory)
+            profiles += found.values()
+            unreadable += failed
+        names = [_short_name(path) for path in unreadable]
+        deployments: list[ArtifactReference] = []
+        for deployment in self.journal.list_deployments(include_stopped=False):
+            reference = deployment_reference(deployment)
+            if reference is None:
+                names.append(f"the record of deployment {deployment.id}")
+            else:
+                deployments.append(reference)
+        return _PossibleUsers(profiles, drafts, deployments, ", ".join(names))
 
     def _in_use(self, profile_ids: Collection[str]) -> str | None:
         """Why one of ``profile_ids`` cannot be deleted now, if it cannot."""
@@ -476,15 +551,34 @@ class DeleteRunner:
         ops = run.ops
         deleted_profiles = [run.profiles[profile_id] for profile_id in deleted]
         candidates = artifact_candidates(run.nodes, run.draft, deleted_profiles)
-        remaining = self.generated.load().values()
-        profiles = [item.profile for item in remaining]
-        profiles += self.reviewed_profiles().values()
-        references = artifact_references(
-            self.nodes(),
-            [item for item in profiles if item.profile_id not in deleted],
-            [item for item in self.store.list() if item.draft_id != run.draft.draft_id],
+        users = self._possible_users()
+        references = users.deployments + artifact_references(
+            # Deleting profiles made the host reload; if that failed, it has no nodes.
+            self.nodes() or run.nodes,
+            users.profiles,
+            [item for item in users.drafts if item.draft_id != run.draft.draft_id],
         )
+        if users.unreadable:
+            note(
+                self.journal,
+                run.operation_id,
+                "artifact_refused",
+                "Weights, images and the cache volume are kept, because "
+                f"{users.unreadable} cannot be read and may need them. {_REPAIR} "
+                "before the next delete.",
+            )
         report: list[dict[str, str]] = []
+
+        def remove(
+            node_id: str, kind: str, needed: bool, removal: Callable[[], RemovalResult]
+        ) -> None:
+            if needed:
+                result = RemovalResult("in-use")
+            elif users.unreadable:
+                result = RemovalResult("refused", "usage-unknown")
+            else:
+                result = removal()
+            record(node_id, kind, result)
 
         def record(node_id: str, kind: str, result: RemovalResult) -> None:
             report.append({"node_id": node_id, "kind": kind, "state": result.state})
@@ -496,7 +590,6 @@ class DeleteRunner:
                 f"{node_id}: {_ARTIFACT_LABELS[kind]} {outcome}.",
             )
 
-        in_use = RemovalResult("in-use")
         for node_id in run.node_ids:
             self._lease_nodes(run)
             if node_id in candidates.outside:
@@ -505,23 +598,30 @@ class DeleteRunner:
                 )
             for model_root, model_dir in sorted(candidates.models.get(node_id, ())):
                 model_path = f"{model_root}/{model_dir}"
-                needed = any(ref.needs_model(node_id, model_path) for ref in references)
-                record(
+                remove(
                     node_id,
                     "weights",
-                    in_use
-                    if needed
-                    else ops.remove_model_directory(node_id, model_root, model_dir),
+                    any(ref.needs_model(node_id, model_path) for ref in references),
+                    partial(ops.remove_model_directory, node_id, model_root, model_dir),
                 )
             for image in sorted(candidates.images.get(node_id, ())):
-                needed = any(ref.needs_image(node_id, image) for ref in references)
-                record(
+                remove(
                     node_id,
                     "image",
-                    in_use if needed else ops.remove_image(node_id, image),
+                    any(ref.needs_image(node_id, image) for ref in references),
+                    partial(ops.remove_image, node_id, image),
                 )
             lost_profile = any(node_id in item.node_ids for item in deleted_profiles)
-            still_used = any(node_id in item.node_ids for item in remaining)
+            still_used = any(
+                profile.origin is ProfileOrigin.GENERATED
+                and node_id in profile.node_selector.allowed_node_ids
+                for profile in users.profiles
+            )
             if lost_profile and not still_used:
-                record(node_id, "cache-volume", ops.remove_cache_volume(node_id))
+                remove(
+                    node_id,
+                    "cache-volume",
+                    False,
+                    partial(ops.remove_cache_volume, node_id),
+                )
         return report

@@ -93,10 +93,10 @@ SIX_NODES = _nodes(
 
 
 @contextlib.contextmanager
-def recipe_error(test: unittest.TestCase, code: str) -> Iterator[None]:
-    """Require the block to raise a ``RecipeError`` with ``code``."""
+def recipe_error(test: unittest.TestCase, code: str) -> Iterator[Any]:
+    """Require a ``RecipeError`` with ``code``; yields the ``assertRaises`` context."""
     with test.assertRaises(RecipeError) as raised:
-        yield
+        yield raised
     test.assertEqual(code, raised.exception.code)
 
 
@@ -265,6 +265,8 @@ class RecipeServiceTestCase(unittest.TestCase):
     def setUp(self) -> None:
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.profiles_dir = self.root / "profiles"
+        self.reviewed_dir = self.root / "config" / "profiles"
+        self.reviewed_dir.mkdir(parents=True)
         self.journal = OperationJournal()
         self.addCleanup(self.journal.close)
         self.ops = FakeRecipeNodeOps(list(self.nodes))
@@ -280,6 +282,7 @@ class RecipeServiceTestCase(unittest.TestCase):
             "nodes_provider": lambda: self.nodes,
             "node_ops_provider": lambda: self.ops,
             "generated_profiles_dir": self.profiles_dir,
+            "profile_dirs": (self.reviewed_dir,),
             "on_profile_generated": self.generated.append,
             "on_profiles_removed": self.removed.extend,
             "poll_interval_seconds": 0,

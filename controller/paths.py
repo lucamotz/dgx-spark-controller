@@ -92,6 +92,16 @@ class AppPaths:
         return self
 
 
+def list_json_files(directory: Path) -> list[Path]:
+    """The JSON files in ``directory``, sorted.
+
+    Raises ``OSError`` if it is missing or cannot be listed, which ``Path.glob``
+    would hide.
+    """
+    names = sorted(os.listdir(directory))
+    return [directory / name for name in names if name.endswith(".json")]
+
+
 def write_private_file(path: Path, payload: str) -> None:
     """Atomically replace ``path`` with ``payload``, readable only by this user.
 

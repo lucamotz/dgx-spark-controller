@@ -14,6 +14,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from controller.domain import ModelProfile, NodeConfig
+from controller.operations import DeploymentRecord
 from controller.recipes.generated import GeneratedProfile
 from controller.recipes.removal_scripts import require_model_target
 from controller.recipes.render import model_dir_for, model_dir_name, model_path_for
@@ -152,3 +153,23 @@ def artifact_references(
             )
         )
     return references
+
+
+def deployment_reference(deployment: DeploymentRecord) -> ArtifactReference | None:
+    """What ``deployment`` was started with, or ``None`` if its record lacks it.
+
+    Its profile file may name something else by now, or be gone.
+    """
+    try:
+        profile = deployment.spec["profile"]
+        paths = profile["artifact"]["required_files"]
+        image = profile["runner"]["image_digest"]
+    except (KeyError, TypeError):
+        return None
+    if not isinstance(paths, list) or not paths:
+        return None
+    return ArtifactReference(
+        node_ids=frozenset(deployment.node_ids) or None,
+        paths=frozenset(paths),
+        images=frozenset({image} if image else ()),
+    )

@@ -371,20 +371,39 @@ registers one):
    `recipe_delete_incomplete`, and the recipe returns to its previous state.
 3. The draft file, once every profile is gone.
 
-With **Also remove weights and image** (`{"remove_artifacts": true}`), it also
-removes, on each node:
+With **Also remove weights and image** (`{"remove_artifacts": true}`), the
+delete is refused with `invalid_recipe` while the file of a recipe
+(`<data dir>/recipes/`), of a generated profile (`<data dir>/profiles/`) or of
+a reviewed profile (`<config dir>/profiles/`) cannot be read, because it may
+need the same weights. A folder that is missing or cannot be listed counts as
+unreadable too. The message names the file or the folder: repair or remove the
+file, restore the folder, or delete the recipe without this option. The delete
+reads these files from disk, so a profile that you added or edited since the
+last reload counts too.
+
+A deployment that is not stopped keeps what it was started with, even if its
+profile file was edited or removed since. If its record does not name the
+weights, the delete is refused as well: unload the deployment first.
+
+Otherwise the delete also removes, on each node:
 
 - The model directory `<model root>/<org>--<name>-<commit[:8]>` of the
   recipe's profiles and of the draft itself (a failed prepare may have
-  downloaded part of it), unless another profile, or another prepared or
-  preparing recipe, on that node references the same directory. The node
-  refuses while any prepare unit or download container runs, or while a
+  downloaded part of it), unless another profile, another prepared or
+  preparing recipe, or a deployment on that node references the same directory.
+  The node refuses while any prepare unit or download container runs, or while a
   running container's command names the directory.
-- The pinned image `vllm/vllm-openai@sha256:<digest>`, unless another profile
-  or prepared or preparing recipe on that node uses the same reference, or any
-  container (running or stopped) was created from it.
+- The pinned image `vllm/vllm-openai@sha256:<digest>`, unless another profile,
+  prepared or preparing recipe or deployment on that node uses the same
+  reference, or any container (running or stopped) was created from it.
 - The `dgx-spark-controller-cache` Docker volume, when this delete removed the
   last generated profile on that node and no container uses the volume.
+
+If such a file breaks or such a folder goes missing only while the delete runs,
+the weights, the images and the cache volume are kept (`refused`), and an event
+names the file or the folder. To remove the weights and the images afterwards,
+create the recipe again and delete it with the option. The cache volume goes too
+only if you prepare the recipe before you delete it.
 
 A local image is never removed: for a local-image recipe the option removes
 only the base image reference. Remove the built image with
